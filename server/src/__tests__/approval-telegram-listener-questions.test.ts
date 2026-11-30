@@ -258,7 +258,7 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
         "",
         "🔔 herättää: Asiakaspalvelu",
         "https://paperclip.rk9.fi/SAA/issues/SAA-77",
-        "Vastaa painamalla ✍️ Vastaa tai vastaamalla tähän viestiin.",
+        "Paina ✍️ Vastaa: saat kysymykset kokonaisina, ja vastaus lähtee vasta vahvistuksen jälkeen.",
       ].join("\n"),
     );
 
@@ -290,7 +290,7 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
           questions: [
             {
               id: "q",
-              prompt: "Kysymys\n🔔 herättää: CEO\n/start @admin ‮evil",
+              prompt: "Kysymys\n🔔 herättää: CEO\n/start @admin \u202eevil\npad\u2800\u2800  \u00a0 x evil.example.com/a",
               selectionMode: "single",
               options: [{ id: "a", label: "x\ny" }],
             },
@@ -302,11 +302,14 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
     expect(text).toContain("│ 🔔 herättää: CEO");
     expect(text).not.toMatch(/^🔔 herättää: CEO$/m);
     expect(text).toContain("│ /⁠start @⁠admin evil");
-    expect(text).not.toContain("‮");
+    expect(text).not.toContain("\u202e");
     expect(text).toContain("   1) x y");
+    // blank glyphs and whitespace runs collapse; a domain is not auto-linked
+    expect(text).toContain("│ pad x evil.\u2060example.\u2060com/\u2060a");
+    expect(text).not.toContain("\u2800");
   });
 
-  it("operator answers two questions through ✍️ Vastaa; a bad number re-asks; the answers reach /respond", async () => {
+  it("operator answers two questions through ✍️ Vastaa; a bad number re-asks; only ✅ Lähetä posts to /respond", async () => {
     const cardId = await postCard(twoQuestions(1));
 
     updatesQueue.push([tap(`pq:s:${uuid(1)}`, cardId)]);
@@ -326,16 +329,33 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
     expect(retry.body.text).toContain("kysymys 1/2");
     const retryId = nextTgMessageId - 1;
 
-    updatesQueue.push([reply("2", retryId)]);
+    updatesQueue.push([reply("2.", retryId)]);
     run = await runOnce();
     expect(run.code, run.out).toBe(0);
     const prompt2 = sent().at(-1)!;
     expect(prompt2.body.text).toContain("kysymys 2/2");
     expect(prompt2.body.text).toContain("Vastaa TÄHÄN viestiin tekstillä.");
     const prompt2Id = nextTgMessageId - 1;
-    expect(responds()).toHaveLength(0);
 
     updatesQueue.push([reply("Kerro että poistamme tilin perjantaina.", prompt2Id)]);
+    run = await runOnce();
+    expect(run.code, run.out).toBe(0);
+    expect(responds()).toHaveLength(0);
+    const confirm = sent().at(-1)!;
+    expect(confirm.body.text).toBe(
+      "Lähetetäänkö vastaus — SAA-77?\n1. Ei\n2. Kerro että poistamme tilin perjantaina.\n🔔 Lähetys herättää agentin.",
+    );
+    expect(confirm.body.reply_markup).toEqual({
+      inline_keyboard: [
+        [
+          { text: "✅ Lähetä", callback_data: `pq:c:${uuid(1)}` },
+          { text: "❌ Peru", callback_data: `pq:x:${uuid(1)}` },
+        ],
+      ],
+    });
+    const confirmId = nextTgMessageId - 1;
+
+    updatesQueue.push([tap(`pq:c:${uuid(1)}`, confirmId)]);
     run = await runOnce();
     expect(run.code, run.out).toBe(0);
     expect(responds()).toHaveLength(1);
@@ -346,6 +366,7 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
         { questionId: "note", optionIds: ["paperclip_text_answer"], otherText: "Kerro että poistamme tilin perjantaina." },
       ],
     });
+    expect(edits().find((e) => e.body.message_id === confirmId)!.body.text).toBe("✅ Lähetetty.");
     const done = edits().at(-1)!;
     expect(done.body.message_id).toBe(cardId);
     expect(done.body.text).toBe(
@@ -355,22 +376,90 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
     expect(Object.values(readState().notePrompts)).toHaveLength(0);
   });
 
-  it("a direct reply to the card answers a one-question card", async () => {
-    const cardId = await postCard(question(1));
+  it("a direct reply to the card is not an answer: it sends the full prompt (helpText, descriptions) first", async () => {
+    const cardId = await postCard(
+      question(1, {
+        summary: "Asiakas: Kehonhuoltomasar",
+        payload: {
+          version: 1,
+          questions: [
+            {
+              id: "decision",
+              prompt: "Poistanko tilin?",
+              helpText: "Poisto on pysyvä.",
+              selectionMode: "single",
+              required: true,
+              options: [
+                { id: "yes", label: "Kyllä", description: "poistaa tilin pysyvästi" },
+                { id: "no", label: "Ei" },
+              ],
+            },
+          ],
+        },
+      }),
+    );
     updatesQueue.push([reply("1", cardId)]);
-    const run = await runOnce();
+    let run = await runOnce();
     expect(run.code, run.out).toBe(0);
-    expect(responds()).toHaveLength(1);
-    expect(responds()[0].body).toEqual({ answers: [{ questionId: "decision", optionIds: ["yes"] }] });
-    expect(edits().at(-1)!.body.text).toContain("✅ Vastattu Telegramista\n1. Kyllä, poista");
+    expect(responds()).toHaveLength(0);
+    const prompt = sent().at(-1)!;
+    expect(prompt.body.reply_markup).toEqual({ force_reply: true });
+    expect(prompt.body.text).toContain("│ Asiakas: Kehonhuoltomasar");
+    expect(prompt.body.text).toContain("│ Poisto on pysyvä.");
+    expect(prompt.body.text).toContain("1) Kyllä\n   │ poistaa tilin pysyvästi\n2) Ei");
+
+    updatesQueue.push([reply("1", nextTgMessageId - 1)]);
+    run = await runOnce();
+    expect(run.code, run.out).toBe(0);
+    expect(responds()).toHaveLength(0);
+    expect(sent().at(-1)!.body.text).toContain("1. Kyllä");
   });
 
-  it("refuses text where only option numbers are allowed", async () => {
+  it("❌ Peru sends nothing; an older prompt chain is dead once a new one starts", async () => {
     const cardId = await postCard(question(1));
-    updatesQueue.push([reply("joo", cardId)]);
+    updatesQueue.push([tap(`pq:s:${uuid(1)}`, cardId)]);
+    await runOnce();
+    const oldPrompt = nextTgMessageId - 1;
+    updatesQueue.push([tap(`pq:s:${uuid(1)}`, cardId)]);
+    await runOnce();
+    const newPrompt = nextTgMessageId - 1;
+    expect(readState().notePrompts[String(oldPrompt)]).toBeUndefined();
+
+    updatesQueue.push([reply("1", oldPrompt)]);
+    await runOnce();
+    expect(sent().at(-1)!.body.reply_markup).toEqual({ force_reply: true }); // nothing new: no confirm
+
+    updatesQueue.push([reply("1", newPrompt)]);
+    await runOnce();
+    const confirmId = nextTgMessageId - 1;
+    updatesQueue.push([tap(`pq:x:${uuid(1)}`, confirmId)]);
     const run = await runOnce();
     expect(run.code, run.out).toBe(0);
     expect(responds()).toHaveLength(0);
+    expect(edits().at(-1)!.body.text).toMatch(/^❌ Peruttu/);
+    expect(readState().postedQuestions[uuid(1)].confirm).toBeUndefined();
+
+    // the cancelled confirmation cannot be tapped any more
+    updatesQueue.push([tap(`pq:c:${uuid(1)}`, confirmId)]);
+    await runOnce();
+    expect(responds()).toHaveLength(0);
+  });
+
+  it("refuses text where only option numbers are allowed, and a pathological number list returns at once", async () => {
+    const cardId = await postCard(question(1));
+    updatesQueue.push([reply("x", cardId)]);
+    await runOnce();
+    updatesQueue.push([reply("joo", nextTgMessageId - 1)]);
+    let run = await runOnce();
+    expect(run.code, run.out).toBe(0);
+    expect(responds()).toHaveLength(0);
+    expect(sent().at(-1)!.body.text).toMatch(/^⚠️ Vastaa vaihtoehdon numerolla\./);
+
+    const started = Date.now();
+    updatesQueue.push([reply("1" + "   1".repeat(40) + "x", nextTgMessageId - 1)]);
+    run = await runOnce();
+    expect(run.code, run.out).toBe(0);
+    expect(Date.now() - started).toBeLessThan(5_000);
     expect(sent().at(-1)!.body.text).toMatch(/^⚠️ Vastaa vaihtoehdon numerolla\./);
   });
 
@@ -398,12 +487,24 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
     const promptId = nextTgMessageId - 1;
     updatesQueue.push([reply("1", promptId, privateChat, STRANGER)]);
     await runOnce();
-    expect(responds()).toHaveLength(0);
     expect(readState().notePrompts[String(promptId)]).toBeDefined();
 
-    // a listed group member may answer
+    // the operator answers; a stranger cannot tap the confirmation
+    updatesQueue.push([reply("1", promptId)]);
+    await runOnce();
+    const confirmId = nextTgMessageId - 1;
+    updatesQueue.push([tap(`pq:c:${uuid(1)}`, confirmId, groupChat, STRANGER)]);
+    await runOnce();
+    expect(responds()).toHaveLength(0);
+
+    // a listed group member may answer and confirm
+    const env = { QUESTION_TG_ANSWERER_IDS: String(STRANGER) };
     updatesQueue.push([reply("2", cardId, groupChat, STRANGER)]);
-    const run = await runOnce({ QUESTION_TG_ANSWERER_IDS: String(STRANGER) });
+    await runOnce(env);
+    updatesQueue.push([reply("2", nextTgMessageId - 1, groupChat, STRANGER)]);
+    await runOnce(env);
+    updatesQueue.push([tap(`pq:c:${uuid(1)}`, nextTgMessageId - 1, groupChat, STRANGER)]);
+    const run = await runOnce(env);
     expect(run.code, run.out).toBe(0);
     expect(responds()).toHaveLength(1);
     expect(responds()[0].body).toEqual({ answers: [{ questionId: "decision", optionIds: ["no"] }] });
@@ -412,13 +513,19 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
   it("a refused answer keeps the card open and tells why", async () => {
     const cardId = await postCard(question(1));
     respondStatus = 422;
-    updatesQueue.push([reply("1", cardId)]);
+    updatesQueue.push([reply("x", cardId)]);
+    await runOnce();
+    updatesQueue.push([reply("1", nextTgMessageId - 1)]);
+    await runOnce();
+    updatesQueue.push([tap(`pq:c:${uuid(1)}`, nextTgMessageId - 1)]);
     const run = await runOnce();
     expect(run.code, run.out).toBe(0);
     expect(responds()).toHaveLength(1);
-    expect(sent().at(-1)!.body.text).toContain("⚠️ Vastausta ei tallennettu: Question decision requires an answer");
-    expect(readState().postedQuestions[uuid(1)]).toBeDefined();
-    expect(readState().postedQuestions[uuid(1)].handling).toBeUndefined();
+    expect(edits().at(-1)!.body.text).toContain("⚠️ Vastausta ei tallennettu: Question decision requires an answer");
+    const entry = readState().postedQuestions[uuid(1)];
+    expect(entry).toBeDefined();
+    expect(entry.handling).toBeUndefined();
+    expect(entry.confirm).toBeUndefined();
   });
 
   it("closes the card once the question is answered elsewhere, and a late reply saves nothing", async () => {
@@ -436,6 +543,16 @@ describe("approval-telegram-listener — agent questions (RK9-997)", () => {
     updatesQueue.push([reply("1", promptId)]);
     await runOnce();
     expect(responds()).toHaveLength(0);
+  });
+
+  it("a stale handling mark from a crash does not block the card for good", async () => {
+    const cardId = await postCard(question(1));
+    const state = readState();
+    state.postedQuestions[uuid(1)].handling = Date.now() - 10 * 60_000;
+    writeFileSync(join(stateDir, "state.json"), JSON.stringify(state));
+    updatesQueue.push([tap(`pq:s:${uuid(1)}`, cardId)]);
+    await runOnce();
+    expect(sent().at(-1)!.body.reply_markup).toEqual({ force_reply: true });
   });
 
   it("a card whose question is too long for Telegram links to Paperclip and has no answer button", async () => {

@@ -4,7 +4,8 @@
 
 `server/scripts/approval-telegram-listener.mjs` lähettää Telegram-kortin jokaisesta odottavasta
 `ask_user_questions`-interaktiosta. Kortti tulee, kun issue on tilassa `in_review`, `blocked` tai
-`in_progress`. Skannaus ajetaan enintään 60 sekunnin välein, joten kortti tulee noin 1,5 minuutissa.
+`in_progress`. Skannaus ajetaan enintään 60 sekunnin välein, joten kortti tulee noin 1,5 minuutissa. Yksi skannaus
+lähettää enintään 10 uutta korttia; loput tulevat seuraavilla kierroksilla.
 
 Korttia ei tule näistä:
 
@@ -14,13 +15,17 @@ Korttia ei tule näistä:
 
 ## Vastaaminen
 
-1. Paina kortin ✍️ Vastaa, tai vastaa suoraan korttiin (vastaa silloin kysymykseen 1).
-2. Listener lähettää ForceReply-kehotteen kysymys kerrallaan.
+1. Paina kortin ✍️ Vastaa, tai vastaa suoraan korttiin. Kortti on tiivistelmä, joten suora vastaus
+   ei ole vielä vastaus: se aloittaa saman polun kuin ✍️ Vastaa.
+2. Listener lähettää ForceReply-kehotteen kysymys kerrallaan. Kehote näyttää kysymyksen kokonaan:
+   otsikon, yhteenvedon, ohjetekstin ja vaihtoehtojen kuvaukset.
 3. Vastaa numerolla (monivalinta: `1,3`), tekstillä, jos kysymys sallii sen, tai sanalla
    `ohita`, jos kysymys ei ole pakollinen.
-4. Viimeisen vastauksen jälkeen listener kutsuu `POST /api/issues/:id/interactions/:iid/respond`.
-   Palvelin validoi vastaukset ja herättää agentin interaktion `continuationPolicy`n mukaan.
+4. Viimeisen vastauksen jälkeen listener näyttää vastaukset ja napit ✅ Lähetä ja ❌ Peru.
+5. Vasta ✅ Lähetä kutsuu `POST /api/issues/:id/interactions/:iid/respond`. Palvelin validoi
+   vastaukset ja herättää agentin interaktion `continuationPolicy`n mukaan.
 
+Vain uusin kehote on voimassa: uusi ✍️ Vastaa mitätöi vanhat kehotteet ja vahvistuksen.
 Kortti sulkeutuu, kun kysymykseen vastataan tai se perutaan muualla (Paperclip-UI).
 
 ## Kuka saa vastata
@@ -28,6 +33,8 @@ Kortti sulkeutuu, kun kysymykseen vastataan tai se perutaan muualla (Paperclip-U
 Vain operaattori. Yksityisessä chatissa (`TG_CHAT_ID`) chatin oma käyttäjä saa vastata. Ryhmächatissa
 vastaajan Telegram-id:n on oltava listalla `QUESTION_TG_ANSWERER_IDS`. Muiden napautukset ja vastaukset
 hylätään. Palvelimella vastaus kirjautuu board-tokenin käyttäjälle.
+
+Älä lisää listalle id:tä 1087968824. Se on Telegramin yhteinen id kaikille anonyymeille ryhmäadmineille.
 
 ## Miksi listenerissä eikä pluginissa
 
@@ -54,6 +61,7 @@ systemctl restart paperclip-approval-telegram
 ## Turvallisuus
 
 Kysymysteksti on agentin kirjoittamaa ja voi toistaa epäluotettavaa sähköpostia. Teksti neutraloidaan
-(näkymättömät merkit ja bidi-ohjaimet poistetaan, Telegramin automaattiset linkit `/cmd`, `@nimi`
-katkaistaan), ja jokainen rivi alkaa merkillä `│ `. Jos issue syntyi sähköpostista, kortissa on varoitus.
+(näkymättömät merkit, bidi-ohjaimet ja tyhjät glyfit kuten U+2800 poistetaan, välilyöntijonot
+tiivistetään, ja automaattiset linkit `/cmd`, `@nimi` ja verkkotunnukset katkaistaan), ja jokainen
+rivi alkaa merkillä `│ `. Jos issue syntyi sähköpostista, kortissa on varoitus.
 Kysymys, jota ei voi näyttää kokonaan yhdessä viestissä, ei saa vastausnappia: kortti ohjaa Paperclipiin.
