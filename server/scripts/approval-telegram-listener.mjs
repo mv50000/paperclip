@@ -69,6 +69,25 @@
 //   The first scan of a company only records a high-water mark; old mail is not
 //   posted. If Telegram refuses a card the mark stays put and the next scan retries.
 //
+// agent questions (RK9-997, callback prefix `pq:`):
+//   A card for every pending `ask_user_questions` issue-thread interaction on an
+//   issue in in_review, blocked or in_progress, so an agent's escalation (e.g. a
+//   support agent asking whether to delete an account) reaches the operator.
+//   Questions addressed to an agent and Agent Chat conversations get no card.
+//   ✍️ Vastaa   → ForceReply prompt per question; the reply is an option number
+//                  (multi-select: "1,3"), free text, or "ohita" for an optional
+//                  question. After the last question the listener posts the
+//                  answers to POST /api/issues/:id/interactions/:iid/respond; the
+//                  server validates them and wakes the assignee by the
+//                  interaction's continuationPolicy. A direct reply to the card
+//                  answers question 1 the same way.
+//   Only the operator answers: a private chat's own user, or a sender listed in
+//   QUESTION_TG_ANSWERER_IDS when TG_CHAT_ID is a group. The question text is
+//   agent-written and may echo an untrusted email: it is neutralised and every
+//   line carries a "│ " prefix. Answered or withdrawn elsewhere → card closed.
+//   Scanned at most every QUESTION_SCAN_INTERVAL_MS (60 s), so a card arrives
+//   within about 1.5 minutes.
+//
 // An approve that times out, loses its connection or gets a 5xx (RK9-502) is never sent
 // again. The listener reads the approval instead and puts its real state on
 // the card: the outcome comment once approved, a fresh card if still pending.
@@ -103,6 +122,12 @@
 //   AAVA_TG_APPROVER_IDS default ""; comma-separated Telegram user ids that may
 //                       sign an Aava ✅ in a group chat. In a private chat the
 //                       chat's own user may sign without the list.
+//   QUESTION_TG_ENABLED default 1; "0" disables the agent question source (RK9-997)
+//   QUESTION_TG_ANSWERER_IDS default ""; comma-separated Telegram user ids that
+//                       may answer an agent question in a group chat. In a
+//                       private chat the chat's own user may answer without it.
+//   PAPERCLIP_UI_URL    default https://paperclip.rk9.fi; base of the issue link
+//                       on a question card
 //
 //   node approval-telegram-listener.mjs            # long-poll listener (systemd)
 //   node approval-telegram-listener.mjs --once     # one scan+drain, then exit (smoke)
@@ -127,12 +152,18 @@ const OUTREACH_ENABLED = (process.env.OUTREACH_TG_ENABLED ?? "1") !== "0";
 const INBOUND_ENABLED = (process.env.INBOUND_TG_ENABLED ?? "1") !== "0";
 const OUTREACH_MAX_OPEN = Math.max(1, Number.parseInt(process.env.OUTREACH_TG_MAX_OPEN ?? "5", 10) || 5);
 const AAVA_COMPANY_PREFIX = (process.env.AAVA_TG_COMPANY_PREFIX ?? "RK9").trim();
-const AAVA_APPROVER_IDS = new Set(
-  (process.env.AAVA_TG_APPROVER_IDS ?? "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter((id) => /^[0-9]{1,20}$/.test(id)),
-);
+const telegramIdSet = (raw) =>
+  new Set(
+    String(raw ?? "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => /^[0-9]{1,20}$/.test(id)),
+  );
+const AAVA_APPROVER_IDS = telegramIdSet(process.env.AAVA_TG_APPROVER_IDS);
+const QUESTION_ENABLED = (process.env.QUESTION_TG_ENABLED ?? "1") !== "0";
+const QUESTION_ANSWERER_IDS = telegramIdSet(process.env.QUESTION_TG_ANSWERER_IDS);
+const QUESTION_SCAN_INTERVAL_MS = 60_000;
+const UI_URL = (process.env.PAPERCLIP_UI_URL || "https://paperclip.rk9.fi").replace(/\/$/, "");
 
 if (!PCP_TOKEN || !TG_TOKEN || !TG_CHAT) {
   console.error("Missing PAPERCLIP_TOKEN / TG_BOT_TOKEN / TG_CHAT_ID");
@@ -233,6 +264,8 @@ function loadState() {
   state.postedOutreach ??= {};
   // RK9-667: per-company ISO high-water mark of the inbound email already handled.
   state.inboundSince ??= {};
+  // RK9-997: open agent question cards, keyed by issue_thread_interactions.id.
+  state.postedQuestions ??= {};
   return state;
 }
 function saveState(state) {
@@ -1001,6 +1034,15 @@ async function scan() {
       console.error("scanInbound:", e.message);
     }
   }
+
+  if (QUESTION_ENABLED && Date.now() - lastQuestionScan >= QUESTION_SCAN_INTERVAL_MS) {
+    lastQuestionScan = Date.now();
+    try {
+      await scanQuestions(companies);
+    } catch (e) {
+      console.error("scanQuestions:", e.message);
+    }
+  }
 }
 
 // ── RK9-667: inbound customer email — one info card per new human message ────
@@ -1038,7 +1080,9 @@ function renderInboundCard(companyName, message, snippet, issue) {
   if (snippet) lines.push("", snippet);
   lines.push("");
   if (issue?.identifier) lines.push(`Tiketti ${issue.identifier} (${issue.status ?? "?"})`);
-  lines.push("ℹ️ Agentti käsittelee viestin. Jos se vastaa, luonnos tulee erillisenä hyväksyntäkorttina.");
+  lines.push(
+    "ℹ️ Agentti käsittelee viestin. Jos se vastaa, luonnos tulee erillisenä hyväksyntäkorttina. Jos se kysyy sinulta, kysymys tulee omana korttinaan.",
+  );
   const text = lines.join("\n");
   return text.length > 4000 ? text.slice(0, 3999) + "…" : text;
 }
@@ -1100,6 +1144,390 @@ async function scanInbound(companies) {
       console.log(`posted inbound ${message.id} (${company.name})`);
     }
   }
+}
+
+// ── RK9-997: agent questions (ask_user_questions) — one card per pending question
+const ASK_USER_QUESTIONS = "ask_user_questions";
+const QUESTION_ISSUE_STATUSES = "in_review,blocked,in_progress";
+// A question the operator cannot see in full in one Telegram message is not
+// answered from Telegram: the card links to Paperclip instead.
+const QUESTION_MAX_COUNT = 20;
+const QUESTION_PROMPT_MAX = 3900;
+const QUESTION_CARD_MAX = 4000;
+const QUESTION_SKIP_WORDS = new Set(["ohita", "skip"]);
+let lastQuestionScan = 0;
+
+// Agent-written text, possibly echoing an untrusted email: neutralised, every
+// line prefixed with "│ " so it cannot pose as a card line, capped at `max`.
+function quotedLines(text, max) {
+  let value = String(text ?? "");
+  if (value.length > max) value = value.slice(0, max - 1).replace(/[\ud800-\udbff]$/, "") + "…";
+  return value.split(LINE_BREAK_RE).map((line) => `│ ${neutralize(line)}`);
+}
+
+const choiceOptions = (question) => question.options.filter((o) => !o.freeText);
+const freeTextOption = (question) => question.options.find((o) => o.freeText) ?? null;
+// Free text only where the form offers it: a freeText option (text questions
+// and custom answers) or an explicit allowOther.
+const acceptsText = (question) => !!freeTextOption(question) || question.options.length === 0 || question.allowOther === true;
+
+// The legacy `questions` array is always present (a questionSet form is
+// projected into it, a text question as a single freeText option).
+function questionsOf(interaction) {
+  const qs = interaction?.payload?.questions;
+  if (!Array.isArray(qs) || qs.length === 0) return null;
+  for (const q of qs) {
+    if (!q || typeof q.id !== "string" || typeof q.prompt !== "string" || !Array.isArray(q.options)) return null;
+    if (!q.options.every((o) => o && typeof o.id === "string" && typeof o.label === "string")) return null;
+  }
+  return qs;
+}
+
+function issueLink(company, issue) {
+  const ref = issue?.identifier || issue?.id;
+  if (!ref || !company?.issuePrefix) return null;
+  return `${UI_URL}/${encodeURIComponent(company.issuePrefix)}/issues/${encodeURIComponent(ref)}`;
+}
+
+const issueLabel = (issue) => (issue?.identifier ? headerText(issue.identifier, 40) : "tiketti ilman tunnistetta");
+
+// The prompt for one question. null: too long to show in full.
+function renderQuestionPrompt(issue, questions, step, error = null) {
+  const q = questions[step];
+  const lines = [];
+  if (error) lines.push(`⚠️ ${error}`, "");
+  lines.push(`✍️ ${issueLabel(issue)} · kysymys ${step + 1}/${questions.length}`);
+  lines.push(...quotedLines(q.prompt, 4000));
+  if (q.helpText) lines.push(...quotedLines(q.helpText, 4000));
+  const choices = choiceOptions(q);
+  if (choices.length) {
+    lines.push(q.selectionMode === "multi" ? "Vaihtoehdot (voit valita useita):" : "Vaihtoehdot:");
+    choices.forEach((o, i) => lines.push(`${i + 1}) ${headerText(o.label, 1000)}`));
+  }
+  const how = [];
+  if (choices.length) how.push(q.selectionMode === "multi" ? "numeroilla (esim. 1,3)" : "numerolla");
+  if (acceptsText(q)) how.push(choices.length ? "omalla tekstillä" : "tekstillä");
+  let footer = `Vastaa TÄHÄN viestiin ${how.join(" tai ")}.`;
+  if (q.required === false) footer += ` "ohita" jättää kysymyksen vastaamatta.`;
+  lines.push("", footer);
+  const text = lines.join("\n");
+  return text.length > QUESTION_PROMPT_MAX ? null : text;
+}
+
+const questionAnswerable = (issue, questions) =>
+  questions.length <= QUESTION_MAX_COUNT &&
+  questions.every((_, i) => renderQuestionPrompt(issue, questions, i, "x".repeat(200)) !== null);
+
+async function renderQuestionCard(company, issue, interaction, questions, answerable) {
+  const lines = [`❓ Agentin kysymys — ${headerText(company.name, 100)}`];
+  lines.push(`Tiketti: ${issueLabel(issue)} — ${headerText(issue.title, 200)}`.trimEnd());
+  if (UUID_RE.test(interaction.createdByAgentId ?? "")) {
+    const agentRes = await pcp("GET", `/agents/${interaction.createdByAgentId}`);
+    if (agentRes.ok && typeof agentRes.json?.name === "string") lines.push(`Kysyjä: ${headerText(agentRes.json.name, 100)}`);
+  }
+  if (typeof issue.originKind === "string" && issue.originKind.startsWith("email")) {
+    lines.push("⚠️ Tiketti syntyi saapuvasta sähköpostista: kysymys voi toistaa asiakkaan tekstiä.");
+  }
+  if (interaction.title) lines.push(...quotedLines(interaction.title, 240));
+  questions.forEach((q, i) => {
+    lines.push("", `${i + 1}/${questions.length}`, ...quotedLines(q.prompt, 600));
+    const choices = choiceOptions(q);
+    choices.slice(0, 10).forEach((o, j) => lines.push(`   ${j + 1}) ${headerText(o.label, 120)}`));
+    if (choices.length > 10) lines.push(`   … ja ${choices.length - 10} muuta`);
+  });
+  lines.push("");
+  if (interaction.continuationPolicy === "none") {
+    lines.push("ℹ️ Vastaus ei herätä agenttia.");
+  } else {
+    const wake = await renderWakeLine(issue);
+    if (wake) lines.push(wake);
+  }
+  const link = issueLink(company, issue);
+  if (link) lines.push(link);
+  lines.push(
+    answerable
+      ? "Vastaa painamalla ✍️ Vastaa tai vastaamalla tähän viestiin."
+      : "Kysymys ei mahdu Telegramiin — vastaa Paperclipissä.",
+  );
+  let text = lines.join("\n");
+  if (text.length > QUESTION_CARD_MAX) text = text.slice(0, QUESTION_CARD_MAX - 1).replace(/[\ud800-\udbff]$/, "") + "…";
+  return text;
+}
+
+const buildQuestionMarkup = (interactionId) => ({
+  inline_keyboard: [[{ text: "✍️ Vastaa", callback_data: `pq:s:${interactionId}` }]],
+});
+
+// One reply → one answer, or an error the operator sees. The server validates
+// the final answers again (required, options, selection mode, patterns).
+function parseQuestionReply(question, raw) {
+  const value = String(raw ?? "").trim();
+  if (QUESTION_SKIP_WORDS.has(value.toLowerCase())) {
+    if (question.required === false) return { answer: { questionId: question.id, optionIds: [] } };
+    return { error: "Tähän kysymykseen on pakko vastata." };
+  }
+  if (!value) return { error: "Tyhjä vastaus." };
+  const choices = choiceOptions(question);
+  if (choices.length && /^\d+(\s*[,\s]\s*\d+)*$/.test(value)) {
+    const numbers = value.split(/[\s,]+/).map(Number);
+    if (new Set(numbers).size !== numbers.length || numbers.some((n) => !Number.isInteger(n) || n < 1 || n > choices.length)) {
+      return { error: `Valitse numero väliltä 1–${choices.length}, ei toistoja.` };
+    }
+    if (question.selectionMode !== "multi" && numbers.length !== 1) return { error: "Valitse yksi vaihtoehto." };
+    return { answer: { questionId: question.id, optionIds: numbers.map((n) => choices[n - 1].id) } };
+  }
+  if (!acceptsText(question)) return { error: "Vastaa vaihtoehdon numerolla." };
+  const free = freeTextOption(question);
+  return { answer: { questionId: question.id, optionIds: free ? [free.id] : [], otherText: value } };
+}
+
+function answerSummary(questions, answers) {
+  return questions
+    .map((q, i) => {
+      const a = answers.find((x) => x.questionId === q.id);
+      let shown = "(ohitettu)";
+      if (a?.otherText) shown = a.otherText;
+      else if (a?.optionIds?.length) {
+        shown = a.optionIds.map((id) => q.options.find((o) => o.id === id)?.label ?? id).join(", ");
+      }
+      return `${i + 1}. ${headerText(shown, 300)}`;
+    })
+    .join("\n");
+}
+
+// RK9-997: only the operator answers. A private chat's own user, or a sender
+// listed in QUESTION_TG_ANSWERER_IDS (a group chat).
+function questionAnswererOk(chat, from) {
+  const sender = String(from?.id ?? "");
+  if (!sender || String(chat?.id ?? "") !== TG_CHAT) return false;
+  if (chat.type === "private" && sender === String(chat.id)) return true;
+  return QUESTION_ANSWERER_IDS.has(sender);
+}
+
+// The live interaction. { interaction } when the read worked (null: not on the
+// issue any more), { error } when it did not.
+async function fetchInteraction(issueId, interactionId) {
+  try {
+    const res = await pcp("GET", `/issues/${issueId}/interactions`);
+    if (res.status === 404) return { interaction: null, gone: true };
+    if (!res.ok || !Array.isArray(res.json)) return { error: `HTTP ${res.status}` };
+    return { interaction: res.json.find((x) => x?.id === interactionId) ?? null };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+function closeQuestion(interactionId, text) {
+  const entry = state.postedQuestions[interactionId];
+  if (!entry) return Promise.resolve();
+  delete state.postedQuestions[interactionId];
+  for (const [key, p] of Object.entries(state.notePrompts)) {
+    if (p.kind === "question" && p.interactionId === interactionId) delete state.notePrompts[key];
+  }
+  saveState(state);
+  return editDone(entry.messageId, `${text}\n${entry.label ?? ""}`.trimEnd());
+}
+
+async function scanQuestions(companies) {
+  const seen = new Set();
+  const scannedCompanies = new Set();
+  for (const company of companies) {
+    const list = await pcp(
+      "GET",
+      `/companies/${company.id}/issues?status=${QUESTION_ISSUE_STATUSES}&limit=500`,
+    );
+    if (!list.ok || !Array.isArray(list.json)) continue;
+    let complete = true;
+    for (const issue of list.json) {
+      if (!issue?.id || issue.conversationAgentId) continue; // Agent Chat: answered in the chat
+      const res = await pcp("GET", `/issues/${issue.id}/interactions`);
+      if (!res.ok || !Array.isArray(res.json)) {
+        complete = false;
+        continue;
+      }
+      for (const interaction of res.json) {
+        if (interaction?.kind !== ASK_USER_QUESTIONS || interaction.status !== "pending") continue;
+        if (interaction.addresseeAgentId) continue; // asked of an agent, not of a person
+        if (!UUID_RE.test(interaction.id ?? "")) continue;
+        seen.add(interaction.id);
+        if (state.postedQuestions[interaction.id]) continue;
+        const questions = questionsOf(interaction);
+        if (!questions) {
+          console.error(`question ${interaction.id}: unreadable payload — no card`);
+          continue;
+        }
+        const answerable = questionAnswerable(issue, questions);
+        let text;
+        try {
+          text = await renderQuestionCard(company, issue, interaction, questions, answerable);
+        } catch (e) {
+          console.error(`render question ${interaction.id}:`, e.message);
+          continue;
+        }
+        const msg = await tg("sendMessage", {
+          chat_id: TG_CHAT,
+          text,
+          ...(answerable ? { reply_markup: buildQuestionMarkup(interaction.id) } : {}),
+          link_preview_options: { is_disabled: true },
+        });
+        if (!msg?.ok) {
+          console.error("sendMessage (question) failed:", msg?.description);
+          continue;
+        }
+        state.postedQuestions[interaction.id] = {
+          messageId: msg.result.message_id,
+          issueId: issue.id,
+          companyId: company.id,
+          answerable,
+          label: `Tiketti: ${issueLabel(issue)}`,
+          at: Date.now(),
+        };
+        saveState(state);
+        console.log(`posted question ${interaction.id} (${company.name})`);
+      }
+    }
+    if (complete) scannedCompanies.add(company.id);
+  }
+
+  // answered, withdrawn or expired elsewhere → close the Telegram card too
+  for (const [interactionId, entry] of Object.entries(state.postedQuestions)) {
+    if (seen.has(interactionId) || entry.handling || !scannedCompanies.has(entry.companyId)) continue;
+    const live = await fetchInteraction(entry.issueId, interactionId);
+    if (live.error) continue;
+    if (live.interaction?.status === "pending") continue; // issue left the scanned statuses; keep the card
+    await closeQuestion(interactionId, `☑️ Käsitelty muualla (${live.interaction?.status ?? "poistettu"}).`);
+  }
+}
+
+async function sendQuestionPrompt(interactionId, entry, issue, questions, step, answers, error = null) {
+  const text = renderQuestionPrompt(issue, questions, step, error);
+  if (!text) {
+    await tg("sendMessage", { chat_id: TG_CHAT, text: "Kysymys ei mahdu Telegramiin — vastaa Paperclipissä." });
+    return;
+  }
+  const prompt = await tg("sendMessage", {
+    chat_id: TG_CHAT,
+    text,
+    reply_markup: { force_reply: true },
+    link_preview_options: { is_disabled: true },
+  });
+  if (prompt?.ok) {
+    state.notePrompts[String(prompt.result.message_id)] = {
+      kind: "question",
+      interactionId,
+      step,
+      answers,
+      at: Date.now(),
+    };
+    saveState(state);
+  }
+}
+
+// The live, still pending interaction and its issue, or null after the card
+// was closed or the operator was told why not.
+async function liveQuestion(interactionId, entry) {
+  const live = await fetchInteraction(entry.issueId, interactionId);
+  if (live.error) {
+    await tg("sendMessage", { chat_id: TG_CHAT, text: "Kysymystä ei voitu lukea — yritä hetken päästä uudelleen." });
+    return null;
+  }
+  if (live.interaction?.status !== "pending") {
+    await closeQuestion(interactionId, `☑️ Käsitelty muualla (${live.interaction?.status ?? "poistettu"}).`);
+    await tg("sendMessage", { chat_id: TG_CHAT, text: "Kysymys on jo käsitelty — vastausta ei tallennettu." });
+    return null;
+  }
+  const questions = questionsOf(live.interaction);
+  const issueRes = await pcp("GET", `/issues/${entry.issueId}`);
+  const issue = issueRes.ok ? issueRes.json : { id: entry.issueId };
+  if (!questions || !questionAnswerable(issue, questions)) {
+    await tg("sendMessage", { chat_id: TG_CHAT, text: "Kysymys ei mahdu Telegramiin — vastaa Paperclipissä." });
+    return null;
+  }
+  return { interaction: live.interaction, issue, questions };
+}
+
+async function handleQuestionCallback(cq, interactionId) {
+  if (!questionAnswererOk(cq.message?.chat, cq.from)) {
+    console.error(`question ${interactionId}: tap refused, sender ${String(cq.from?.id ?? "?")} is not an answerer`);
+    await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "Vain operaattori voi vastata." });
+    return;
+  }
+  const entry = state.postedQuestions[interactionId];
+  if (!entry || cq.message?.message_id !== entry.messageId) {
+    await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "Kortti on vanhentunut — vastaa Paperclipissä." });
+    return;
+  }
+  if (entry.handling) {
+    await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "Vastausta tallennetaan — odota hetki." });
+    return;
+  }
+  await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "Kirjoita vastaus vastauksena." });
+  const live = await liveQuestion(interactionId, entry);
+  if (!live) return;
+  await sendQuestionPrompt(interactionId, entry, live.issue, live.questions, 0, []);
+}
+
+async function handleQuestionReply(msg, prompt) {
+  if (!questionAnswererOk(msg.chat, msg.from)) {
+    console.error(`question ${prompt.interactionId}: reply refused, sender ${String(msg.from?.id ?? "?")} is not an answerer`);
+    return;
+  }
+  const entry = state.postedQuestions[prompt.interactionId];
+  if (!entry) {
+    await tg("sendMessage", { chat_id: TG_CHAT, text: "Kysymys on jo käsitelty — vastausta ei tallennettu." });
+    return;
+  }
+  if (entry.handling) {
+    await tg("sendMessage", { chat_id: TG_CHAT, text: "Vastausta tallennetaan jo — odota hetki." });
+    return;
+  }
+  const live = await liveQuestion(prompt.interactionId, entry);
+  if (!live) return;
+  const { issue, questions } = live;
+  const step = Number.isSafeInteger(prompt.step) && prompt.step >= 0 && prompt.step < questions.length ? prompt.step : 0;
+  const answers = Array.isArray(prompt.answers) ? prompt.answers.filter((a) => a.questionId !== questions[step].id) : [];
+  const parsed = parseQuestionReply(questions[step], msg.text);
+  if (parsed.error) {
+    await sendQuestionPrompt(prompt.interactionId, entry, issue, questions, step, answers, parsed.error);
+    return;
+  }
+  answers.push(parsed.answer);
+  if (step + 1 < questions.length) {
+    await sendQuestionPrompt(prompt.interactionId, entry, issue, questions, step + 1, answers);
+    return;
+  }
+
+  // Every question answered: in question order, only ids the live payload holds.
+  const ordered = questions.map((q) => answers.find((a) => a.questionId === q.id)).filter(Boolean);
+  entry.handling = true;
+  saveState(state);
+  let res;
+  try {
+    res = await pcp("POST", `/issues/${entry.issueId}/interactions/${prompt.interactionId}/respond`, { answers: ordered });
+  } catch (e) {
+    // The answer may or may not be saved; the next scan closes the card if it is.
+    console.error(`question ${prompt.interactionId}: respond failed:`, e.message);
+    delete entry.handling;
+    saveState(state);
+    await tg("sendMessage", {
+      chat_id: TG_CHAT,
+      text: "⚠️ Yhteys katkesi — vastauksen tila ei ole varma. Kortti sulkeutuu, jos vastaus tallentui; muuten vastaa uudelleen.",
+    });
+    return;
+  }
+  delete entry.handling;
+  if (res.ok) {
+    await closeQuestion(prompt.interactionId, `✅ Vastattu Telegramista\n${answerSummary(questions, ordered)}`);
+    console.log(`answered question ${prompt.interactionId}`);
+    return;
+  }
+  saveState(state);
+  const reason = headerText(res.json?.error ?? `HTTP ${res.status}`, 300);
+  console.error(`question ${prompt.interactionId}: respond HTTP ${res.status}: ${reason}`);
+  await tg("sendMessage", {
+    chat_id: TG_CHAT,
+    text: `⚠️ Vastausta ei tallennettu: ${reason}\nPaina kortin ✍️ Vastaa ja yritä uudelleen, tai vastaa Paperclipissä.`,
+  });
 }
 
 // ── RK9-222: outreach drafts — post up to OUTREACH_MAX_OPEN cards, close decided ones
@@ -1406,6 +1834,11 @@ async function handleCallback(cq) {
     await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "Ei oikeutta." });
     return;
   }
+  const mq = /^pq:s:([0-9a-f-]{36})$/.exec(cq.data ?? "");
+  if (mq) {
+    await handleQuestionCallback(cq, mq[1]);
+    return;
+  }
   const mo = /^po:([ar]):([0-9a-f-]{36})$/.exec(cq.data ?? "");
   if (mo) {
     await handleOutreachCallback(cq, mo[1], mo[2]);
@@ -1649,7 +2082,20 @@ async function handleMessage(msg) {
   const repliedTo = msg.reply_to_message?.message_id;
   if (!repliedTo) return;
   const prompt = state.notePrompts[String(repliedTo)];
-  if (!prompt) return;
+  if (!prompt) {
+    // RK9-997: a direct reply to a question card answers its first question.
+    const card = Object.entries(state.postedQuestions).find(([, e]) => e.messageId === repliedTo && e.answerable);
+    if (card) await handleQuestionReply(msg, { kind: "question", interactionId: card[0], step: 0, answers: [] });
+    return;
+  }
+  if (prompt.kind === "question") {
+    // Kept until answered: a reply refused for its sender must not burn the prompt.
+    if (!questionAnswererOk(msg.chat, msg.from)) return;
+    delete state.notePrompts[String(repliedTo)];
+    saveState(state);
+    await handleQuestionReply(msg, prompt);
+    return;
+  }
   const note = (msg.text ?? "").trim() || "(ei perustelua)";
   delete state.notePrompts[String(repliedTo)];
   if (prompt.kind === "outreach") {
@@ -1678,7 +2124,9 @@ function pruneNotePrompts() {
   for (const [key, p] of Object.entries(state.notePrompts)) {
     if (p.at < cutoff) {
       delete state.notePrompts[key];
-      if (p.kind === "outreach") {
+      if (p.kind === "question") {
+        // nothing to release: the card's ✍️ Vastaa starts over
+      } else if (p.kind === "outreach") {
         if (state.postedOutreach[p.outreachMessageId]) delete state.postedOutreach[p.outreachMessageId].handling;
       } else if (state.posted[p.approvalId]) {
         delete state.posted[p.approvalId].handling;

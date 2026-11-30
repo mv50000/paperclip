@@ -193,7 +193,7 @@ describe("approval-telegram-listener — inbound customer email (RK9-667)", () =
         "Hei, onko aika vapaana?\n\nTerveisin 1",
         "",
         "Tiketti SAA-77 (in_review)",
-        "ℹ️ Agentti käsittelee viestin. Jos se vastaa, luonnos tulee erillisenä hyväksyntäkorttina.",
+        "ℹ️ Agentti käsittelee viestin. Jos se vastaa, luonnos tulee erillisenä hyväksyntäkorttina. Jos se kysyy sinulta, kysymys tulee omana korttinaan.",
       ].join("\n"),
     );
     expect(card.text).not.toContain("vanha lainaus");
