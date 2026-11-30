@@ -1,7 +1,8 @@
 # Telegram approval gate for Paperclip email_send approvals (RK9-85), outreach
 # drafts (RK9-222, docs/implementation-notes/outreach-telegram-approvals.md) and
 # signed Aava send approvals (RK9-894, RK9-922,
-# docs/implementation-notes/aava-send-telegram-cards.md).
+# docs/implementation-notes/aava-send-telegram-cards.md) and agent questions
+# (RK9-997, docs/implementation-notes/agent-question-telegram-cards.md).
 #
 # RK9-922: the listener runs as its own system user pcp-approve, not as
 # paperclip: Paperclip agents run as paperclip and must not read the Aava
@@ -15,7 +16,7 @@
 #   # create the env file only once: a re-run must not empty an existing file
 #   test -e /etc/paperclip/approval-telegram.env || install -m 600 -o root -g root /dev/null /etc/paperclip/approval-telegram.env
 #   # fill: PAPERCLIP_API_URL, PAPERCLIP_TOKEN (board), TG_BOT_TOKEN, TG_CHAT_ID
-#   # optional: AAVA_TG_APPROVER_IDS (needed only when TG_CHAT_ID is a group)
+#   # optional: AAVA_TG_APPROVER_IDS, QUESTION_TG_ANSWERER_IDS (needed only when TG_CHAT_ID is a group)
 #   install -o pcp-approve -g pcp-approve -m 0400 <generated key> /etc/paperclip/aava-approve-ed25519.key
 #   # /etc/paperclip must be traversable (o+x) by pcp-approve
 #   # move the old state once (open Aava cards are re-posted with a row MAC):
