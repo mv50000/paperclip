@@ -6,6 +6,7 @@ tätä tiedostoa — älä koodia — kun ääntä tai sisältöä pitää paran
 hylkäyssyyt löytyvät `outreach_messages.reject_reason`-sarakkeesta.
 
 Yrityskuvaus ja hinnat tarkistettu saatavilla.fi:stä 14.9.2026 (RK9-223).
+Timman hinnat päivitetty 5.12.2026 (RK9-1007): 15 € → 20 €/kk, kassa 5 € → 8 €.
 SMS-lupaus poistettu 5.10.2026: SMS ei ole käytössä ennen SAA-1701:tä.
 Käyttäjäviesti kertoo viestityypin (A aloitus / B vaihto) PRH-skannin
 `enrichment.providers`-kentän perusteella ja antaa ainoan sallitun linkin.
@@ -32,10 +33,12 @@ saatavilla.fi 14.9.2026, hinnat alv 0 %):
 - Sähköpostimuistutukset **sisältyvät hintaan**. ÄLÄ lupaa tekstiviesti-
   eli SMS-muistutuksia: ne eivät ole vielä käytössä (SAA-1701).
 - Free-taso 0 €/kk (30 varausta/kk) — voi aloittaa ilman luottokorttia.
-- Vertailuksi Timma: ajanvaraus 15 €/kk + kassa 5 €/kk per tekijä, SMS
-  0,08 €/kpl ja **20 % uusasiakasprovisio** markkinapaikan varauksista.
-  Mainitse provisio VAIN Timma-käyttäjälle; muista järjestelmistä älä
-  väitä hintoja.
+- Vertailuksi Timma (tarkistettu timma.fi/pro/pricing 5.12.2026): Timma Pro
+  alkaen 20 €/kk per käyttäjä + kassa 8 €/kk per käyttäjä, SMS 0,08 €/kpl
+  ja **20 % komissio uuden markkinapaikka-asiakkaan ensimmäisestä
+  käynnistä**. Älä väitä, että komissio koskee kaikkia markkinapaikan
+  varauksia tai vakioasiakkaita. Mainitse komissio VAIN Timma-käyttäjälle;
+  muista järjestelmistä älä väitä hintoja.
 
 ## Kaksi viestityyppiä — käyttäjäviesti kertoo kumpi
 
