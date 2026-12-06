@@ -182,8 +182,22 @@ export function buildDraftUserMessage(facts: DraftProspectFacts): string {
 }
 
 const HOME_REGION = "kanta-häme";
-/** Regions that border Kanta-Häme: the sender may say "naapuriseudulta" only to these. */
-const NEIGHBOUR_REGIONS = new Set(["varsinais-suomi", "pirkanmaa", "uusimaa", "päijät-häme"]);
+/**
+ * Municipalities outside Kanta-Häme whose sub-region borders the Forssa
+ * sub-region (the 20.11.2026 import, campaign `rk9-sivustot-naapurikunnat-2026-11`).
+ * The sender may say "naapuriseudulta" only to these: a whole region is too
+ * wide (Forssa is no neighbour of Turku or Tampere).
+ */
+const NEIGHBOUR_MUNICIPALITIES = new Set([
+  "somero",
+  "loimaa",
+  "koski tl",
+  "pöytyä",
+  "urjala",
+  "akaa",
+  "valkeakoski",
+  "punkalaidun",
+]);
 
 function cleanPlace(value: string | null | undefined): string | null {
   const trimmed = value?.normalize("NFC").replace(/\s+/g, " ").trim();
@@ -198,8 +212,9 @@ export function isKantaHameRegion(region: string | null | undefined): boolean {
 
 /**
  * RK9-1016: the recipient's location line for the rk9 user turn. The template
- * allows locality and the Kanta-Häme scan only for a Kanta-Häme recipient, so
- * every other recipient gets an explicit "not Kanta-Häme" instruction.
+ * allows locality only for a Kanta-Häme recipient, so every other recipient
+ * gets an explicit "not Kanta-Häme" instruction. No recipient gets a scan
+ * reference: the template forbids it for all.
  */
 export function buildRk9LocationLine(municipality: string | null | undefined, region: string | null | undefined): string {
   const town = cleanPlace(municipality);
@@ -209,7 +224,7 @@ export function buildRk9LocationLine(municipality: string | null | undefined, re
     return `Vastaanottajan sijainti: ${place}. → Vastaanottaja on Kanta-Hämeestä: paikallisuuden saa mainita yhdellä sanalla.`;
   }
   const notHome = "Älä väitä vastaanottajaa kantahämäläiseksi tai paikalliseksi, älä mainitse Kanta-Hämettä äläkä viittaa skannaukseen.";
-  if (area && NEIGHBOUR_REGIONS.has(area.toLowerCase())) {
+  if (area && town && NEIGHBOUR_MUNICIPALITIES.has(town.toLowerCase())) {
     return `Vastaanottajan sijainti: ${place}. → Vastaanottaja EI ole Kanta-Hämeestä. ${notHome} Lähettäjän sijainnin saa kertoa kerran neutraalisti, esimerkiksi "Forssasta, naapuriseudulta".`;
   }
   if (area) {

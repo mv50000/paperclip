@@ -150,11 +150,20 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     expect(strip(home)).toBe(strip(neighbour));
   });
 
-  it("rk9: a Pirkanmaa recipient is a neighbour, a distant or unknown region gets no locality", () => {
+  it("rk9: a neighbour municipality may hear 'naapuriseudulta', a distant or unknown one gets no locality", () => {
     const base = { company: "rk9" as const, orgName: "A", observation: null, websiteUrl: null };
     const pirkanmaa = buildDraftUserMessage({ ...base, municipality: "Akaa", region: "Pirkanmaa" });
     expect(pirkanmaa).toContain("Vastaanottaja EI ole Kanta-Hämeestä.");
     expect(pirkanmaa).toContain("naapuriseudulta");
+
+    // A bordering region is not enough: Forssa is no neighbour of Tampere or Turku.
+    for (const [municipality, region] of [["Tampere", "Pirkanmaa"], ["Turku", "Varsinais-Suomi"], [null, "Pirkanmaa"]]) {
+      const wide = buildDraftUserMessage({ ...base, municipality, region });
+      expect(wide).toContain("Vastaanottaja EI ole Kanta-Hämeestä.");
+      expect(wide).toContain("Älä mainitse paikallisuutta.");
+      expect(wide).not.toContain("naapuriseudulta");
+    }
+    expect(buildDraftUserMessage({ ...base, municipality: "Koski Tl", region: "Varsinais-Suomi" })).toContain("naapuriseudulta");
 
     const far = buildDraftUserMessage({ ...base, municipality: "Rovaniemi", region: "Lappi" });
     expect(far).toContain("kotikunta Rovaniemi, maakunta Lappi");
