@@ -73,6 +73,14 @@ export interface DraftProspectFacts {
    * (`enrichment.php.version`). An end-of-life branch turns type B into type C.
    */
   phpVersion?: string | null;
+  /** RK9-1016 (rk9 only): the recipient's home municipality (`enrichment.municipality`, e.g. "Somero"). */
+  municipality?: string | null;
+  /**
+   * RK9-1016 (rk9 only): the recipient's region (`enrichment.region`, e.g.
+   * "Kanta-Häme", "Varsinais-Suomi"). Only a Kanta-Häme recipient may be
+   * called local; the model gets the region so it cannot assume Kanta-Häme.
+   */
+  region?: string | null;
 }
 
 /**
@@ -173,6 +181,43 @@ export function buildDraftUserMessage(facts: DraftProspectFacts): string {
   ].join("\n");
 }
 
+const HOME_REGION = "kanta-häme";
+/** Regions that border Kanta-Häme: the sender may say "naapuriseudulta" only to these. */
+const NEIGHBOUR_REGIONS = new Set(["varsinais-suomi", "pirkanmaa", "uusimaa", "päijät-häme"]);
+
+function cleanPlace(value: string | null | undefined): string | null {
+  const trimmed = value?.normalize("NFC").replace(/\s+/g, " ").trim();
+  return trimmed ? trimmed : null;
+}
+
+/** True when `region` names Kanta-Häme ("Kanta-Häme", "KANTA-HÄME", "Kanta-Hame"). */
+export function isKantaHameRegion(region: string | null | undefined): boolean {
+  const key = cleanPlace(region)?.toLowerCase();
+  return key === HOME_REGION || key === "kanta-hame";
+}
+
+/**
+ * RK9-1016: the recipient's location line for the rk9 user turn. The template
+ * allows locality and the Kanta-Häme scan only for a Kanta-Häme recipient, so
+ * every other recipient gets an explicit "not Kanta-Häme" instruction.
+ */
+export function buildRk9LocationLine(municipality: string | null | undefined, region: string | null | undefined): string {
+  const town = cleanPlace(municipality);
+  const area = cleanPlace(region);
+  const place = [town ? `kotikunta ${town}` : null, area ? `maakunta ${area}` : null].filter(Boolean).join(", ");
+  if (isKantaHameRegion(area)) {
+    return `Vastaanottajan sijainti: ${place}. → Vastaanottaja on Kanta-Hämeestä: paikallisuuden saa mainita yhdellä sanalla.`;
+  }
+  const notHome = "Älä väitä vastaanottajaa kantahämäläiseksi tai paikalliseksi, älä mainitse Kanta-Hämettä äläkä viittaa skannaukseen.";
+  if (area && NEIGHBOUR_REGIONS.has(area.toLowerCase())) {
+    return `Vastaanottajan sijainti: ${place}. → Vastaanottaja EI ole Kanta-Hämeestä. ${notHome} Lähettäjän sijainnin saa kertoa kerran neutraalisti, esimerkiksi "Forssasta, naapuriseudulta".`;
+  }
+  if (area) {
+    return `Vastaanottajan sijainti: ${place}. → Vastaanottaja EI ole Kanta-Hämeestä. ${notHome} Älä mainitse paikallisuutta.`;
+  }
+  return `Vastaanottajan maakuntaa ei tiedetä${town ? ` (kotikunta ${town})` : ""}. → ${notHome} Älä mainitse paikallisuutta.`;
+}
+
 /**
  * RK9-349: the rk9 template sells a website, not booking — so no provider
  * line; the branch is "is there a website at all" (docs/outreach/templates/rk9.md, A/B),
@@ -187,6 +232,7 @@ function buildRk9UserMessage(facts: DraftProspectFacts, observationLine: string)
   return [
     `Yrityksen nimi: ${facts.orgName}`,
     websiteLine,
+    buildRk9LocationLine(facts.municipality, facts.region),
     observationLine,
     RK9_NO_LINK_LINE,
     "",
@@ -333,7 +379,14 @@ export async function draftMessageForProspect(
   }
 
   const enrichment = prospect.enrichment as
-    | { website?: { snippet?: string; url?: string }; php?: { version?: unknown }; providers?: unknown; seg?: string }
+    | {
+        website?: { snippet?: string; url?: string };
+        php?: { version?: unknown };
+        providers?: unknown;
+        seg?: string;
+        municipality?: unknown;
+        region?: unknown;
+      }
     | null;
   const system = loadTemplate(company);
   const user =
@@ -344,6 +397,8 @@ export async function draftMessageForProspect(
           observation: enrichment?.website?.snippet ?? null,
           websiteUrl: enrichment?.website?.url || prospect.sourceUrl || null,
           phpVersion: typeof enrichment?.php?.version === "string" ? enrichment.php.version : null,
+          municipality: typeof enrichment?.municipality === "string" ? enrichment.municipality : null,
+          region: typeof enrichment?.region === "string" ? enrichment.region : null,
         })
       : buildDraftUserMessage({
           orgName: prospect.orgName,

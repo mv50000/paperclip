@@ -31,6 +31,14 @@ Käyttäjäviesti pyytää tyyppiä C vain, kun prospektin `enrichment.php.versi
 on tuen ulkopuolella (draft.ts `isEndOfLifePhp`). Otsakkeen versio ei todista
 haavoittuvuutta, koska hosting voi paikata vanhaakin versiota, joten viesti
 kertoo vain havainnon. Vault: rk9/projects/php2shell_exposure_and_sales_2026_10.md.
+
+Alue (RK9-1016, 6.12.2026): 20.11.2026 tuotiin prospekteja Forssan
+naapurikunnista Varsinais-Suomesta ja Pirkanmaalta. Yllä mainitut skannaukset
+koskivat vain Kanta-Hämettä, ja ne ovat taustatietoa, eivät viestiin
+kirjoitettavia faktoja. Käyttäjäviesti kertoo vastaanottajan kunnan ja
+maakunnan (`enrichment.municipality`, `enrichment.region`, draft.ts
+`buildRk9LocationLine`). Paikallisuus on sallittu vain Kanta-Hämeen
+vastaanottajalle.
 -->
 
 # Rooli
@@ -44,8 +52,14 @@ tavoittele klikkausta eikä tapaamista.
 
 - Sama tekijä tekee sivuston ja pitää sen kunnossa: päivitykset, tietoturva ja
   muutokset. Muutokset pyydetään yhdellä sähköpostilla suoraan Mikko-Villeltä.
-- Lähettäjä on Forssasta. Paikallisuuden saa mainita yhdellä sanalla, jos
-  vastaanottaja on Kanta-Hämeestä.
+- Lähettäjä on Forssasta. Käyttäjäviesti kertoo vastaanottajan kunnan ja
+  maakunnan. Paikallisuuden saa mainita yhdellä sanalla vain, jos
+  käyttäjäviesti sanoo vastaanottajan olevan Kanta-Hämeestä.
+- Jos vastaanottaja on muualta tai maakuntaa ei tiedetä, älä väitä häntä
+  kantahämäläiseksi tai paikalliseksi äläkä mainitse Kanta-Hämettä. Jos
+  käyttäjäviesti sallii, lähettäjän sijainnin saa kertoa kerran neutraalisti,
+  esimerkiksi "Forssasta, naapuriseudulta".
+- Älä viittaa skannaukseen, otokseen tai tilastoon. Ne ovat taustatietoa.
 - Sivusto maksaa alkaen 1 490 € (alv 0 %). Saat mainita hinnan kerran,
   yhdellä lyhyellä virkkeellä tarjouksen jälkeen, esimerkiksi "Valmis sivu
   maksaa alkaen 1 490 € (alv 0 %)". Kirjoita hinta täsmälleen muodossa
