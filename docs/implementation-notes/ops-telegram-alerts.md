@@ -11,8 +11,8 @@ jäävät lokiin ja UI:hin, eikä liveness watchdogia palauteta.
 
 ## Säännöt
 
-- Molemmat lukevat `TG_BOT_TOKEN`:n ja `TG_CHAT_ID`:n ympäristöstä. Nimet ovat samat kuin
-  `/etc/paperclip/approval-telegram.env`:ssä.
+- Molemmat lukevat `TG_BOT_TOKEN`:n ja `TG_CHAT_ID`:n ympäristöstä. Arvot tulevat tiedostosta
+  `/etc/paperclip/ops-telegram.env`. Tiedostossa on vain nämä kaksi avainta.
 - Puuttuva tai virheellinen arvo kirjoittaa yhden WARN-rivin. Vahti jatkaa ilman lähetystä.
   Webhook-monitori ajetaan tunneittain, joten WARN-rivi tulee kerran per ajo.
 - Token ei näy argv:ssä eikä lokissa. io-watch antaa URL:n curlille stdinistä (`-K -`)
@@ -26,13 +26,20 @@ jäävät lokiin ja UI:hin, eikä liveness watchdogia palauteta.
 
 ## Käyttöönotto (parent, mergen jälkeen)
 
-Yksiköt eivät ole repossa. Lisää kumpaankin yksikköön rivi
-`EnvironmentFile=-/etc/paperclip/approval-telegram.env`:
+Yksiköt eivät ole repossa. Kummallakin yksiköllä on drop-in `20-ops-telegram.conf`, jossa on rivi
+`EnvironmentFile=-/etc/paperclip/ops-telegram.env`:
 
-- `paperclip-webhook-monitor.service`
-- `paperclip-io-watch.service`
+- `/etc/systemd/system/paperclip-webhook-monitor.service.d/20-ops-telegram.conf`
+- `/etc/systemd/system/paperclip-io-watch.service.d/20-ops-telegram.conf`
 
-Aja sitten `sudo systemctl daemon-reload` ja `sudo systemctl restart paperclip-io-watch`.
+Älä osoita yksiköitä tiedostoon `/etc/paperclip/approval-telegram.env`. Siinä on myös
+hyväksyntäbotin muita avaimia, joita vahdit eivät tarvitse.
+
+**Bot-tokenin kierto:** sama token on kahdessa tiedostossa. Päivitä `TG_BOT_TOKEN` sekä
+tiedostoon `/etc/paperclip/ops-telegram.env` että tiedostoon `/etc/paperclip/approval-telegram.env`.
+Jos päivität vain toisen, toinen lähettäjä hiljenee ja kirjoittaa pelkän WARN-rivin.
+
+Aja muutoksen jälkeen `sudo systemctl daemon-reload` ja `sudo systemctl restart paperclip-io-watch`.
 Webhook-monitori lukee uuden ympäristön seuraavalla ajastetulla ajolla. Ilman yksikkömuutosta
 vahdit toimivat kuten ennen ja kirjoittavat yhden WARN-rivin.
 
