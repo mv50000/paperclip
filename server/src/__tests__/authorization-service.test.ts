@@ -2248,6 +2248,46 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  it("RK9-984: a project-scoped task bridge key cannot attach a child to an out-of-scope parent via the child's project", async () => {
+    const company = await createCompany(db, "TaskBridgeParent");
+    const bridgeAgent = await createAgent(db, company.id);
+    const projectP = await createProject(db, company.id, "P");
+    const projectQ = await createProject(db, company.id, "Q");
+    const parentInP = await createIssue(db, company.id, { projectId: projectP.id });
+    const parentInQ = await createIssue(db, company.id, { projectId: projectQ.id });
+    const approvedRoot = await createIssue(db, company.id);
+    const approvedDescendant = await createIssue(db, company.id, { parentId: approvedRoot.id });
+    const projectActor = {
+      type: "agent" as const,
+      agentId: bridgeAgent.id,
+      companyId: company.id,
+      source: "agent_key" as const,
+      keyId: randomUUID(),
+      keyScope: { kind: "task_bridge" as const, projectIds: [projectP.id] },
+    };
+    const parentActor = {
+      ...projectActor,
+      keyScope: { kind: "task_bridge" as const, parentIssueIds: [approvedRoot.id] },
+    };
+    const authz = authorizationService(db);
+    const assign = (actor: typeof projectActor, parentIssueId: string | null, projectId: string | null) =>
+      authz.decide({
+        actor,
+        action: "tasks:assign",
+        resource: { type: "issue", companyId: company.id, parentIssueId, projectId },
+      });
+
+    // Child project resolved to P (inherit source in P) but the parent sits in Q: denied.
+    await expect(assign(projectActor, parentInQ.id, projectP.id)).resolves.toMatchObject({ allowed: false, reason: "deny_scope" });
+    // Parent in P: allowed. Unparented create in P: allowed (unchanged).
+    await expect(assign(projectActor, parentInP.id, projectP.id)).resolves.toMatchObject({ allowed: true });
+    await expect(assign(projectActor, null, projectP.id)).resolves.toMatchObject({ allowed: true });
+    // parentIssueIds key: the approved root and its descendants are allowed, another parent is not.
+    await expect(assign(parentActor, approvedRoot.id, null)).resolves.toMatchObject({ allowed: true });
+    await expect(assign(parentActor, approvedDescendant.id, null)).resolves.toMatchObject({ allowed: true });
+    await expect(assign(parentActor, parentInQ.id, null)).resolves.toMatchObject({ allowed: false });
+  });
+
   it("scopes task bridge JWTs away from company-wide reads and unrelated issue writes", async () => {
     const company = await createCompany(db, "TaskBridge");
     const bridgeAgent = await createAgent(db, company.id);

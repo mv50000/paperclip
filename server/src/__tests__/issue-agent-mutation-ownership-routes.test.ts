@@ -1411,6 +1411,69 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  describe("task bridge child creation under a parent the key did not create (RK9-984)", () => {
+    const bridgeParentId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const bridgeActor = () =>
+      peerActor({
+        keyId: "99999999-9999-4999-8999-999999999999",
+        keyScope: { kind: "task_bridge", parentIssueId: bridgeParentId },
+      });
+    // Mirrors decideTaskBridgeAccess: issue:read only for bridge-created or assigned issues,
+    // tasks:assign only inside the approved parent boundary.
+    const mockBridgeDecisions = (assignAllowed: boolean) => {
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) => {
+        const allowed = input.action === "issue:read" ? false : input.action === "tasks:assign" ? assignAllowed : true;
+        return {
+          allowed,
+          action: input.action,
+          reason: allowed ? "allow_explicit_grant" : "deny_scope",
+          explanation: "bridge test",
+        };
+      });
+    };
+
+    it("creates a child under the approved parent although issue:read on it is denied", async () => {
+      mockBridgeDecisions(true);
+      mockIssueService.getById.mockResolvedValue(makeIssue({ id: bridgeParentId, status: "backlog", assigneeAgentId: null }));
+
+      const res = await request(await createApp(bridgeActor()))
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Bridge ticket", parentId: bridgeParentId });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockIssueService.create).toHaveBeenCalledWith(
+        companyId,
+        expect.objectContaining({ parentId: bridgeParentId, originKind: "task_bridge" }),
+      );
+    });
+
+    it("still refuses a parent outside the key boundary", async () => {
+      mockBridgeDecisions(false);
+      mockIssueService.getById.mockResolvedValue(makeIssue({ id: bridgeParentId, status: "backlog", assigneeAgentId: null }));
+
+      const res = await request(await createApp(bridgeActor()))
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Bridge ticket", parentId: bridgeParentId });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockIssueService.create).not.toHaveBeenCalled();
+    });
+
+    it("still returns 404 for a parent in another company", async () => {
+      mockBridgeDecisions(true);
+      mockIssueService.getById.mockResolvedValue(
+        makeIssue({ id: bridgeParentId, companyId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", status: "backlog" }),
+      );
+
+      const res = await request(await createApp(bridgeActor()))
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Bridge ticket", parentId: bridgeParentId });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(404);
+      expect(mockIssueService.create).not.toHaveBeenCalled();
+    });
+  });
+
   it("preserves explicit workspace choices on agent-created root issues", async () => {
     const app = await createApp(
       ownerActor(),

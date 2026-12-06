@@ -1328,7 +1328,9 @@ export function authorizationService(db: Db | DbTransaction) {
   ) {
     const allowedProjectIds = taskBridgeScopeIds(scope, "projectId", "projectIds");
     const allowedParentIssueIds = taskBridgeScopeIds(scope, "parentIssueId", "parentIssueIds");
-    if (resource.projectId && allowedProjectIds.includes(resource.projectId)) return true;
+    // RK9-984: a parented create is authorized by the parent alone. The child's resolved project can be
+    // steered (inheritExecutionWorkspaceFromIssueId, projectWorkspaceId), so it must not open a parented create.
+    if (!resource.parentIssueId && resource.projectId && allowedProjectIds.includes(resource.projectId)) return true;
     if (await parentIssueMatchesTaskBridgeBoundary(resource.parentIssueId, resource.companyId, allowedParentIssueIds)) {
       return true;
     }

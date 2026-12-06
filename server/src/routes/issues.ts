@@ -12361,7 +12361,13 @@ export function issueRoutes(
       };
     if (createBody.parentId) {
       const parent = await svc.getById(createBody.parentId);
-      if (!parent || parent.companyId !== companyId || !(await assertIssueReadAllowed(req, res, parent))) {
+      // RK9-984: a task_bridge key may read only issues it created or is assigned, so issue:read on the
+      // parent always fails for an approved parent such as RK9-410. For bridge keys the parent boundary
+      // (assertTaskBridgeCreateAllowed below, tasks:assign) is the access check; here only existence
+      // and company match are required.
+      const parentReadable = parent && parent.companyId === companyId
+        && (isTaskBridgeKeyActor(req) || (await assertIssueReadAllowed(req, res, parent)));
+      if (!parentReadable) {
         if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
         return;
       }
