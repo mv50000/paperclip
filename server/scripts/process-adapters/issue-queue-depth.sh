@@ -5,17 +5,17 @@
 # Env:
 #   QUEUE_THRESHOLD     Per-company todo issue count that triggers alert (default 20)
 #   SLACK_WEBHOOK_URL   Optional Slack webhook for alerts
-#   DATABASE_URL        Optional override (default uses Paperclip local DB)
+#   DATABASE_URL        Required: postgres://user:password@host[:port]/db (RK9-1055: no default password)
 
 set -euo pipefail
 
+# shellcheck source=lib-pg-url.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-pg-url.sh"
+pa_pg_check || exit 2
+
 THRESHOLD="${QUEUE_THRESHOLD:-20}"
-DB_URL="${DATABASE_URL:-postgres://paperclip:paperclip@127.0.0.1:5432/paperclip}"
 
-# Parse password and host from URL
-PGPASSWORD_VAL=$(echo "$DB_URL" | sed 's|.*://[^:]*:\([^@]*\)@.*|\1|')
-
-readarray -t rows < <(PGPASSWORD="$PGPASSWORD_VAL" psql -h 127.0.0.1 -U paperclip -d paperclip -t -A -F'|' -c "
+readarray -t rows < <(pa_psql -t -A -F'|' -c "
 SELECT c.name, COUNT(i.id)
 FROM companies c
 LEFT JOIN issues i ON i.company_id = c.id AND i.status = 'todo'
