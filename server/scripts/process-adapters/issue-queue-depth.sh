@@ -9,13 +9,16 @@
 
 set -euo pipefail
 
-# shellcheck source=lib-pg-url.sh
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-pg-url.sh"
-pa_pg_check || exit 2
+# Connection from DATABASE_URL via the repo's scripts/lib-pg-url.sh: the password reaches psql through
+# the environment, not argv (RK9-307). Without a valid DATABASE_URL the script exits 2.
+# shellcheck source=../../../scripts/lib-pg-url.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../scripts/lib-pg-url.sh"
+[ -n "${DATABASE_URL:-}" ] || { echo "issue-queue-depth: DATABASE_URL missing (RK9-1055: no default password)" >&2; exit 2; }
+pg_url_env "$DATABASE_URL" >/dev/null || exit 2
 
 THRESHOLD="${QUEUE_THRESHOLD:-20}"
 
-readarray -t rows < <(pa_psql -t -A -F'|' -c "
+readarray -t rows < <(pg_with "$DATABASE_URL" psql -w -X -t -A -F'|' -c "
 SELECT c.name, COUNT(i.id)
 FROM companies c
 LEFT JOIN issues i ON i.company_id = c.id AND i.status = 'todo'

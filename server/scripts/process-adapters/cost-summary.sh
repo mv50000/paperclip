@@ -9,14 +9,17 @@
 
 set -euo pipefail
 
-# shellcheck source=lib-pg-url.sh
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-pg-url.sh"
-pa_pg_check || exit 2
+# Yhteys DATABASE_URL:sta repon scripts/lib-pg-url.sh:n kautta: salasana kulkee psql:lle ympäristössä,
+# ei argv:ssä (RK9-307). Ilman kelvollista DATABASE_URLia lopetetaan koodilla 2.
+# shellcheck source=../../../scripts/lib-pg-url.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../scripts/lib-pg-url.sh"
+[ -n "${DATABASE_URL:-}" ] || { echo "cost-summary: DATABASE_URL puuttuu (RK9-1055: ei oletussalasanaa)" >&2; exit 2; }
+pg_url_env "$DATABASE_URL" >/dev/null || exit 2
 
 LOOKBACK="${LOOKBACK_DAYS:-1}"
 
 # Per-yritys yhteenveto
-SUMMARY=$(pa_psql -t -A -F'|' -c "
+SUMMARY=$(pg_with "$DATABASE_URL" psql -w -X -t -A -F'|' -c "
 SELECT c.name,
        COALESCE(SUM(a.spent_monthly_cents) FILTER (WHERE a.status NOT IN ('paused','terminated')), 0) AS company_spent_cents,
        COALESCE(SUM(a.budget_monthly_cents) FILTER (WHERE a.status NOT IN ('paused','terminated')), 0) AS company_budget_cents,
@@ -29,7 +32,7 @@ ORDER BY c.name;
 " 2>/dev/null)
 
 # Recent run summary
-RUNS=$(pa_psql -t -A -c "
+RUNS=$(pg_with "$DATABASE_URL" psql -w -X -t -A -c "
 SELECT
   COUNT(*) FILTER (WHERE status='succeeded') AS ok,
   COUNT(*) FILTER (WHERE status='failed') AS fail,
