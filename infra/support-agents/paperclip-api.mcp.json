@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "paperclip-api": {
+      "command": "node",
+      "args": [
+        "/opt/paperclip/node_modules/tsx/dist/cli.mjs",
+        "/opt/paperclip/packages/mcp-server/src/stdio.ts"
+      ]
+    }
+  }
+}

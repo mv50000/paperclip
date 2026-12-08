@@ -27,6 +27,13 @@ Same as the `paperclip` skill: use `PAPERCLIP_API_URL`, `PAPERCLIP_AGENT_ID`,
 `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_API_KEY`, and `PAPERCLIP_RUN_ID`. Every
 mutating call must include `-H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID"`.
 
+<!-- RK9 Custom (RK9-156): support agents run without a shell -->
+Without a shell, call each route below with the `paperclip-api` MCP tool
+`paperclipApiRequest`: `method`, `path` relative to `/api` (for example
+`/companies/<companyId>/email/reply`), and `jsonBody` as a JSON string. The
+tool adds the token and the run id. The approval flow is the same.
+<!-- /RK9 Custom -->
+
 ## When to use
 
 - A customer emailed you (heartbeat triggered by an `email.received` issue)

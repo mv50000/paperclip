@@ -33,6 +33,24 @@ Manual local CLI mode (outside heartbeat runs): use `paperclipai agent local-cli
 If `$PAPERCLIP_RUN_ID` is empty or unset (interactive and headless worktree sessions), do not send the `X-Paperclip-Run-Id` header. An empty `-H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID"` is safe with curl, which drops a header with an empty value. Never invent a run id (`x`, a random UUID): the server answers 400, 422 or 403. The fork's human-proxy exception (RK9-76, RK9-315) lets AI-agent writes through without a run id. This overrides the MUST above whenever no run id exists.
 <!-- /RK9 Custom -->
 
+<!-- RK9 Custom (RK9-156): support agents run without a shell -->
+**No shell (no `Bash` tool)?** Some agents, such as the customer-support agents, have no shell. They call the API through the `paperclip-api` MCP server instead of curl. Load a tool with `ToolSearch` (`select:mcp__paperclip-api__paperclipInboxLite`) before the first call. The server adds the bearer token and the run id itself. Use these tools for the routes in this skill:
+
+| Route | MCP tool |
+| --- | --- |
+| `GET /api/agents/me`, `GET /api/agents/me/inbox-lite` | `paperclipMe`, `paperclipInboxLite` |
+| `POST /api/issues/{id}/checkout`, `…/release` | `paperclipCheckoutIssue`, `paperclipReleaseIssue` |
+| `GET /api/issues/{id}`, `…/heartbeat-context`, `…/comments` | `paperclipGetIssue`, `paperclipGetHeartbeatContext`, `paperclipListComments` |
+| `PATCH /api/issues/{id}` (status, comment) | `paperclipUpdateIssue` |
+| `POST /api/issues/{id}/comments` | `paperclipAddComment` |
+| `POST /api/companies/{companyId}/issues` | `paperclipCreateIssue` |
+| `GET /api/companies/{companyId}/issues?q=…` | `paperclipListIssues` |
+| Issue documents | `paperclipGetDocument`, `paperclipUpsertIssueDocument` |
+| Any other `/api` route (email, interactions) | `paperclipApiRequest` with `method`, `path` relative to `/api`, and `jsonBody` as a JSON string |
+
+`paperclipApiRequest` accepts only paths under `/api`. It sends JSON and returns the response body or the error. The helper scripts under `scripts/` need a shell, so skip them.
+<!-- /RK9 Custom -->
+
 ## Conversation tasks
 
 When the task context says **Chat mode** (the issue has `conversationAgentId`),

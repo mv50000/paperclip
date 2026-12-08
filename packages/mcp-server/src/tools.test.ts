@@ -123,6 +123,8 @@ describe("paperclip MCP tools", () => {
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({
       title: "Assigned follow-up",
+      allowDuplicate: false,
+      visibility: "open",
       workMode: "standard",
       priority: "medium",
       assigneeAgentId: "22222222-2222-2222-2222-222222222222",
@@ -413,5 +415,36 @@ describe("paperclip MCP tools", () => {
     });
 
     expect(response.content[0]?.text).toContain("must not contain '..'");
+  });
+
+  // RK9-156: these paths resolve to another host or outside /api, which would
+  // send the run's bearer token there.
+  it.each([
+    "/http://evil.example/x",
+    "/https://evil.example/x",
+    "/\\\\evil.example/x",
+    "/%2e%2e/health",
+    "/%2E%2E/%2e%2e/secret",
+    "//evil.example/x",
+  ])("does not send a generic request whose path %s leaves the API base", async (path) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const tool = getTool("paperclipApiRequest");
+    const response = await tool.execute({ method: "GET", path });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(response.content[0]?.text).toContain("must stay under /api/");
+  });
+
+  it("keeps query strings on generic requests that stay under /api", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const tool = getTool("paperclipApiRequest");
+    await tool.execute({ method: "GET", path: "/companies/c1/issues?status=todo" });
+
+    const [url] = fetchMock.mock.calls[0] as [URL];
+    expect(String(url)).toBe("http://localhost:3100/api/companies/c1/issues?status=todo");
   });
 });

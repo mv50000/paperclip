@@ -48,6 +48,24 @@ async function parseResponseBody(response: Response): Promise<unknown> {
   }
 }
 
+// RK9 Custom (RK9-156): confine every request to the configured API origin and
+// base path. `new URL(path, base)` resolves "/http://host/x" and "/\\host/x"
+// to another host, and "/%2e%2e/x" to a path outside /api. Through
+// paperclipApiRequest a prompt-injected agent could otherwise send the run's
+// bearer token to any host. The check runs on the resolved URL, so every
+// encoding the URL parser normalizes is covered.
+export function resolveApiRequestUrl(apiUrl: string, path: string): URL {
+  if (!path.startsWith("/")) {
+    throw new Error(`API path must start with "/": ${path}`);
+  }
+  const base = new URL(`${apiUrl.replace(/\/+$/, "")}/`);
+  const url = new URL(path.slice(1), base);
+  if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname) || url.username || url.password) {
+    throw new Error(`API path must stay under ${base.pathname}: ${path}`);
+  }
+  return url;
+}
+
 export class PaperclipApiClient {
   constructor(private readonly config: PaperclipMcpConfig) {}
 
@@ -76,11 +94,7 @@ export class PaperclipApiClient {
   }
 
   async requestJson<T>(method: string, path: string, options: JsonRequestOptions = {}): Promise<T> {
-    if (!path.startsWith("/")) {
-      throw new Error(`API path must start with "/": ${path}`);
-    }
-
-    const url = new URL(path.slice(1), `${this.config.apiUrl}/`);
+    const url = resolveApiRequestUrl(this.config.apiUrl, path);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.config.apiKey}`,
       Accept: "application/json",

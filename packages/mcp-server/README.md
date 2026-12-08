@@ -87,4 +87,7 @@ Escape hatch:
 - `paperclipApiRequest`
 
 `paperclipApiRequest` is limited to paths under `/api` and JSON bodies. It is
-meant for endpoints that do not yet have a dedicated MCP tool.
+meant for endpoints that do not yet have a dedicated MCP tool. The client checks
+the resolved URL of every request: a path that resolves to another origin or
+outside the `/api/` base (for example `/http://host/x` or `/%2e%2e/x`) is
+rejected before the bearer token is sent.
