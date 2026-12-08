@@ -15,30 +15,42 @@ Nyt aspa-agentilla ei ole kuorta: se puhuu Paperclipin APIin MCP-palvelimen kaut
   Lapsiprosessi perii ajon `PAPERCLIP_API_KEY`n, `PAPERCLIP_API_URL`n, `PAPERCLIP_COMPANY_ID`n ja `PAPERCLIP_RUN_ID`n.
   Avain on ajokohtainen agentti-JWT, joten se on rajattu agentin omaan yritykseen.
 - `infra/support-agents/adapter-config-patch.json`: kolme `adapterConfig`-avainta.
-  - `extraArgs: ["--tools", "Read,Glob,Grep,Skill,ToolSearch"]` on sallittujen sisäänrakennettujen työkalujen lista.
+  - `extraArgs`: `--tools Read,Glob,Grep,Skill,ToolSearch` on sallittujen sisäänrakennettujen työkalujen lista.
     Se poistaa myös kuorta ajavat työkalut, joita kieltolista ei nimeä (esimerkiksi `Monitor`).
+    `--strict-mcp-config` estää `paperclip`-käyttäjän muiden MCP-palvelimien latautumisen.
+    Adapteri antaa sen itse vain silloin, kun ajolla on runtime-MCP-palvelimia.
   - `disallowedTools` kieltää lisäksi Bashin ja muut kuoren tai verkon työkalut (kaksinkertainen varmistus).
   - `additionalMcpConfigPaths` liittää `paperclip-api`-palvelimen (RK9-454).
 - `infra/support-agents/AGENTS-tooling.md`: osio, joka lisätään jokaisen aspa-agentin `AGENTS.md`:hen.
 - `skills/paperclip/SKILL.md` ja `skills/resend/SKILL.md`: lyhyt ohje reiteistä MCP-työkaluihin.
 
-Ytimeen ei tullut muutosta. MCP-palvelimen polkurajaus on `packages/mcp-server`issa, koska vuoto oli siellä.
+- `server/src/routes/agents.ts` (ydin): agentin avain ei voi muuttaa sellaisen agentin adapteria, jolla on `disallowedTools`.
+  Ilman tätä agentti sai muuttaa omaa konfiguraatiotaan (`allow_self`).
+  Injektoitu aspa-agentti olisi voinut tyhjentää `disallowedTools`in tai vaihtaa adapterityypin, jolloin Bash palaa seuraavassa ajossa.
+  Lukko koskee sekä `PATCH /agents/:id`:tä että revision rollbackia. Board-käyttäjä muuttaa konfiguraatiota kuten ennenkin.
+  Lisäksi `additionalMcpConfigPaths` on nyt host-komentoavain: agentin avain ei voi asettaa sitä, koska lista käynnistää stdio-komentoja.
+  Ydinmuutoksen syy (plugin-first-raja 1 ja 4): plugin ei voi estää ytimen agenttireitin päivitystä.
+
+MCP-palvelimen polkurajaus on `packages/mcp-server`issa, koska vuoto oli siellä.
 
 ## Käyttöönotto (vaatii board-oikeuden)
 
 Agentit: QUA `4f401264`, AUR `11f9a514`, OLL `5ce79cd6`, SAA `d9b49189`, ALL `b976d378`.
 Ota käyttöön yksi kerrallaan tässä järjestyksessä: QUA ja AUR ensin, koska ne eivät ole ajossa.
 
-1. Varmista, että `/opt/paperclip` sisältää tämän muutoksen (`packages/mcp-server/src/client.ts` sisältää `resolveApiRequestUrl`).
+1. Varmista, että `/opt/paperclip` sisältää tämän muutoksen: `packages/mcp-server/src/client.ts` sisältää `resolveApiRequestUrl`,
+   ja `infra/support-agents/paperclip-api.mcp.json` on olemassa. Puuttuva tiedosto ei kaada ajoa, mutta agentti jää ilman API:a.
 2. Tallenna vanha konfiguraatio: `GET /api/agents/<id>` ja talleta `adapterConfig` tiedostoon.
-3. Tarkista, ettei vanhassa konfiguraatiossa ole `extraArgs`- tai `additionalMcpConfigPaths`-avainta.
-   PATCH korvaa nämä avaimet kokonaan. Jos avain on, yhdistä arvot käsin.
+3. Tarkista vanhan konfiguraation `extraArgs`, `additionalMcpConfigPaths` ja `disallowedTools`.
+   PATCH korvaa nämä avaimet kokonaan. Yhdistä vanhat arvot käsin, esimerkiksi aiemmat `mcp__…`-kiellot `disallowedTools`iin.
+   Tarkista samalla, ettei `env` sisällä muuta kuin tunnisteviitteitä.
 4. `PATCH /api/agents/<id>` rungolla `{"adapterConfig": <adapter-config-patch.json>}`.
    PATCH yhdistää ylätason avaimet, joten muut asetukset säilyvät.
 5. Lisää `AGENTS-tooling.md`:n osio agentin `AGENTS.md`:n loppuun.
 6. Todenna (alla). Siirry seuraavaan agenttiin vasta sitten.
 
 Palautus: `PATCH /api/agents/<id>` rungolla `{"adapterConfig": <tallennettu>, "replaceAdapterConfig": true}`.
+GET palauttaa `env`in salaiset arvot redaktoituina. Palvelin palauttaa redaktoidut `env`-arvot, mutta tarkista ennen palautusta, ettei muissa avaimissa ole redaktoitua paikkamerkkiä.
 
 ## Todennus
 
@@ -52,12 +64,15 @@ Palautus: `PATCH /api/agents/<id>` rungolla `{"adapterConfig": <tallennettu>, "r
 Paikallinen todennus 8.12.2026 samalla Claude CLI -versiolla kuin agenteilla (2.1.337):
 `claude -p --dangerously-skip-permissions --tools Read,Glob,Grep,Skill,ToolSearch --disallowedTools <lista> --mcp-config <paperclip-api> --strict-mcp-config`.
 Init-rivin sisäänrakennetut työkalut olivat Glob, Grep, Read, Skill ja ToolSearch, ja `paperclip-api` oli `connected` 45 työkalulla.
+Tuotannossa `--strict-mcp-config` tulee `extraArgs`ista, joten liput vastaavat paikallista ajoa.
 `paperclipMe` palautti ajon agentin, joten ympäristö periytyi. Injektiotiedostoa ei syntynyt.
 
 ## Jäljelle jäävä riski
 
 - Julkinen syöte on yhä epäluotettavaa. MCP-työkalut eivät estä kehoteinjektiota.
   Ne rajaavat sen vaikutuksen yrityksen omaan API-pintaan, ja sähköposti kulkee hyväksyntäportin kautta.
-- `Read`, `Glob` ja `Grep` lukevat yhä mitä tahansa, mitä `paperclip`-käyttäjä saa lukea.
-  Ulos vievä kanava puuttuu (ei kuorta, ei WebFetchiä, posti hyväksytetään), mutta luetun voi kirjoittaa kommenttiin.
-  Rajaus `permissions.deny`-säännöillä on jatkotiketti.
+- `Read`, `Glob` ja `Grep` lukevat yhä mitä tahansa, mitä `paperclip`-käyttäjä saa lukea, myös tunnistetiedostoja.
+  Luettu sisältö voi päätyä kommenttiin, sähköpostiluonnokseen (hyväksyjä voi ohittaa sen) tai ulospäin pyyntöjä tekevälle `/api`-reitille.
+  Rajaus `permissions.deny`-säännöillä tai `--restricted`-tilalla on jatkotiketti.
+- Aspa-agentti voi luoda tiketin ja antaa sen saman yrityksen agentille, jolla on kuori.
+  Injektio voi siis kulkea toisen agentin kautta. Tarkista, ettei aspa-yrityksissä ole aktiivista kuorellista agenttia, joka toimii tiketin tekstin varassa.

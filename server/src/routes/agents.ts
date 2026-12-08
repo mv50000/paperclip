@@ -2609,7 +2609,32 @@ export function agentRoutes(
     "cwd",
     "env",
     "filesystemSandboxCommand",
+    // RK9 Custom (RK9-156): each listed MCP config file starts its stdio
+    // servers' commands on the host (RK9-454), so it is a host command too.
+    "additionalMcpConfigPaths",
   ] as const;
+
+  // --- RK9 Custom (RK9-156): tool containment is operator policy ---
+  // An operator contains an agent with adapterConfig.disallowedTools (RK9-83),
+  // e.g. support agents that read untrusted customer text have no Bash. The
+  // agent's own key may update its own config (allow_self), so without this
+  // lock a prompt-injected agent could drop disallowedTools, or switch the
+  // adapter type (which resets extraArgs and disallowedTools), and get a
+  // shell back on its next run. A contained agent's adapter therefore changes
+  // only through a board/user actor.
+  function hasAgentToolContainment(adapterConfig: unknown): boolean {
+    const disallowed = asRecord(adapterConfig)?.disallowedTools;
+    if (Array.isArray(disallowed)) return disallowed.some((tool) => typeof tool === "string" && tool.trim().length > 0);
+    return typeof disallowed === "string" && disallowed.trim().length > 0;
+  }
+
+  function assertNoAgentContainedAdapterMutation(req: Request, existingAdapterConfig: unknown) {
+    if (req.actor.type !== "agent" || !hasAgentToolContainment(existingAdapterConfig)) return;
+    throw forbidden(
+      "Agent keys cannot change the adapter of an agent with tool containment (disallowedTools). An operator must make this change.",
+    );
+  }
+  // --- /RK9 Custom ---
 
   const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS: Record<string, readonly string[]> = {
     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
@@ -4104,6 +4129,7 @@ export function agentRoutes(
       await assertSelectableAdapterType(rollbackAdapterType, rollbackAdapterConfig);
     }
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
+    assertNoAgentContainedAdapterMutation(req, existing.adapterConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
     assertNoAgentProcessAdapterMutation(
       req,
@@ -5245,6 +5271,7 @@ export function agentRoutes(
       hasOwn(patchData, "adapterConfig");
     assertNoAgentProcessAdapterMutation(req, requestedAdapterType, touchesAdapterConfiguration);
     if (touchesAdapterConfiguration) {
+      assertNoAgentContainedAdapterMutation(req, existing.adapterConfig);
       assertExternalInstructionsAdmin(req, existing);
       const existingAdapterConfig = asRecord(existing.adapterConfig) ?? {};
       const changingAdapterType =

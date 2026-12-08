@@ -11,6 +11,12 @@
     "WebSearch",
     "WebFetch"
   ],
-  "extraArgs": ["--tools", "Read,Glob,Grep,Skill,ToolSearch"],
-  "additionalMcpConfigPaths": ["/opt/paperclip/infra/support-agents/paperclip-api.mcp.json"]
+  "extraArgs": [
+    "--strict-mcp-config",
+    "--tools",
+    "Read,Glob,Grep,Skill,ToolSearch"
+  ],
+  "additionalMcpConfigPaths": [
+    "/opt/paperclip/infra/support-agents/paperclip-api.mcp.json"
+  ]
 }

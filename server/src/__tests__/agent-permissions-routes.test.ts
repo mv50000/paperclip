@@ -993,6 +993,53 @@ describe("agent permission routes", () => {
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
+  it("blocks agent-authenticated additional MCP config paths (RK9-156)", async () => {
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
+    const app = await createApp({ type: "agent", agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId, source: "agent_key", runId: "run-1" });
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ adapterConfig: { additionalMcpConfigPaths: ["/tmp/untrusted.mcp.json"] } }));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("host-executed local adapter settings");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["drops disallowedTools", { adapterConfig: { disallowedTools: [] } }],
+    ["changes the model", { adapterConfig: { model: "claude-sonnet-4-5" } }],
+    ["switches the adapter type", { adapterType: "codex_local", adapterConfig: {} }],
+    ["replaces the whole config", { adapterConfig: { model: "claude-sonnet-4-5" }, replaceAdapterConfig: true }],
+  ])("blocks an agent key that %s on a contained agent (RK9-156)", async (_label, body) => {
+    mockAgentService.getById.mockResolvedValue({
+      ...baseAgent,
+      adapterType: "claude_local",
+      adapterConfig: { disallowedTools: ["Bash", "WebFetch"] },
+    });
+    const app = await createApp({ type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" });
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send(body));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("tool containment");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it("allows an agent key to update a contained agent's non-adapter fields (RK9-156)", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      ...baseAgent,
+      adapterType: "claude_local",
+      adapterConfig: { disallowedTools: ["Bash"] },
+    });
+    const app = await createApp({ type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" });
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ title: "Support lead" }));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  });
+
   it("allows an agent to update a peer's local model without host settings", async () => {
     mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
     const app = await createApp({ type: "agent", agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId, source: "agent_key", runId: "run-1" });
