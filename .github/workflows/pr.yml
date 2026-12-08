@@ -185,7 +185,12 @@ jobs:
     # --- RK9 Custom (RK9-350) --- runner-vipu vain saman repon PR:ille;
     # fork-PR:t ajavat aina GitHub-hostatulla. Ks. doc/CI-RUNNER.md
     runs-on: ${{ fromJSON(github.event.pull_request.head.repo.full_name == github.repository && vars.CI_RUNNER || '["ubuntu-latest"]') }}
-    timeout-minutes: 20
+    # --- RK9 Custom (RK9-1093) --- 20 -> 30 min. On ubuntu-latest each server
+    # shard carries ~1125 s of serial suite time (general-server-shard-durations
+    # weights) plus ~1.5 min setup, so server (5/5) ran 19m53s green and hit the
+    # 20 min cap with zero failing tests (actions runs 48059436353 and
+    # 48072561384, 2026-12-08).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
