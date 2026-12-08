@@ -4,6 +4,8 @@ import {
   demoUrlForSegment,
   estimateCostUsd,
   isEndOfLifePhp,
+  isKantaHameRegion,
+  loadTemplate,
   parseDraftResponse,
   parseProviders,
   RK9_NO_LINK_LINE,
@@ -124,6 +126,78 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     expect(
       buildDraftUserMessage({ company: "rk9", orgName: "A", observation: null, websiteUrl: null, phpVersion: "5.6.40" }),
     ).toContain("viestityyppi A (EI SIVUA)");
+  });
+
+  // RK9-1016: the recipient's region reaches the rk9 prompt; only Kanta-Häme may be called local
+  it("rk9: a Kanta-Häme and a Varsinais-Suomi recipient get different location lines", () => {
+    const base = { company: "rk9" as const, orgName: "Acme Oy", observation: null, websiteUrl: "https://a.fi" };
+    const home = buildDraftUserMessage({ ...base, municipality: "Forssa", region: "Kanta-Häme" });
+    const neighbour = buildDraftUserMessage({ ...base, municipality: "Somero", region: "Varsinais-Suomi" });
+
+    expect(home).toContain(
+      "Vastaanottajan sijainti: kotikunta Forssa, maakunta Kanta-Häme. → Vastaanottaja on Kanta-Hämeestä: paikallisuuden saa mainita yhdellä sanalla.",
+    );
+    expect(home).not.toContain("EI ole Kanta-Hämeestä");
+
+    expect(neighbour).toContain("Vastaanottajan sijainti: kotikunta Somero, maakunta Varsinais-Suomi.");
+    expect(neighbour).toContain("Vastaanottaja EI ole Kanta-Hämeestä.");
+    expect(neighbour).toContain("Älä väitä vastaanottajaa kantahämäläiseksi tai paikalliseksi");
+    expect(neighbour).toContain('"Forssasta, naapuriseudulta"');
+    expect(neighbour).not.toContain("Vastaanottaja on Kanta-Hämeestä");
+
+    // Everything else in the user turn stays the same.
+    const strip = (m: string) => m.split("\n").filter((l) => !l.startsWith("Vastaanottaja")).join("\n");
+    expect(strip(home)).toBe(strip(neighbour));
+  });
+
+  it("rk9: a neighbour municipality may hear 'naapuriseudulta', a distant or unknown one gets no locality", () => {
+    const base = { company: "rk9" as const, orgName: "A", observation: null, websiteUrl: null };
+    const pirkanmaa = buildDraftUserMessage({ ...base, municipality: "Akaa", region: "Pirkanmaa" });
+    expect(pirkanmaa).toContain("Vastaanottaja EI ole Kanta-Hämeestä.");
+    expect(pirkanmaa).toContain("naapuriseudulta");
+
+    // A bordering region is not enough: Forssa is no neighbour of Tampere or Turku.
+    for (const [municipality, region] of [["Tampere", "Pirkanmaa"], ["Turku", "Varsinais-Suomi"], [null, "Pirkanmaa"]]) {
+      const wide = buildDraftUserMessage({ ...base, municipality, region });
+      expect(wide).toContain("Vastaanottaja EI ole Kanta-Hämeestä.");
+      expect(wide).toContain("Älä mainitse paikallisuutta.");
+      expect(wide).not.toContain("naapuriseudulta");
+    }
+    expect(buildDraftUserMessage({ ...base, municipality: "Koski Tl", region: "Varsinais-Suomi" })).toContain("naapuriseudulta");
+
+    const far = buildDraftUserMessage({ ...base, municipality: "Rovaniemi", region: "Lappi" });
+    expect(far).toContain("kotikunta Rovaniemi, maakunta Lappi");
+    expect(far).toContain("Vastaanottaja EI ole Kanta-Hämeestä.");
+    expect(far).toContain("Älä mainitse paikallisuutta.");
+    expect(far).not.toContain("naapuriseudulta");
+
+    for (const region of [null, undefined, "", "  "]) {
+      const unknown = buildDraftUserMessage({ ...base, municipality: null, region });
+      expect(unknown).toContain("Vastaanottajan maakuntaa ei tiedetä. →");
+      expect(unknown).toContain("Älä mainitse paikallisuutta.");
+      expect(unknown).not.toContain("Vastaanottaja on Kanta-Hämeestä");
+    }
+    expect(buildDraftUserMessage({ ...base, municipality: "Urjala" })).toContain(
+      "Vastaanottajan maakuntaa ei tiedetä (kotikunta Urjala).",
+    );
+  });
+
+  it("rk9: a Kanta-Häme recipient without a municipality is still local", () => {
+    const msg = buildDraftUserMessage({ company: "rk9", orgName: "A", observation: null, municipality: null, region: "Kanta-Häme" });
+    expect(msg).toContain("Vastaanottajan sijainti: maakunta Kanta-Häme. → Vastaanottaja on Kanta-Hämeestä");
+  });
+
+  it("isKantaHameRegion: matches Kanta-Häme spellings only", () => {
+    for (const r of ["Kanta-Häme", "KANTA-HÄME", " kanta-häme ", "Kanta-Hame", "Kanta-Ha\u0308me"]) expect(isKantaHameRegion(r)).toBe(true);
+    for (const r of ["Varsinais-Suomi", "Pirkanmaa", "Päijät-Häme", "Häme", null, undefined, ""]) expect(isKantaHameRegion(r)).toBe(false);
+  });
+
+  it("rk9 template allows locality only for a Kanta-Häme recipient and keeps the price format", () => {
+    const template = loadTemplate("rk9");
+    expect(template).toContain("vain, jos\n  käyttäjäviesti sanoo vastaanottajan olevan Kanta-Hämeestä");
+    expect(template).toContain("älä väitä häntä\n  kantahämäläiseksi");
+    expect(template).toContain("Älä viittaa skannaukseen");
+    expect(template).toContain("alkaen 1 490 € (alv 0 %)");
   });
 
   it("isEndOfLifePhp: branches below 8.2 are end-of-life", () => {
