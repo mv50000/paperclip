@@ -791,3 +791,21 @@ provider, and keep the agent assigned with `continuationPolicy: "wake_assignee"`
 so the answer resumes verification. A handoff comment asking the user to comment
 back or reassign the task is not a confirmation card. The card records the user's
 answer; verify the provider's gate and publish result before continuing.
+
+<!-- RK9 Custom (RK9-156): support agents run without a shell -->
+**No shell (no `Bash` tool)?** Some agents, such as the customer-support agents, have no shell. They call the API through the `paperclip-api` MCP server instead of curl. Load a tool with `ToolSearch` (`select:mcp__paperclip-api__paperclipInboxLite`) before the first call. The server adds the bearer token and the run id itself. Use these tools for the routes in this skill:
+
+| Route | MCP tool |
+| --- | --- |
+| `GET /api/agents/me`, `GET /api/agents/me/inbox-lite` | `paperclipMe`, `paperclipInboxLite` |
+| `POST /api/issues/{id}/checkout`, `…/release` | `paperclipCheckoutIssue`, `paperclipReleaseIssue` |
+| `GET /api/issues/{id}`, `…/heartbeat-context`, `…/comments` | `paperclipGetIssue`, `paperclipGetHeartbeatContext`, `paperclipListComments` |
+| `PATCH /api/issues/{id}` (status, comment) | `paperclipUpdateIssue` |
+| `POST /api/issues/{id}/comments` | `paperclipAddComment` |
+| `POST /api/companies/{companyId}/issues` | `paperclipCreateIssue` |
+| `GET /api/companies/{companyId}/issues?q=…` | `paperclipListIssues` |
+| Issue documents | `paperclipGetDocument`, `paperclipUpsertIssueDocument` |
+| Any other `/api` route (email, interactions) | `paperclipApiRequest` with `method`, `path` relative to `/api`, and `jsonBody` as a JSON string |
+
+`paperclipApiRequest` accepts only paths under `/api`. It sends JSON and returns the response body or the error. The helper scripts under `scripts/` need a shell, so skip them.
+<!-- /RK9 Custom -->

@@ -1571,6 +1571,29 @@ describe("company skill mutation permissions", () => {
     expect(mockCompanySkillService.importFromSource).toHaveBeenCalled();
   });
 
+  it("blocks a tool-contained agent from changing company skills (RK9-156)", async () => {
+    mockAccessService.decide.mockResolvedValue(denySkillChangeDecision());
+    mockAgentService.getById.mockResolvedValue({
+      id: "55555555-5555-4555-8555-555555555555",
+      companyId: "company-1",
+      adapterConfig: { disallowedTools: ["Bash", "WebFetch"] },
+      permissions: { canCreateSkills: true },
+    });
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: "55555555-5555-4555-8555-555555555555",
+      companyId: "company-1",
+      runId: "run-1",
+    }))
+      .post("/api/companies/company-1/skills/import")
+      .send({ source: "https://github.com/vercel-labs/agent-browser" });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("tool containment");
+    expect(mockCompanySkillService.importFromSource).not.toHaveBeenCalled();
+  });
+
   it("blocks agent catalog installs for other companies", async () => {
     mockAgentService.getById.mockResolvedValue({
       id: "55555555-5555-4555-8555-555555555555",

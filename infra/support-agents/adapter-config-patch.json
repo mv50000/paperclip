@@ -1,0 +1,24 @@
+{
+  "disallowedTools": [
+    "Bash",
+    "Monitor",
+    "PowerShell",
+    "Agent",
+    "Task",
+    "Write",
+    "Edit",
+    "NotebookEdit",
+    "WebSearch",
+    "WebFetch"
+  ],
+  "extraArgs": [
+    "--strict-mcp-config",
+    "--settings",
+    "{\"disableAllHooks\":true}",
+    "--tools",
+    "Read,Glob,Grep,Skill,ToolSearch"
+  ],
+  "additionalMcpConfigPaths": [
+    "/opt/paperclip/infra/support-agents/paperclip-api.mcp.json"
+  ]
+}

@@ -1,4 +1,5 @@
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
+import { hasAgentToolContainment } from "../lib/agent-tool-containment.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 
@@ -2609,7 +2610,26 @@ export function agentRoutes(
     "cwd",
     "env",
     "filesystemSandboxCommand",
+    // RK9 Custom (RK9-156): each listed MCP config file starts its stdio
+    // servers' commands on the host (RK9-454), so it is a host command too.
+    "additionalMcpConfigPaths",
   ] as const;
+
+  // --- RK9 Custom (RK9-156): tool containment is operator policy ---
+  // An operator contains an agent with adapterConfig.disallowedTools (RK9-83),
+  // e.g. support agents that read untrusted customer text have no Bash. The
+  // agent's own key may update its own config (allow_self), so without this
+  // lock a prompt-injected agent could drop disallowedTools, or switch the
+  // adapter type (which resets extraArgs and disallowedTools), and get a
+  // shell back on its next run. A contained agent's adapter and skills
+  // therefore change only through a board/user actor.
+  function assertNoAgentContainedAdapterMutation(req: Request, existingAdapterConfig: unknown) {
+    if (req.actor.type !== "agent" || !hasAgentToolContainment(existingAdapterConfig)) return;
+    throw forbidden(
+      "Agent keys cannot change the adapter or skills of an agent with tool containment (disallowedTools). An operator must make this change.",
+    );
+  }
+  // --- /RK9 Custom ---
 
   const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS: Record<string, readonly string[]> = {
     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
@@ -3678,6 +3698,9 @@ export function agentRoutes(
       const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
       if (!agent) return;
       await assertCanUpdateAgent(req, agent);
+      // RK9 Custom (RK9-156): a skill can carry hooks or shell preprocessing,
+      // so skill assignment on a contained agent is operator-only too.
+      assertNoAgentContainedAdapterMutation(req, agent.adapterConfig);
 
       const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
       const {
@@ -4104,6 +4127,7 @@ export function agentRoutes(
       await assertSelectableAdapterType(rollbackAdapterType, rollbackAdapterConfig);
     }
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
+    assertNoAgentContainedAdapterMutation(req, existing.adapterConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
     assertNoAgentProcessAdapterMutation(
       req,
@@ -5245,6 +5269,7 @@ export function agentRoutes(
       hasOwn(patchData, "adapterConfig");
     assertNoAgentProcessAdapterMutation(req, requestedAdapterType, touchesAdapterConfiguration);
     if (touchesAdapterConfiguration) {
+      assertNoAgentContainedAdapterMutation(req, existing.adapterConfig);
       assertExternalInstructionsAdmin(req, existing);
       const existingAdapterConfig = asRecord(existing.adapterConfig) ?? {};
       const changingAdapterType =
