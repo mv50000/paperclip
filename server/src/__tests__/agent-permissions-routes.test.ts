@@ -1026,6 +1026,22 @@ describe("agent permission routes", () => {
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
+  it("blocks an agent key from syncing skills onto a contained agent (RK9-156)", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      ...baseAgent,
+      adapterType: "claude_local",
+      adapterConfig: { disallowedTools: ["Bash"] },
+    });
+    const app = await createApp({ type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" });
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .post(`/api/agents/${agentId}/skills/sync`)
+      .send({ mode: "add", desiredSkills: ["paperclip"] }));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("tool containment");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
   it("allows an agent key to update a contained agent's non-adapter fields (RK9-156)", async () => {
     mockAgentService.getById.mockResolvedValue({
       ...baseAgent,

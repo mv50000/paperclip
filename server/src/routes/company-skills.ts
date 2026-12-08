@@ -8,6 +8,7 @@ import type { SkillSourceDiscoveryEvent } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog, companySkills } from "@paperclipai/db";
+import { hasAgentToolContainment } from "../lib/agent-tool-containment.js";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { Router, type Request } from "express";
@@ -41,6 +42,7 @@ import { trackSkillImported } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import {
   accessService,
+  agentService,
   companySkillService,
   heartbeatService,
   issueService,
@@ -98,6 +100,7 @@ type SkillPolicyResourceInput =
 export function companySkillRoutes(db: Db) {
   const router = Router();
   const access = accessService(db);
+  const agentsSvc = agentService(db);
   const svc = companySkillService(db);
   const sourceSvc = skillSourceService(db);
   const issues = issueService(db);
@@ -218,6 +221,17 @@ export function companySkillRoutes(db: Db) {
       throw forbidden("Agent key cannot access another company", { code: "skill_company_boundary_denied" });
     }
     assertCompanyAccess(req, companyId);
+    // RK9 Custom (RK9-156): a skill can carry hooks or shell preprocessing that
+    // run on the host. A tool-contained agent (disallowedTools, e.g. a support
+    // agent without Bash) must not write skills, or it could get a shell back.
+    if (req.actor.type === "agent" && req.actor.agentId) {
+      const actorAgent = await agentsSvc.getById(req.actor.agentId);
+      if (actorAgent && hasAgentToolContainment(actorAgent.adapterConfig)) {
+        throw forbidden("An agent with tool containment (disallowedTools) cannot change company skills.", {
+          code: "skill_tool_containment_denied",
+        });
+      }
+    }
     const platformDecision = await access.decide({
       actor: req.actor,
       action: "skill_config:update",

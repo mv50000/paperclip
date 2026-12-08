@@ -1,4 +1,5 @@
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
+import { hasAgentToolContainment } from "../lib/agent-tool-containment.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 
@@ -2620,18 +2621,12 @@ export function agentRoutes(
   // agent's own key may update its own config (allow_self), so without this
   // lock a prompt-injected agent could drop disallowedTools, or switch the
   // adapter type (which resets extraArgs and disallowedTools), and get a
-  // shell back on its next run. A contained agent's adapter therefore changes
-  // only through a board/user actor.
-  function hasAgentToolContainment(adapterConfig: unknown): boolean {
-    const disallowed = asRecord(adapterConfig)?.disallowedTools;
-    if (Array.isArray(disallowed)) return disallowed.some((tool) => typeof tool === "string" && tool.trim().length > 0);
-    return typeof disallowed === "string" && disallowed.trim().length > 0;
-  }
-
+  // shell back on its next run. A contained agent's adapter and skills
+  // therefore change only through a board/user actor.
   function assertNoAgentContainedAdapterMutation(req: Request, existingAdapterConfig: unknown) {
     if (req.actor.type !== "agent" || !hasAgentToolContainment(existingAdapterConfig)) return;
     throw forbidden(
-      "Agent keys cannot change the adapter of an agent with tool containment (disallowedTools). An operator must make this change.",
+      "Agent keys cannot change the adapter or skills of an agent with tool containment (disallowedTools). An operator must make this change.",
     );
   }
   // --- /RK9 Custom ---
@@ -3703,6 +3698,9 @@ export function agentRoutes(
       const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
       if (!agent) return;
       await assertCanUpdateAgent(req, agent);
+      // RK9 Custom (RK9-156): a skill can carry hooks or shell preprocessing,
+      // so skill assignment on a contained agent is operator-only too.
+      assertNoAgentContainedAdapterMutation(req, agent.adapterConfig);
 
       const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
       const {

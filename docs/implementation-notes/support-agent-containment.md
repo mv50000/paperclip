@@ -19,6 +19,9 @@ Nyt aspa-agentilla ei ole kuorta: se puhuu Paperclipin APIin MCP-palvelimen kaut
     Se poistaa myös kuorta ajavat työkalut, joita kieltolista ei nimeä (esimerkiksi `Monitor`).
     `--strict-mcp-config` estää `paperclip`-käyttäjän muiden MCP-palvelimien latautumisen.
     Adapteri antaa sen itse vain silloin, kun ajolla on runtime-MCP-palvelimia.
+    `--settings {"disableAllHooks":true}` estää hookit. Skillin frontmatterin `hooks:` ajaa komennon ilman Bashia
+    (todennettu 8.12.2026 CLI 2.1.337:llä: PreToolUse-hook kirjoitti tiedoston, `disableAllHooks` esti sen).
+    Skillin `` !`komento` `` -esikäsittely ei aja ilman Bashia ("Permission to use Bash has been denied").
   - `disallowedTools` kieltää lisäksi Bashin ja muut kuoren tai verkon työkalut (kaksinkertainen varmistus).
   - `additionalMcpConfigPaths` liittää `paperclip-api`-palvelimen (RK9-454).
 - `infra/support-agents/AGENTS-tooling.md`: osio, joka lisätään jokaisen aspa-agentin `AGENTS.md`:hen.
@@ -27,7 +30,10 @@ Nyt aspa-agentilla ei ole kuorta: se puhuu Paperclipin APIin MCP-palvelimen kaut
 - `server/src/routes/agents.ts` (ydin): agentin avain ei voi muuttaa sellaisen agentin adapteria, jolla on `disallowedTools`.
   Ilman tätä agentti sai muuttaa omaa konfiguraatiotaan (`allow_self`).
   Injektoitu aspa-agentti olisi voinut tyhjentää `disallowedTools`in tai vaihtaa adapterityypin, jolloin Bash palaa seuraavassa ajossa.
-  Lukko koskee sekä `PATCH /agents/:id`:tä että revision rollbackia. Board-käyttäjä muuttaa konfiguraatiota kuten ennenkin.
+  Lukko koskee `PATCH /agents/:id`:tä, revision rollbackia ja skillien liittämistä (`POST /agents/:id/skills/sync`).
+  `server/src/routes/company-skills.ts`: agentti, jolla on `disallowedTools`, ei voi luoda eikä muuttaa yrityksen skillejä.
+  Board-käyttäjä muuttaa konfiguraatiota kuten ennenkin.
+  Lukon laukaisee ei-tyhjä `disallowedTools`, joten pidä se aina asetettuna aspa-agentilla.
   Lisäksi `additionalMcpConfigPaths` on nyt host-komentoavain: agentin avain ei voi asettaa sitä, koska lista käynnistää stdio-komentoja.
   Ydinmuutoksen syy (plugin-first-raja 1 ja 4): plugin ei voi estää ytimen agenttireitin päivitystä.
 
@@ -74,5 +80,6 @@ Tuotannossa `--strict-mcp-config` tulee `extraArgs`ista, joten liput vastaavat p
 - `Read`, `Glob` ja `Grep` lukevat yhä mitä tahansa, mitä `paperclip`-käyttäjä saa lukea, myös tunnistetiedostoja.
   Luettu sisältö voi päätyä kommenttiin, sähköpostiluonnokseen (hyväksyjä voi ohittaa sen) tai ulospäin pyyntöjä tekevälle `/api`-reitille.
   Rajaus `permissions.deny`-säännöillä tai `--restricted`-tilalla on jatkotiketti.
+- Muu saman yrityksen agentti voi yhä muuttaa yrityksen skillejä. Hookit eivät aja aspa-agentissa (`disableAllHooks`), mutta skillin teksti on kehote.
 - Aspa-agentti voi luoda tiketin ja antaa sen saman yrityksen agentille, jolla on kuori.
   Injektio voi siis kulkea toisen agentin kautta. Tarkista, ettei aspa-yrityksissä ole aktiivista kuorellista agenttia, joka toimii tiketin tekstin varassa.

@@ -13,6 +13,8 @@
   ],
   "extraArgs": [
     "--strict-mcp-config",
+    "--settings",
+    "{\"disableAllHooks\":true}",
     "--tools",
     "Read,Glob,Grep,Skill,ToolSearch"
   ],
