@@ -43,6 +43,7 @@ import {
 } from "../services/workspace-runtime.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
+  assertNoAgentEnvBindingMutation,
   collectProjectExecutionWorkspaceCommandPaths,
   collectProjectWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
@@ -366,6 +367,7 @@ export function projectRoutes(db: Db) {
       ],
     );
     await assertNoManagedSandboxWorkspacePath(workspace);
+    assertNoAgentEnvBindingMutation(req, projectData.env, { field: "project env", allowEmpty: true });
     if (projectData.env !== undefined) {
       projectData.env = await secretsSvc.normalizeEnvBindingsForPersistence(
         companyId,
@@ -453,6 +455,7 @@ export function projectRoutes(db: Db) {
       existing.companyId,
       readProjectPolicyEnvironmentId(body.executionWorkspacePolicy),
     );
+    assertNoAgentEnvBindingMutation(req, body.env, { field: "project env", allowEmpty: false });
     if (typeof body.archivedAt === "string") {
       body.archivedAt = new Date(body.archivedAt);
     }

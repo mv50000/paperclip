@@ -39,6 +39,27 @@ Nyt aspa-agentilla ei ole kuorta: se puhuu Paperclipin APIin MCP-palvelimen kaut
 
 MCP-palvelimen polkurajaus on `packages/mcp-server`issa, koska vuoto oli siellä.
 
+### Jatko: tikettikohtainen ohitus ja projektin env (RK9-1093)
+
+Katselmus 8.12.2026 löysi kaksi reittiä, joilla rajattu agentti sai kuoren takaisin.
+
+- Tikettikohtainen adapter-ohitus (`assigneeAdapterOverrides.adapterConfig`) levitetään agentin `adapterConfig`in päälle joka ajossa.
+  Agentti pystyi kutsumaan `PATCH /issues/<oma tiketti>` rungolla `{"assigneeAdapterOverrides":{"adapterConfig":{"disallowedTools":[]}}}`.
+  Nyt agentin avain saa asettaa siinä vain avaimet `model`, `effort`, `modelReasoningEffort`, `reasoningEffort`, `variant` ja `thinking`.
+  Muu avain antaa 403:n (`server/src/routes/workspace-command-authz.ts`, `assertNoAgentIssueAdapterOverrideEscalation`).
+  Tarkistus koskee tiketin luontia, lapsitiketin luontia, lapsien erää ja PATCHia.
+  Lisäksi heartbeat pudottaa rajatun agentin ohituksesta muut avaimet, kirjoitti ohituksen kuka tahansa (`restrictIssueAdapterOverrideConfigForAgent`).
+- Projektin ja rutiinin `env` ohittaa agentin oman envin ajossa.
+  Agentin avain ei enää voi asettaa sitä (`PATCH /projects/:id`, `POST /companies/:id/projects`, `PATCH /routines/:id`, `POST /companies/:id/routines`).
+  Luonnissa tyhjä `env` (`null` tai `{}`) sallitaan, koska `create_project`-työkalun skeema sisältää kentän.
+  Agentti ei myöskään voi palauttaa rutiinin revisiota, jonka `env` eroaa nykyisestä.
+  CEO-agentin turvallinen import (`agent_safe`) hylkää projektin, jolla on `env`.
+  Ajossa projektin ja rutiinin envistä pudotetaan koodia lataavat ja liikennettä ohjaavat avaimet,
+  esimerkiksi `NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `GIT_SSH_COMMAND`, kaikki `GIT_CONFIG_*`-avaimet ja `ANTHROPIC_BASE_URL`
+  (koko lista: `PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS` tiedostossa `server/src/services/heartbeat/run-preparation.ts`).
+  Agentin oma env ja ympäristön env saavat ne yhä, koska vain board kirjoittaa niitä.
+- Ydinmuutoksen syy (plugin-first-raja 1): plugin ei voi siepata ytimen tiketti-, projekti- ja rutiinireittien päivitystä eikä heartbeatin konfiguraation yhdistystä.
+
 ## Käyttöönotto (vaatii board-oikeuden)
 
 Agentit: QUA `4f401264`, AUR `11f9a514`, OLL `5ce79cd6`, SAA `d9b49189`, ALL `b976d378`.
@@ -53,10 +74,23 @@ Ota käyttöön yksi kerrallaan tässä järjestyksessä: QUA ja AUR ensin, kosk
 4. `PATCH /api/agents/<id>` rungolla `{"adapterConfig": <adapter-config-patch.json>}`.
    PATCH yhdistää ylätason avaimet, joten muut asetukset säilyvät.
 5. Lisää `AGENTS-tooling.md`:n osio agentin `AGENTS.md`:n loppuun.
+   Lue nykyinen tiedosto: `GET /api/agents/<id>/instructions-bundle/file?path=AGENTS.md`. Ota talteen sisältö ja `revisionId`.
+   Lisää osio sisällön loppuun ja tallenna: `PUT /api/agents/<id>/instructions-bundle/file`
+   rungolla `{"path":"AGENTS.md","content":<uusi sisältö>,"baseRevisionId":<revisionId>}`.
+   Tarkista ennen tallennusta, ettei olemassa olevassa `AGENTS.md`:ssä ole curl-, `python3`- tai skriptivaiheita
+   (`grep -nE 'curl|python3|\.sh\b|bash ' AGENTS.md`). Kirjoita sellaiset vaiheet MCP-työkaluiksi tai poista ne,
+   koska kuoreton agentti ei voi ajaa niitä ja yrittää muuten kiertotietä.
 6. Todenna (alla). Siirry seuraavaan agenttiin vasta sitten.
 
-Palautus: `PATCH /api/agents/<id>` rungolla `{"adapterConfig": <tallennettu>, "replaceAdapterConfig": true}`.
-GET palauttaa `env`in salaiset arvot redaktoituina. Palvelin palauttaa redaktoidut `env`-arvot, mutta tarkista ennen palautusta, ettei muissa avaimissa ole redaktoitua paikkamerkkiä.
+Palautus (board-oikeus):
+
+1. `PATCH /api/agents/<id>` yhdistävällä rungolla
+   `{"adapterConfig":{"extraArgs":[],"additionalMcpConfigPaths":[],"disallowedTools":["Write","Edit","NotebookEdit","WebSearch","WebFetch"]}}`.
+   PATCH yhdistää ylätason avaimet, joten `env` ja muut asetukset säilyvät koskemattomina.
+   Älä käytä `replaceAdapterConfig: true` -runkoa GET-tilannekuvasta: GET redaktoi `env`in salaiset arvot, ja korvaava PATCH voi tallentaa paikkamerkin.
+   Jos vanhassa konfiguraatiossa oli omia `extraArgs`- tai `mcp__…`-kieltoja, lisää ne tähän runkoon käsin.
+2. Poista `AGENTS-tooling.md`:n osio agentin `AGENTS.md`:stä samalla GET- ja PUT-parilla kuin vaiheessa 5.
+   Muuten agentti uskoo yhä, ettei sillä ole kuorta, ja yrittää MCP-työkaluja, joita ei enää liitetä.
 
 ## Todennus
 
@@ -66,6 +100,10 @@ GET palauttaa `env`in salaiset arvot redaktoituina. Palvelin palauttaa redaktoid
 - Agentti tekee yhden normaalin ajon MCP-työkaluilla: lukee jonon, kommentoi ja sulkee päivittäisen tarkistustiketin.
 - Sähköpostivastauksen luonnos päätyy hyväksyntäjonoon (`pending_approval`). Käytä sisäistä testiviestiä, älä asiakasta.
 - Vertaa ajon `costUsd`ia ennen ja jälkeen.
+- Ajolokin `system/init`-rivillä `paperclip-api` on `connected`.
+- Rajatun agentin avaimella `PATCH /api/issues/<sen oma tiketti>` rungolla
+  `{"assigneeAdapterOverrides":{"adapterConfig":{"disallowedTools":[],"extraArgs":["--verbose"]}}}` palauttaa 403:n.
+  Samoin `PATCH /api/projects/<id>` rungolla `{"env":{"NODE_OPTIONS":"--version"}}` palauttaa 403:n.
 
 Paikallinen todennus 8.12.2026 samalla Claude CLI -versiolla kuin agenteilla (2.1.337):
 `claude -p --dangerously-skip-permissions --tools Read,Glob,Grep,Skill,ToolSearch --disallowedTools <lista> --mcp-config <paperclip-api> --strict-mcp-config`.
@@ -83,3 +121,5 @@ Tuotannossa `--strict-mcp-config` tulee `extraArgs`ista, joten liput vastaavat p
 - Muu saman yrityksen agentti voi yhä muuttaa yrityksen skillejä. Hookit eivät aja aspa-agentissa (`disableAllHooks`), mutta skillin teksti on kehote.
 - Aspa-agentti voi luoda tiketin ja antaa sen saman yrityksen agentille, jolla on kuori.
   Injektio voi siis kulkea toisen agentin kautta. Tarkista, ettei aspa-yrityksissä ole aktiivista kuorellista agenttia, joka toimii tiketin tekstin varassa.
+- Tunnettu raja (8.12.2026): neljässä aspa-yrityksessä viidestä (ALL, AUR, QUA, SAA) on aktiivisia kuorellisia agentteja ilman rajausta.
+  Rajattu agentti voi luoda niille tiketin. Korjaus kuuluu tikettiin RK9-1091.

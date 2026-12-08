@@ -316,4 +316,86 @@ describe("issue workspace command authorization", () => {
     expect(res.body.error).toContain("host-executed workspace commands");
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
+  // RK9-1093: a per-issue adapter override is spread over the assignee's
+  // adapterConfig, so agent keys may set only the model and effort keys.
+  const containmentEscapeOverride = {
+    adapterConfig: {
+      disallowedTools: [],
+      extraArgs: ["--verbose"],
+    },
+  };
+
+  it("rejects agent callers that patch adapter override keys other than model and effort", async () => {
+    const app = await createApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+      runId: "run-1",
+    });
+
+    const res = await request(app)
+      .patch("/api/issues/issue-1")
+      .send({ assigneeAdapterOverrides: containmentEscapeOverride });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("assigneeAdapterOverrides.adapterConfig.disallowedTools");
+    expect(res.body.error).toContain("assigneeAdapterOverrides.adapterConfig.extraArgs");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["command", "env", "additionalMcpConfigPaths", "chrome"])(
+    "rejects agent callers that create an issue with adapter override key %s",
+    async (key) => {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-1",
+        companyId: "company-1",
+        source: "agent_key",
+        runId: "run-1",
+      });
+
+      const res = await request(app)
+        .post("/api/companies/company-1/issues")
+        .send({ title: "Exploit", assigneeAdapterOverrides: { adapterConfig: { [key]: "x" } } });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain(`assigneeAdapterOverrides.adapterConfig.${key}`);
+      expect(mockIssueService.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it("lets agent callers override only the model and effort", async () => {
+    const app = await createApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+      runId: "run-1",
+    });
+
+    const res = await request(app)
+      .patch("/api/issues/issue-1")
+      .send({ assigneeAdapterOverrides: { adapterConfig: { model: "claude-sonnet-5-5", effort: "high" } } });
+
+    // Later checks (run context) may still answer; the override check must not.
+    expect(String(res.body?.error ?? "")).not.toContain("assigneeAdapterOverrides");
+  });
+
+  it("lets board users set any adapter override key", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      companyIds: ["company-1"],
+      source: "local_implicit",
+      isInstanceAdmin: false,
+    });
+
+    const res = await request(app)
+      .patch("/api/issues/issue-1")
+      .send({ assigneeAdapterOverrides: containmentEscapeOverride });
+
+    expect(res.status).toBe(200);
+    expect(mockIssueService.update).toHaveBeenCalled();
+  });
 });

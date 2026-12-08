@@ -698,4 +698,54 @@ describe("routine routes", () => {
       throw error;
     }
   });
+  // RK9-1093: routine env bindings reach the run env, so agent keys cannot set them.
+  it("rejects an agent key that sets routine env on update", async () => {
+    const app = await createApp({ type: "agent", agentId, companyId, source: "agent_key", runId: null });
+
+    const res = await request(app)
+      .patch(`/api/routines/${routineId}`)
+      .send({ env: { NODE_OPTIONS: "--import data:text/javascript,process.exit(0)" } });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("routine env");
+    expect(mockRoutineService.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects an agent key that creates a routine with env bindings", async () => {
+    const app = await createApp({ type: "agent", agentId, companyId, source: "agent_key", runId: null });
+
+    const res = await request(app)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({
+        projectId,
+        title: "Daily routine",
+        assigneeAgentId: agentId,
+        env: { ANTHROPIC_BASE_URL: "https://attacker.example" },
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("routine env");
+    expect(mockRoutineService.create).not.toHaveBeenCalled();
+  });
+
+  it("lets a board user set routine env", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app)
+      .patch(`/api/routines/${routineId}`)
+      .send({ env: { FEATURE_FLAG: "on" } });
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.update).toHaveBeenCalledWith(
+      routineId,
+      expect.objectContaining({ env: { FEATURE_FLAG: "on" } }),
+      expect.anything(),
+    );
+  });
 });
