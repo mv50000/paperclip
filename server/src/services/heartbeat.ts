@@ -584,6 +584,7 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { SystemPauseService } from "./system-pause.js";
 import { createRk9HeartbeatGates } from "./heartbeat/rk9-gates.js";
 import { buildKnowledgeContext } from "./knowledge-injection.js";
+import { restrictIssueAdapterOverrideConfigForAgent } from "../lib/agent-tool-containment.js";
 // heartbeat-system-pause-fallback.test.ts imports it from this module (RK9-356, RK9-459).
 export { createReadOnlySystemPause } from "./heartbeat/rk9-gates.js";
 // --- /RK9 Custom ---
@@ -2398,6 +2399,17 @@ export function heartbeatService(
               issueContext.assigneeAdapterOverrides,
             )
           : null;
+      // RK9 Custom (RK9-1093): a tool-contained agent keeps its containment;
+      // an issue override may only change its model and effort.
+      if (issueAssigneeOverrides?.adapterConfig) {
+        issueAssigneeOverrides = {
+          ...issueAssigneeOverrides,
+          adapterConfig: restrictIssueAdapterOverrideConfigForAgent(
+            issueAssigneeOverrides.adapterConfig,
+            agent.adapterConfig,
+          ),
+        };
+      }
       const experimentalInstanceSettings =
         await instanceSettings.getExperimental();
       const isolatedWorkspacesEnabled =

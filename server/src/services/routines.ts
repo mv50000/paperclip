@@ -2741,6 +2741,14 @@ export function routineService(
       const snapshot = routineRevisionSnapshotSchema.parse(targetRevision.snapshot) as RoutineRevisionSnapshotV1;
       const routineSnapshot = snapshot.routine;
       await assertRestorableAssignee(existingRoutine.companyId, routineSnapshot.assigneeAgentId, actor);
+      // RK9 Custom (RK9-1093): agent keys cannot change routine env bindings,
+      // so they cannot bring back an env that a board user removed either.
+      if (
+        actor.agentId &&
+        createRoutineEnvFingerprint(routineSnapshot.env) !== createRoutineEnvFingerprint(existingRoutine.env)
+      ) {
+        throw forbidden("Agent keys cannot restore a routine revision with different env bindings");
+      }
 
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;

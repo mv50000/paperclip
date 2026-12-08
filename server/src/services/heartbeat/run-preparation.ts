@@ -234,6 +234,22 @@ const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "PAPERCLIP_GITHUB_LAUNCHER_DIR",
 ]);
 
+// RK9 Custom (RK9-1093): project and routine env bindings override the agent's
+// own env. Before RK9-1093 an agent key could write them, and they reach every
+// agent in the project or routine. These keys load code into the run's
+// processes or send the run's prompts and credentials to another host, so they
+// are dropped from those two sources. The agent's own adapter env (board-set)
+// and the environment env keep them.
+export const PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS = new Set([
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_AUDIT",
+  "BASH_ENV",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_VERTEX_BASE_URL",
+]);
+
 export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "GH_TOKEN",
   "GITHUB_TOKEN",
@@ -245,12 +261,14 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
 function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
+  extraForbiddenKeys?: ReadonlySet<string>,
 ): Record<string, unknown> | null {
   const record = parseObject(envValue);
   const filtered = Object.fromEntries(
     Object.entries(record).filter(
       ([key]) =>
         !FORBIDDEN_ENV_BINDING_KEYS.has(key.toUpperCase()) &&
+        !extraForbiddenKeys?.has(key.toUpperCase()) &&
         !(managedGitHubCredentials && MANAGED_GITHUB_TOKEN_KEYS.has(key)),
     ),
   );
@@ -333,10 +351,12 @@ export async function resolveExecutionRunAdapterConfig(input: {
   const projectEnv = stripForbiddenEnvBindings(
     input.projectEnv,
     input.managedGitHubCredentials,
+    PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS,
   );
   const routineEnv = stripForbiddenEnvBindings(
     input.routineEnv,
     input.managedGitHubCredentials,
+    PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS,
   );
   const agentEnv = parseObject(executionRunConfig.env);
   const lowTrustAllowedBindingIds =

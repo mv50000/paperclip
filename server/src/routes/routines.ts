@@ -17,6 +17,7 @@ import { accessService, documentAnnotationService, logActivity, routineService }
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, unauthorized, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { assertNoAgentEnvBindingMutation } from "./workspace-command-authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import type { SystemPauseService } from "../services/system-pause.js";
 
@@ -160,6 +161,7 @@ export function routineRoutes(
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    assertNoAgentEnvBindingMutation(req, req.body.env, { field: "routine env", allowEmpty: true });
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -368,6 +370,7 @@ export function routineRoutes(
       res.status(404).json({ error: "Routine not found" });
       return;
     }
+    assertNoAgentEnvBindingMutation(req, req.body.env, { field: "routine env", allowEmpty: false });
     const assigneeWillChange =
       req.body.assigneeAgentId !== undefined &&
       req.body.assigneeAgentId !== routine.assigneeAgentId;
