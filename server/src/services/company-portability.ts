@@ -275,6 +275,11 @@ function collectAgentSafeImportPolicyErrors(
       if (project.executionWorkspacePolicy !== null) {
         errors.push(`Safe import does not allow project ${project.slug} executionWorkspacePolicy.`);
       }
+      // RK9 Custom (RK9-1093): agent keys cannot set project env bindings;
+      // they reach the run env of every agent in the project.
+      if (project.env && Object.keys(project.env).length > 0) {
+        errors.push(`Safe import does not allow project ${project.slug} env.`);
+      }
       for (const workspace of project.workspaces) {
         if (workspace.setupCommand) {
           errors.push(`Safe import does not allow project ${project.slug} workspace ${workspace.key} setupCommand.`);

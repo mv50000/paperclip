@@ -53,8 +53,10 @@ Katselmus 8.12.2026 löysi kaksi reittiä, joilla rajattu agentti sai kuoren tak
   Agentin avain ei enää voi asettaa sitä (`PATCH /projects/:id`, `POST /companies/:id/projects`, `PATCH /routines/:id`, `POST /companies/:id/routines`).
   Luonnissa tyhjä `env` (`null` tai `{}`) sallitaan, koska `create_project`-työkalun skeema sisältää kentän.
   Agentti ei myöskään voi palauttaa rutiinin revisiota, jonka `env` eroaa nykyisestä.
-  Ajossa projektin ja rutiinin envistä pudotetaan `NODE_OPTIONS`, `LD_PRELOAD`, `LD_AUDIT`, `BASH_ENV`, `ANTHROPIC_BASE_URL`,
-  `ANTHROPIC_BEDROCK_BASE_URL` ja `ANTHROPIC_VERTEX_BASE_URL` (`PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS`).
+  CEO-agentin turvallinen import (`agent_safe`) hylkää projektin, jolla on `env`.
+  Ajossa projektin ja rutiinin envistä pudotetaan koodia lataavat ja liikennettä ohjaavat avaimet,
+  esimerkiksi `NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `GIT_SSH_COMMAND`, kaikki `GIT_CONFIG_*`-avaimet ja `ANTHROPIC_BASE_URL`
+  (koko lista: `PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS` tiedostossa `server/src/services/heartbeat/run-preparation.ts`).
   Agentin oma env ja ympäristön env saavat ne yhä, koska vain board kirjoittaa niitä.
 - Ydinmuutoksen syy (plugin-first-raja 1): plugin ei voi siepata ytimen tiketti-, projekti- ja rutiinireittien päivitystä eikä heartbeatin konfiguraation yhdistystä.
 

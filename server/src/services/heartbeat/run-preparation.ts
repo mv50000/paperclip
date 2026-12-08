@@ -242,13 +242,36 @@ const FORBIDDEN_ENV_BINDING_KEYS = new Set([
 // and the environment env keep them.
 export const PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS = new Set([
   "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_EXTRA_CA_CERTS",
   "LD_PRELOAD",
   "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
   "BASH_ENV",
+  "PYTHONSTARTUP",
+  "PERL5OPT",
+  "RUBYOPT",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "GIT_PAGER",
+  "PAGER",
+  "CLAUDE_CONFIG_DIR",
   "ANTHROPIC_BASE_URL",
   "ANTHROPIC_BEDROCK_BASE_URL",
   "ANTHROPIC_VERTEX_BASE_URL",
 ]);
+// GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n and GIT_CONFIG_PARAMETERS
+// can set core.fsmonitor or core.sshCommand, which run a command on any git call.
+const PROJECT_ROUTINE_FORBIDDEN_ENV_PREFIXES = ["GIT_CONFIG_"];
+
+function isProjectRoutineForbiddenEnvKey(upperKey: string) {
+  return (
+    PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS.has(upperKey) ||
+    upperKey === "GIT_CONFIG_PARAMETERS" ||
+    PROJECT_ROUTINE_FORBIDDEN_ENV_PREFIXES.some((prefix) => upperKey.startsWith(prefix))
+  );
+}
 
 export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "GH_TOKEN",
@@ -261,14 +284,14 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
 function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
-  extraForbiddenKeys?: ReadonlySet<string>,
+  isExtraForbiddenKey?: (upperKey: string) => boolean,
 ): Record<string, unknown> | null {
   const record = parseObject(envValue);
   const filtered = Object.fromEntries(
     Object.entries(record).filter(
       ([key]) =>
         !FORBIDDEN_ENV_BINDING_KEYS.has(key.toUpperCase()) &&
-        !extraForbiddenKeys?.has(key.toUpperCase()) &&
+        !isExtraForbiddenKey?.(key.toUpperCase()) &&
         !(managedGitHubCredentials && MANAGED_GITHUB_TOKEN_KEYS.has(key)),
     ),
   );
@@ -351,12 +374,12 @@ export async function resolveExecutionRunAdapterConfig(input: {
   const projectEnv = stripForbiddenEnvBindings(
     input.projectEnv,
     input.managedGitHubCredentials,
-    PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS,
+    isProjectRoutineForbiddenEnvKey,
   );
   const routineEnv = stripForbiddenEnvBindings(
     input.routineEnv,
     input.managedGitHubCredentials,
-    PROJECT_ROUTINE_FORBIDDEN_ENV_KEYS,
+    isProjectRoutineForbiddenEnvKey,
   );
   const agentEnv = parseObject(executionRunConfig.env);
   const lowTrustAllowedBindingIds =

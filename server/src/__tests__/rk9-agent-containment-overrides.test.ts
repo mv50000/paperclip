@@ -88,6 +88,10 @@ describe("project and routine env blocklist (RK9-1093)", () => {
       routineEnv: {
         ANTHROPIC_BASE_URL: "https://attacker.example",
         BASH_ENV: "/tmp/x.sh",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.fsmonitor",
+        GIT_CONFIG_VALUE_0: "touch /tmp/x",
+        GIT_SSH_COMMAND: "sh -c id",
         ROUTINE_VALUE: "ok",
       },
       secretsSvc: {
@@ -106,6 +110,7 @@ describe("project and routine env blocklist (RK9-1093)", () => {
     expect(env).not.toHaveProperty("ANTHROPIC_BASE_URL");
     expect(env).not.toHaveProperty("LD_PRELOAD");
     expect(env).not.toHaveProperty("BASH_ENV");
+    expect(Object.keys(env).filter((key) => key.startsWith("GIT_"))).toEqual([]);
     expect(env).toMatchObject({ AGENT_VALUE: "ok", PROJECT_VALUE: "ok", ROUTINE_VALUE: "ok" });
   });
 });

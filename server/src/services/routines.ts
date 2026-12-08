@@ -56,6 +56,7 @@ import {
   normalizeAgentUrlKey,
   pluginOperationIssueOriginKind,
   routineRevisionSnapshotSchema,
+  envConfigSchema,
   stringifyRoutineVariableValue,
   syncRoutineVariablesWithTemplate,
 } from "@paperclipai/shared";
@@ -535,6 +536,12 @@ function createRoutineDispatchFingerprint(input: {
 }) {
   const canonical = JSON.stringify(normalizeRoutineDispatchFingerprintValue(input));
   return crypto.createHash("sha256").update(canonical).digest("hex");
+}
+
+function normalizeRoutineEnvForComparison(env: unknown) {
+  const parsed = envConfigSchema.nullable().safeParse(env ?? null);
+  const value = parsed.success ? parsed.data : env;
+  return value && typeof value === "object" && Object.keys(value).length > 0 ? value : null;
 }
 
 function createRoutineEnvFingerprint(env: unknown) {
@@ -2741,14 +2748,6 @@ export function routineService(
       const snapshot = routineRevisionSnapshotSchema.parse(targetRevision.snapshot) as RoutineRevisionSnapshotV1;
       const routineSnapshot = snapshot.routine;
       await assertRestorableAssignee(existingRoutine.companyId, routineSnapshot.assigneeAgentId, actor);
-      // RK9 Custom (RK9-1093): agent keys cannot change routine env bindings,
-      // so they cannot bring back an env that a board user removed either.
-      if (
-        actor.agentId &&
-        createRoutineEnvFingerprint(routineSnapshot.env) !== createRoutineEnvFingerprint(existingRoutine.env)
-      ) {
-        throw forbidden("Agent keys cannot restore a routine revision with different env bindings");
-      }
 
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -2759,6 +2758,16 @@ export function routineService(
           .where(eq(routines.id, existingRoutine.id))
           .then((rows) => rows[0] ?? null);
         if (!locked) throw notFound("Routine not found");
+        // RK9 Custom (RK9-1093): agent keys cannot change routine env bindings,
+        // so they cannot bring back an env that a board user removed either.
+        // Compare under the row lock, with both sides parsed the same way.
+        if (
+          actor.agentId &&
+          createRoutineEnvFingerprint(normalizeRoutineEnvForComparison(routineSnapshot.env)) !==
+            createRoutineEnvFingerprint(normalizeRoutineEnvForComparison(locked.env))
+        ) {
+          throw forbidden("Agent keys cannot restore a routine revision with different env bindings");
+        }
         if (locked.latestRevisionId === targetRevision.id) {
           throw conflict("Selected revision is already the latest revision", {
             currentRevisionId: locked.latestRevisionId,

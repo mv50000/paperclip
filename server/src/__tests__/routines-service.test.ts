@@ -1154,6 +1154,30 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
   });
 
+  // RK9-1093: agent keys cannot change routine env bindings, also not by restoring a revision.
+  it("blocks an agent restore that brings back env bindings and allows one with the same env", async () => {
+    const { routine, svc } = await seedFixture();
+    const assigneeAgentId = routine.assigneeAgentId!;
+    const revision1Id = routine.latestRevisionId!;
+    const withEnv = await svc.update(routine.id, { env: { FEATURE_FLAG: { type: "plain", value: "on" } } }, {});
+    const revision2Id = withEnv!.latestRevisionId!;
+    await svc.update(routine.id, { env: null, description: "env removed" }, {});
+
+    await expect(
+      svc.restoreRevision(routine.id, revision2Id, { agentId: assigneeAgentId }),
+    ).rejects.toMatchObject({
+      status: 403,
+      message: "Agent keys cannot restore a routine revision with different env bindings",
+    });
+
+    const restored = await svc.restoreRevision(routine.id, revision1Id, { agentId: assigneeAgentId });
+    expect(restored.routine.description).toBe("Run the frog routine");
+    expect(restored.routine.env ?? null).toBeNull();
+
+    const boardRestored = await svc.restoreRevision(routine.id, revision2Id, { userId: "board-user" });
+    expect(boardRestored.routine.env).toMatchObject({ FEATURE_FLAG: { type: "plain", value: "on" } });
+  });
+
   it("blocks restoring routine revisions assigned to agents that are no longer assignable", async () => {
     const { agentId, routine, svc } = await seedFixture();
     const revision1Id = routine.latestRevisionId!;

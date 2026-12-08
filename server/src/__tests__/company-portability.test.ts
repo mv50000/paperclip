@@ -5739,6 +5739,8 @@ describe("company portability", () => {
     });
 
     expect(preview.errors).toContain("Secret must belong to same company");
+    // RK9-1093: agent keys cannot set project env bindings.
+    expect(preview.errors).toContain("Safe import does not allow project app env.");
   });
 
   it("rejects unsafe routine and issue execution overrides on agent-safe import apply", async () => {
