@@ -141,26 +141,35 @@ window" (see `OUTREACH_DELIVERY_ERROR_WINDOW_HOURS`), not "auto-resume after
 vaatii ihmisen eksplisiittisen komennon (API/CLI), ei aikakatkaisua" as the
 binding reading.
 
-**A resume acknowledges what tripped the pause (RK9-1116).** The hard-bounce
-and complaint counts start no earlier than the `pausedAt` of the *auto* pause
-that a human most recently resumed (`auto-pause.ts#lastResumedAutoPauseStartedAt`).
+**A resume acknowledges what tripped the pause (RK9-1116).** After a human
+resumes a `hard_bounce_rate` pause, the hard-bounce count skips bounces
+recorded before that pause started; the same holds for complaints after a
+resumed `spam_complaint` pause (`auto-pause.ts#lastResumedAutoPauseStartedAt`).
 Before this, resuming a rate pause did nothing: the bounce that tripped it
 was still inside the rolling 7 days, so the next 60 s tick paused the
 identity again, and the operator had to wait for the bounce to age out (the
 21.9.2026 pause was resumed on 1.10.). The scope is narrow on purpose:
 
-- The bound is `pausedAt`, not `resumedAt`. A bounce or complaint that
-  arrives while the identity is paused is not in the pause's `detail`; it
-  pauses the identity again after the resume, and a second resume
-  acknowledges it.
-- The sent count keeps the full 7 days. A resumed identity is as sensitive
-  to a new bounce as before, including a synchronous 5xx, which never
-  becomes a `sent` row.
-- The 4xx delivery-error rule is unchanged.
-- Resuming a `manual` pause (the deploy cutover pauses every identity for a
-  few minutes) acknowledges nothing. The filter is the pause `reason`; a
-  board user who pauses by hand with an automatic reason gets the automatic
-  behaviour on resume.
+- Per reason. A resumed bounce pause does not acknowledge complaints, and a
+  resumed complaint pause does not acknowledge bounces: the other count was
+  not in that pause's `detail`.
+- The bound is `pausedAt`, not `resumedAt`. A bounce or complaint recorded
+  while the identity is paused pauses it again after the resume, and a
+  second resume acknowledges it.
+- The comparison uses the event's `created_at`, not `occurredAt`, which a
+  board user can backdate through the events route.
+- The sent count keeps the full 7 days, so a synchronous 5xx (never a `sent`
+  row) is not hidden. After a resume a new bounce is counted without the
+  acknowledged ones, against a week of sends. Each resume therefore grants a
+  fresh 2 % allowance; this is acceptable only because a resume is a human
+  action.
+- The 4xx delivery-error rule is unchanged: resuming a `delivery_error_rate`
+  pause can pause again on the next tick while the errors are inside 24 h.
+- Resuming a `manual` pause (the deploy cutover) acknowledges nothing. The
+  filter is the pause `reason`; a board user who pauses by hand with an
+  automatic reason gets the automatic behaviour on resume.
+- Residue: an event committed in the few milliseconds between a tick's
+  counts and its pause INSERT is before `pausedAt` without being in `detail`.
 
 **Placeholder addresses (RK9-1116).** `recipient-domain.ts` holds a short
 list of template-filler domains (`mysite.com`, `example.com`, ...).

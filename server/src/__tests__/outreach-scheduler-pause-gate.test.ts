@@ -201,10 +201,7 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     companyId = await seedCompany();
     const identity = "during@acme-oy.fi";
     const seq = await pausedThenResumed(identity);
-    // Strictly between pausedAt and resumedAt: a bound at `resumedAt` would forgive it.
-    await new Promise((r) => setTimeout(r, 50));
     await addEvent(seq.id, "complainer", "complaint", new Date(), "sent");
-    await new Promise((r) => setTimeout(r, 50));
     await resumeSender(db, identity, "user-1");
 
     const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 60 * 1000)), identity);
@@ -221,6 +218,50 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
 
     const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
     expect(outcome?.decision.reason).toBe("spam_complaint");
+  });
+
+  it("a bounce recorded while paused pauses again after the resume: the bound is pausedAt, not resumedAt (RK9-1116)", async () => {
+    companyId = await seedCompany();
+    const identity = "late-dsn@acme-oy.fi";
+    const seq = await pausedThenResumed(identity);
+    await addEvent(seq.id, "late-arrival", "bounce_hard", new Date(), "sent");
+    await resumeSender(db, identity, "user-1");
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 60 * 1000)), identity);
+    expect(outcome?.newlyPaused).toBe(true);
+    expect(outcome?.decision.detail).toMatchObject({ hardBounceCount: 1 });
+  });
+
+  it("resuming a complaint pause does not forgive earlier bounces, and a backdated complaint still counts (RK9-1116)", async () => {
+    companyId = await seedCompany();
+    const identity = "cross@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const earlier = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    // 100 sent, 2 hard bounces: exactly 2 %, not above the threshold.
+    for (let i = 0; i < 98; i++) {
+      const p = await seedProspect(`cross-${i}@acme-oy.fi`);
+      await db.insert(outreachMessages).values({ companyId, prospectId: p.id, sequenceId: seq.id, subject: "hi", bodyText: "hi", status: "sent", sentAt: earlier });
+    }
+    await addEvent(seq.id, "cross-b1", "bounce_hard", earlier, "sent");
+    await addEvent(seq.id, "cross-b2", "bounce_hard", earlier, "sent");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    await addEvent(seq.id, "cross-c1", "complaint", new Date(), "sent"); // 101 sent
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.reason).toBe("spam_complaint");
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    // One more bounce: 3 of 101 over the week. The two earlier ones still count.
+    await addEvent(seq.id, "cross-b3", "bounce_hard", new Date(), "failed");
+    const bounced = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(bounced?.decision.reason).toBe("hard_bounce_rate");
+    expect(bounced?.decision.detail).toMatchObject({ hardBounceCount: 3 });
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    // Entered today by hand, dated before both pauses: `occurredAt` does not hide it.
+    await addEvent(seq.id, "cross-c2", "complaint", earlier, "sent");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.reason).toBe("spam_complaint");
   });
 
   it("resuming a manual pause (deploy cutover) does not forgive a bounce (RK9-1116)", async () => {
