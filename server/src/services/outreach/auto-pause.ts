@@ -93,19 +93,28 @@ async function countDeliveryErrors(db: Db, senderIdentity: string, since: Date):
 }
 
 /**
- * RK9-1116: when a human last resumed an AUTO pause of this identity, or
- * `null`. That resume is the operator's acknowledgement of every bounce and
- * complaint before it, so the windows below start no earlier. Without this
- * the resume route did nothing for a rate pause: the bounce that tripped it
- * was still inside the rolling 7 days, and the next 60 s tick paused the
- * identity again (the 21.9.2026 pause could only be resumed once its bounce
- * had aged out). A `manual` pause is excluded on purpose: the deploy cutover
- * pauses and resumes every identity for a few minutes, and that must not
- * forgive a real bounce.
+ * RK9-1116: `pausedAt` of the auto pause a human most recently resumed, or
+ * `null`. Resuming a pause acknowledges the bounces and complaints that
+ * tripped it, i.e. the ones before it started, so the bounce and complaint
+ * counts below start no earlier than that. Without this the resume route did
+ * nothing for a rate pause: the bounce that tripped it was still inside the
+ * rolling 7 days, and the next 60 s tick paused the identity again (the
+ * 21.9.2026 pause could only be resumed once its bounce had aged out).
+ *
+ * Deliberately narrow:
+ *  - the bound is `pausedAt`, not `resumedAt`: an event that arrived WHILE
+ *    the identity was paused is not in the pause's `detail`, the operator
+ *    has not seen it, and it pauses the identity again after the resume;
+ *  - only the event counts move. The sent count keeps the full window, so a
+ *    resumed identity is as sensitive to a new bounce as before, including
+ *    a synchronous 5xx, which never becomes a `sent` row;
+ *  - the 4xx delivery-error rule is untouched;
+ *  - a `manual` pause is excluded: the deploy cutover pauses and resumes
+ *    every identity for a few minutes, and that must not forgive anything.
  */
-export async function lastAutoPauseResumedAt(db: Db, senderIdentity: string): Promise<Date | null> {
+export async function lastResumedAutoPauseStartedAt(db: Db, senderIdentity: string): Promise<Date | null> {
   const rows = await db
-    .select({ resumedAt: sql<Date | string | null>`max(${outreachSenderPauses.resumedAt})` })
+    .select({ pausedAt: sql<Date | string | null>`max(${outreachSenderPauses.pausedAt})` })
     .from(outreachSenderPauses)
     .where(
       and(
@@ -114,8 +123,10 @@ export async function lastAutoPauseResumedAt(db: Db, senderIdentity: string): Pr
         isNotNull(outreachSenderPauses.resumedAt),
       ),
     );
-  const value = rows[0]?.resumedAt;
-  return value ? new Date(value) : null;
+  const value = rows[0]?.pausedAt;
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 function laterOf(a: Date, b: Date | null): Date {
@@ -123,20 +134,14 @@ function laterOf(a: Date, b: Date | null): Date {
 }
 
 async function windowCounts(db: Db, senderIdentity: string, now: Date): Promise<OutreachAutoPauseWindowCounts> {
-  const acknowledgedAt = await lastAutoPauseResumedAt(db, senderIdentity);
-  const rollingSince = laterOf(
-    new Date(now.getTime() - OUTREACH_AUTO_PAUSE_ROLLING_DAYS * 24 * 60 * 60 * 1000),
-    acknowledgedAt,
-  );
-  const deliverySince = laterOf(
-    new Date(now.getTime() - OUTREACH_DELIVERY_ERROR_WINDOW_HOURS * 60 * 60 * 1000),
-    acknowledgedAt,
-  );
+  const rollingSince = new Date(now.getTime() - OUTREACH_AUTO_PAUSE_ROLLING_DAYS * 24 * 60 * 60 * 1000);
+  const deliverySince = new Date(now.getTime() - OUTREACH_DELIVERY_ERROR_WINDOW_HOURS * 60 * 60 * 1000);
+  const eventsSince = laterOf(rollingSince, await lastResumedAutoPauseStartedAt(db, senderIdentity));
 
   const [sentCount, hardBounceCount, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),
-    countEventType(db, senderIdentity, "bounce_hard", rollingSince),
-    countEventType(db, senderIdentity, "complaint", rollingSince),
+    countEventType(db, senderIdentity, "bounce_hard", eventsSince),
+    countEventType(db, senderIdentity, "complaint", eventsSince),
     countSent(db, senderIdentity, deliverySince),
     countDeliveryErrors(db, senderIdentity, deliverySince),
   ]);

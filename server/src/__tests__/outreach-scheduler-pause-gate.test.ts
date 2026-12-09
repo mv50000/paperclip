@@ -167,18 +167,60 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(await db.select().from(outreachSenderPauses).where(eq(outreachSenderPauses.senderIdentity, identity))).toHaveLength(1);
   });
 
-  it("bounces after the resume pause the identity again (RK9-1116)", async () => {
+  async function addEvent(sequenceId: string, tag: string, type: "bounce_hard" | "complaint", at: Date, status: "sent" | "failed") {
+    const prospect = await seedProspect(`${tag}@acme-oy.fi`);
+    const [m] = await db
+      .insert(outreachMessages)
+      .values({ companyId, prospectId: prospect.id, sequenceId, subject: "hi", bodyText: "hi", status, sentAt: status === "sent" ? at : null })
+      .returning();
+    await db.insert(outreachEvents).values({ companyId, prospectId: prospect.id, messageId: m.id, type, occurredAt: at });
+  }
+
+  async function pausedThenResumed(identity: string) {
+    const seq = await seedSequence(identity);
+    await seedSentWithOneBounce(seq.id, identity.split("@")[0], new Date(Date.now() - 60 * 60 * 1000));
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.newlyPaused).toBe(true);
+    return seq;
+  }
+
+  it("one synchronous 5xx after the resume pauses again: the sent count keeps the full window (RK9-1116)", async () => {
     companyId = await seedCompany();
     const identity = "again@acme-oy.fi";
-    const seq = await seedSequence(identity);
-    await seedSentWithOneBounce(seq.id, "old", new Date(Date.now() - 60 * 60 * 1000));
-    await runOutreachAutoPauseCheck(db);
+    const seq = await pausedThenResumed(identity);
     await resumeSender(db, identity, "user-1");
 
-    await seedSentWithOneBounce(seq.id, "new", new Date(Date.now() + 60 * 1000));
+    // A 5xx never becomes a `sent` row; with a denominator restarted at the
+    // resume this bounce would be invisible until 10 more deliveries.
+    await addEvent(seq.id, "dead-after", "bounce_hard", new Date(Date.now() + 60 * 1000), "failed");
     const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
     expect(outcome?.newlyPaused).toBe(true);
     expect(outcome?.decision.detail).toMatchObject({ sentCount: 10, hardBounceCount: 1 });
+  });
+
+  it("a complaint that arrived while paused pauses the identity again after the resume (RK9-1116)", async () => {
+    companyId = await seedCompany();
+    const identity = "during@acme-oy.fi";
+    const seq = await pausedThenResumed(identity);
+    // Strictly between pausedAt and resumedAt: a bound at `resumedAt` would forgive it.
+    await new Promise((r) => setTimeout(r, 50));
+    await addEvent(seq.id, "complainer", "complaint", new Date(), "sent");
+    await new Promise((r) => setTimeout(r, 50));
+    await resumeSender(db, identity, "user-1");
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 60 * 1000)), identity);
+    expect(outcome?.newlyPaused).toBe(true);
+    expect(outcome?.decision.reason).toBe("spam_complaint");
+  });
+
+  it("a complaint after the resume pauses at once (RK9-1116)", async () => {
+    companyId = await seedCompany();
+    const identity = "later@acme-oy.fi";
+    const seq = await pausedThenResumed(identity);
+    await resumeSender(db, identity, "user-1");
+    await addEvent(seq.id, "complainer2", "complaint", new Date(Date.now() + 60 * 1000), "sent");
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
+    expect(outcome?.decision.reason).toBe("spam_complaint");
   });
 
   it("resuming a manual pause (deploy cutover) does not forgive a bounce (RK9-1116)", async () => {

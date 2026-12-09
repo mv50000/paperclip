@@ -141,16 +141,26 @@ window" (see `OUTREACH_DELIVERY_ERROR_WINDOW_HOURS`), not "auto-resume after
 vaatii ihmisen eksplisiittisen komennon (API/CLI), ei aikakatkaisua" as the
 binding reading.
 
-**A resume acknowledges what came before it (RK9-1116).** The three rule
-windows start no earlier than the latest resume of an *auto* pause of that
-identity (`auto-pause.ts#lastAutoPauseResumedAt`). Before this, resuming a
-rate pause did nothing: the bounce that tripped it was still inside the
-rolling 7 days, so the next 60 s tick paused the identity again, and the
-operator had to wait for the bounce to age out (the 21.9.2026 pause was
-resumed on 1.10.). After a resume both rate rules need a fresh
-`OUTREACH_AUTO_PAUSE_MIN_SAMPLE` of sends; a complaint after the resume still
-pauses at once. Resuming a `manual` pause (the deploy cutover pauses every
-identity for a few minutes) acknowledges nothing.
+**A resume acknowledges what tripped the pause (RK9-1116).** The hard-bounce
+and complaint counts start no earlier than the `pausedAt` of the *auto* pause
+that a human most recently resumed (`auto-pause.ts#lastResumedAutoPauseStartedAt`).
+Before this, resuming a rate pause did nothing: the bounce that tripped it
+was still inside the rolling 7 days, so the next 60 s tick paused the
+identity again, and the operator had to wait for the bounce to age out (the
+21.9.2026 pause was resumed on 1.10.). The scope is narrow on purpose:
+
+- The bound is `pausedAt`, not `resumedAt`. A bounce or complaint that
+  arrives while the identity is paused is not in the pause's `detail`; it
+  pauses the identity again after the resume, and a second resume
+  acknowledges it.
+- The sent count keeps the full 7 days. A resumed identity is as sensitive
+  to a new bounce as before, including a synchronous 5xx, which never
+  becomes a `sent` row.
+- The 4xx delivery-error rule is unchanged.
+- Resuming a `manual` pause (the deploy cutover pauses every identity for a
+  few minutes) acknowledges nothing. The filter is the pause `reason`; a
+  board user who pauses by hand with an automatic reason gets the automatic
+  behaviour on resume.
 
 **Placeholder addresses (RK9-1116).** `recipient-domain.ts` holds a short
 list of template-filler domains (`mysite.com`, `example.com`, ...).
