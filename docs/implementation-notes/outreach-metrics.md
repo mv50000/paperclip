@@ -141,6 +141,27 @@ window" (see `OUTREACH_DELIVERY_ERROR_WINDOW_HOURS`), not "auto-resume after
 vaatii ihmisen eksplisiittisen komennon (API/CLI), ei aikakatkaisua" as the
 binding reading.
 
+**A resume acknowledges what came before it (RK9-1116).** The three rule
+windows start no earlier than the latest resume of an *auto* pause of that
+identity (`auto-pause.ts#lastAutoPauseResumedAt`). Before this, resuming a
+rate pause did nothing: the bounce that tripped it was still inside the
+rolling 7 days, so the next 60 s tick paused the identity again, and the
+operator had to wait for the bounce to age out (the 21.9.2026 pause was
+resumed on 1.10.). After a resume both rate rules need a fresh
+`OUTREACH_AUTO_PAUSE_MIN_SAMPLE` of sends; a complaint after the resume still
+pauses at once. Resuming a `manual` pause (the deploy cutover pauses every
+identity for a few minutes) acknowledges nothing.
+
+**Placeholder addresses (RK9-1116).** `recipient-domain.ts` holds a short
+list of template-filler domains (`mysite.com`, `example.com`, ...).
+`checkRecipientDomain` returns `unresolvable / placeholder_domain` for them
+without a DNS lookup, so drafting skips the prospect and the scheduler
+rejects an already approved message; `extractGenericEmail` skips them during
+enrichment. Cause: `contact@mysite.com`, a Wix template's default address
+scraped from a prospect's unfinished site, has a working MX and bounced with
+`550 not a valid user` on 9.12.2026, which paused `rk9@outreach.rk9.fi` at
+1 bounce of 10 sent.
+
 **Telegram alerting for pauses goes through Alertmanager, not a new Node
 integration.** `outreach_sender_paused`/`outreach_bounce_total` are the
 signal; an Alertmanager rule (in `rk9-infra`, a separate repo — not this

@@ -18,6 +18,13 @@ Johtaja Matti Meikäläinen (matti.meikalainen@gmail.com) vastaa mielellään.
     expect(extractGenericEmail(markdown)).toBeNull();
   });
 
+  it("skips a site template's filler address and takes the real one after it (RK9-1116)", () => {
+    expect(extractGenericEmail("Ota yhteyttä: contact@mysite.com")).toBeNull();
+    expect(extractGenericEmail("contact@mysite.com | info@example.com | toimisto@acme-oy.fi")).toBe(
+      "toimisto@acme-oy.fi",
+    );
+  });
+
   it("returns null when no eligible address is present", () => {
     expect(extractGenericEmail("Ei sähköposteja tällä sivulla.")).toBeNull();
     expect(extractGenericEmail("random@gmail.com only")).toBeNull();

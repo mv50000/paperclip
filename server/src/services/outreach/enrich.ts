@@ -13,6 +13,7 @@ import { logger } from "../../middleware/logger.js";
 import { findOutreachSuppressed } from "./suppressions.js";
 import { getProspect, updateProspect } from "./prospects.js";
 import { isPrivateEmailDomain } from "./quality-gate.js";
+import { isPlaceholderEmailDomain } from "./recipient-domain.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -70,6 +71,8 @@ export function extractGenericEmail(markdown: string): string | null {
     if (seen.has(email)) continue;
     seen.add(email);
     if (isPrivateEmailDomain(email)) continue;
+    // RK9-1116: a site template's filler address (contact@mysite.com) is not the prospect's.
+    if (isPlaceholderEmailDomain(email)) continue;
     const localPart = email.slice(0, email.indexOf("@"));
     if (ROLE_LOCAL_PARTS.includes(localPart)) {
       return email;

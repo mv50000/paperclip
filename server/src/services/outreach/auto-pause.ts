@@ -13,9 +13,9 @@
 // suppress via `applyEventToProspect`) — a future inbound ticket can record
 // `complaint` events itself once it adds the body heuristic; this job needs
 // no change when it does.
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, isNotNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { outreachEvents, outreachMessages, outreachSequences } from "@paperclipai/db";
+import { outreachEvents, outreachMessages, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import {
   evaluateAutoPause,
@@ -92,9 +92,46 @@ async function countDeliveryErrors(db: Db, senderIdentity: string, since: Date):
   return Number(rows[0]?.count ?? 0);
 }
 
+/**
+ * RK9-1116: when a human last resumed an AUTO pause of this identity, or
+ * `null`. That resume is the operator's acknowledgement of every bounce and
+ * complaint before it, so the windows below start no earlier. Without this
+ * the resume route did nothing for a rate pause: the bounce that tripped it
+ * was still inside the rolling 7 days, and the next 60 s tick paused the
+ * identity again (the 21.9.2026 pause could only be resumed once its bounce
+ * had aged out). A `manual` pause is excluded on purpose: the deploy cutover
+ * pauses and resumes every identity for a few minutes, and that must not
+ * forgive a real bounce.
+ */
+export async function lastAutoPauseResumedAt(db: Db, senderIdentity: string): Promise<Date | null> {
+  const rows = await db
+    .select({ resumedAt: sql<Date | string | null>`max(${outreachSenderPauses.resumedAt})` })
+    .from(outreachSenderPauses)
+    .where(
+      and(
+        eq(outreachSenderPauses.senderIdentity, senderIdentity),
+        ne(outreachSenderPauses.reason, "manual"),
+        isNotNull(outreachSenderPauses.resumedAt),
+      ),
+    );
+  const value = rows[0]?.resumedAt;
+  return value ? new Date(value) : null;
+}
+
+function laterOf(a: Date, b: Date | null): Date {
+  return b && b.getTime() > a.getTime() ? b : a;
+}
+
 async function windowCounts(db: Db, senderIdentity: string, now: Date): Promise<OutreachAutoPauseWindowCounts> {
-  const rollingSince = new Date(now.getTime() - OUTREACH_AUTO_PAUSE_ROLLING_DAYS * 24 * 60 * 60 * 1000);
-  const deliverySince = new Date(now.getTime() - OUTREACH_DELIVERY_ERROR_WINDOW_HOURS * 60 * 60 * 1000);
+  const acknowledgedAt = await lastAutoPauseResumedAt(db, senderIdentity);
+  const rollingSince = laterOf(
+    new Date(now.getTime() - OUTREACH_AUTO_PAUSE_ROLLING_DAYS * 24 * 60 * 60 * 1000),
+    acknowledgedAt,
+  );
+  const deliverySince = laterOf(
+    new Date(now.getTime() - OUTREACH_DELIVERY_ERROR_WINDOW_HOURS * 60 * 60 * 1000),
+    acknowledgedAt,
+  );
 
   const [sentCount, hardBounceCount, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),

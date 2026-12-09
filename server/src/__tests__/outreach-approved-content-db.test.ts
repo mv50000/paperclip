@@ -32,7 +32,7 @@ if (!embeddedPostgresSupport.supported) {
 
 const NOW = new Date(Date.UTC(2026, 0, 13, 8, 0, 0)); // Tuesday 10:00 Europe/Helsinki
 const SEND_WINDOW = { tz: "Europe/Helsinki", days: [1, 2, 3, 4, 5], startHour: 8, endHour: 16 };
-const UNSUB = { unsubscribeBaseUrl: "https://example.com" };
+const UNSUB = { unsubscribeBaseUrl: "https://acme-oy.fi" };
 
 describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", () => {
   let db!: ReturnType<typeof createDb>;
@@ -57,7 +57,7 @@ describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", ()
     await tempDb?.cleanup();
   });
 
-  async function seed(email = "info@alive.test") {
+  async function seed(email = "info@alive-oy.fi") {
     companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: `test-${companyId}`, issuePrefix: companyId.slice(0, 6).toUpperCase() });
     const [seq] = await db
@@ -65,7 +65,7 @@ describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", ()
       .values({
         companyId,
         name: "seq",
-        senderIdentity: "sender@example.com",
+        senderIdentity: "sender@acme-oy.fi",
         dailyCap: 20,
         sendWindow: SEND_WINDOW,
         rampSchedule: [],
@@ -121,7 +121,7 @@ describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", ()
         bodyText: "Hyväksytty teksti",
         bodyHtml: null,
         inReplyTo: null,
-        recipientEmail: "info@alive.test",
+        recipientEmail: "info@alive-oy.fi",
       }),
     );
   });
@@ -133,7 +133,7 @@ describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", ()
     const items = await listSendQueue(db, UNSUB);
 
     expect(items.map((i) => i.id)).toEqual([draft.id]);
-    expect(items[0].envelopeTo).toBe("info@alive.test");
+    expect(items[0].envelopeTo).toBe("info@alive-oy.fi");
     expect(items[0].raw).toContain("Hyväksytty teksti");
     expect((await markMessageSent(db, draft.id)).ok).toBe(true);
     expect((await messageOf(draft.id)).status).toBe("sent");
@@ -176,7 +176,7 @@ describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", ()
   it("refuses a message whose recipient changed after approval", async () => {
     const { draft, prospect } = await seed();
     await approveAndQueue(draft.id);
-    await db.update(outreachProspects).set({ email: "attacker@alive.test" }).where(eq(outreachProspects.id, prospect.id));
+    await db.update(outreachProspects).set({ email: "attacker@alive-oy.fi" }).where(eq(outreachProspects.id, prospect.id));
 
     expect(await listSendQueue(db, UNSUB)).toHaveLength(0);
     expect((await messageOf(draft.id)).rejectReason).toBe("approved_content_changed");
