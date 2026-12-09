@@ -141,6 +141,46 @@ window" (see `OUTREACH_DELIVERY_ERROR_WINDOW_HOURS`), not "auto-resume after
 vaatii ihmisen eksplisiittisen komennon (API/CLI), ei aikakatkaisua" as the
 binding reading.
 
+**A resume acknowledges what tripped the pause (RK9-1116).** After a human
+resumes a `hard_bounce_rate` pause, the hard-bounce count skips bounces
+recorded before that pause started; the same holds for complaints after a
+resumed `spam_complaint` pause (`auto-pause.ts#lastResumedAutoPauseStartedAt`).
+Before this, resuming a rate pause did nothing: the bounce that tripped it
+was still inside the rolling 7 days, so the next 60 s tick paused the
+identity again, and the operator had to wait for the bounce to age out (the
+21.9.2026 pause was resumed on 1.10.). The scope is narrow on purpose:
+
+- Per reason. A resumed bounce pause does not acknowledge complaints, and a
+  resumed complaint pause does not acknowledge bounces: the other count was
+  not in that pause's `detail`.
+- The bound is `pausedAt`, not `resumedAt`. A bounce or complaint recorded
+  while the identity is paused pauses it again after the resume, and a
+  second resume acknowledges it.
+- The comparison uses the event's `created_at`, not `occurredAt`, which a
+  board user can backdate through the events route.
+- The sent count keeps the full 7 days, so a synchronous 5xx (never a `sent`
+  row) is not hidden. After a resume a new bounce is counted without the
+  acknowledged ones, against a week of sends. Each resume therefore grants a
+  fresh 2 % allowance; this is acceptable only because a resume is a human
+  action.
+- The 4xx delivery-error rule is unchanged: resuming a `delivery_error_rate`
+  pause can pause again on the next tick while the errors are inside 24 h.
+- Resuming a `manual` pause (the deploy cutover) acknowledges nothing. The
+  filter is the pause `reason`; a board user who pauses by hand with an
+  automatic reason gets the automatic behaviour on resume.
+- Residue: an event committed in the few milliseconds between a tick's
+  counts and its pause INSERT is before `pausedAt` without being in `detail`.
+
+**Placeholder addresses (RK9-1116).** `recipient-domain.ts` holds a short
+list of template-filler domains (`mysite.com`, `example.com`, ...).
+`checkRecipientDomain` returns `unresolvable / placeholder_domain` for them
+without a DNS lookup, so drafting skips the prospect and the scheduler
+rejects an already approved message; `extractGenericEmail` skips them during
+enrichment. Cause: `contact@mysite.com`, a Wix template's default address
+scraped from a prospect's unfinished site, has a working MX and bounced with
+`550 not a valid user` on 9.12.2026, which paused `rk9@outreach.rk9.fi` at
+1 bounce of 10 sent.
+
 **Telegram alerting for pauses goes through Alertmanager, not a new Node
 integration.** `outreach_sender_paused`/`outreach_bounce_total` are the
 signal; an Alertmanager rule (in `rk9-infra`, a separate repo — not this

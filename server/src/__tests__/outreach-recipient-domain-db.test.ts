@@ -61,7 +61,7 @@ describeEmbeddedPostgres("outreach recipient-domain check (real DB, RK9-434)", (
       .values({
         companyId,
         name: "seq",
-        senderIdentity: "sender@example.com",
+        senderIdentity: "sender@acme-oy.fi",
         dailyCap: 20,
         sendWindow: SEND_WINDOW,
         rampSchedule: [],
@@ -95,7 +95,7 @@ describeEmbeddedPostgres("outreach recipient-domain check (real DB, RK9-434)", (
   it("rejects a message whose domain does not exist, records no event, and still queues the others", async () => {
     const seq = await seedSequence();
     const dead = await seedApproved(seq.id, (await seedProspect("info@8aisi.com")).id);
-    const alive = await seedApproved(seq.id, (await seedProspect("hello@alive.test")).id);
+    const alive = await seedApproved(seq.id, (await seedProspect("hello@alive-oy.fi")).id);
     const { resolver } = domainResolver({ "8aisi.com": "nxdomain" });
 
     const result = await queueDueMessages(db, NOW, resolver);
@@ -111,8 +111,8 @@ describeEmbeddedPostgres("outreach recipient-domain check (real DB, RK9-434)", (
 
   it("leaves a message approved on a transient DNS failure, uncounted and without an event", async () => {
     const seq = await seedSequence();
-    const flaky = await seedApproved(seq.id, (await seedProspect("a@flaky.test")).id);
-    const { resolver } = domainResolver({ "flaky.test": "timeout" });
+    const flaky = await seedApproved(seq.id, (await seedProspect("a@flaky-oy.fi")).id);
+    const { resolver } = domainResolver({ "flaky-oy.fi": "timeout" });
 
     const result = await queueDueMessages(db, NOW, resolver);
 
@@ -125,14 +125,14 @@ describeEmbeddedPostgres("outreach recipient-domain check (real DB, RK9-434)", (
 
   it("looks up each domain once per tick", async () => {
     const seq = await seedSequence();
-    await seedApproved(seq.id, (await seedProspect("a@shared.test")).id);
-    await seedApproved(seq.id, (await seedProspect("b@shared.test")).id);
+    await seedApproved(seq.id, (await seedProspect("a@shared-oy.fi")).id);
+    await seedApproved(seq.id, (await seedProspect("b@shared-oy.fi")).id);
     const { resolver, lookups } = domainResolver({});
 
     const result = await queueDueMessages(db, NOW, resolver);
 
     expect(result.queued).toBe(2);
-    expect(lookups).toEqual(["shared.test"]);
+    expect(lookups).toEqual(["shared-oy.fi"]);
   });
 
   describe("drafting", () => {
@@ -158,9 +158,9 @@ describeEmbeddedPostgres("outreach recipient-domain check (real DB, RK9-434)", (
 
     it("skips the prospect on a transient DNS failure without calling Claude", async () => {
       const seq = await seedSequence();
-      const prospect = await seedProspect("a@flaky.test");
+      const prospect = await seedProspect("a@flaky-oy.fi");
       const fetchSpy = failIfClaudeCalled();
-      const { resolver } = domainResolver({ "flaky.test": "timeout" });
+      const { resolver } = domainResolver({ "flaky-oy.fi": "timeout" });
 
       const outcome = await draftMessageForProspect(db, companyId, "saatavilla", prospect.id, seq.id, resolver);
 

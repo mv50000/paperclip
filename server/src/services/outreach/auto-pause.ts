@@ -13,9 +13,9 @@
 // suppress via `applyEventToProspect`) — a future inbound ticket can record
 // `complaint` events itself once it adds the body heuristic; this job needs
 // no change when it does.
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, isNotNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { outreachEvents, outreachMessages, outreachSequences } from "@paperclipai/db";
+import { outreachEvents, outreachMessages, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import {
   evaluateAutoPause,
@@ -36,6 +36,8 @@ async function countEventType(
   senderIdentity: string,
   type: "bounce_hard" | "complaint",
   since: Date,
+  /** RK9-1116: only events RECORDED at or after this (see `lastResumedAutoPauseStartedAt`). */
+  recordedSince: Date | null = null,
 ): Promise<number> {
   const rows = await db
     .select({ count: sql<number>`count(*)` })
@@ -47,6 +49,7 @@ async function countEventType(
         eq(outreachSequences.senderIdentity, senderIdentity),
         eq(outreachEvents.type, type),
         gte(outreachEvents.occurredAt, since),
+        recordedSince ? gte(outreachEvents.createdAt, recordedSince) : undefined,
       ),
     );
   return Number(rows[0]?.count ?? 0);
@@ -92,14 +95,66 @@ async function countDeliveryErrors(db: Db, senderIdentity: string, since: Date):
   return Number(rows[0]?.count ?? 0);
 }
 
+/**
+ * RK9-1116: `pausedAt` of the pause with this `reason` that a human most
+ * recently resumed, or `null`. Resuming a pause acknowledges the events that
+ * tripped it, so the matching event count skips events recorded before that
+ * pause started. Without this the resume route did nothing for a rate pause:
+ * the bounce that tripped it was still inside the rolling 7 days, and the
+ * next 60 s tick paused the identity again (the 21.9.2026 pause could only
+ * be resumed once its bounce had aged out).
+ *
+ * Deliberately narrow:
+ *  - per reason: a resumed `hard_bounce_rate` pause acknowledges bounces, a
+ *    resumed `spam_complaint` pause acknowledges complaints, nothing else.
+ *    The other count was not in that pause's `detail`, so the operator has
+ *    not seen it. `delivery_error_rate` and `manual` (the deploy cutover)
+ *    acknowledge nothing;
+ *  - the bound is `pausedAt`, not `resumedAt`: an event recorded WHILE the
+ *    identity was paused pauses it again after the resume;
+ *  - the comparison is on the event's `created_at` (DB clock, like
+ *    `pausedAt`), not on `occurredAt`, which a board user can backdate;
+ *  - the sent count keeps the full window, so one new bounce is still
+ *    measured against a week of sends, and a synchronous 5xx (never a
+ *    `sent` row) is not hidden behind a restarted denominator.
+ *
+ * Known residue: an event committed in the few milliseconds between this
+ * tick's counts and its pause INSERT lies before `pausedAt` without being in
+ * `detail`.
+ */
+export async function lastResumedAutoPauseStartedAt(
+  db: Db,
+  senderIdentity: string,
+  reason: "hard_bounce_rate" | "spam_complaint",
+): Promise<Date | null> {
+  const rows = await db
+    .select({ pausedAt: sql<Date | string | null>`max(${outreachSenderPauses.pausedAt})` })
+    .from(outreachSenderPauses)
+    .where(
+      and(
+        eq(outreachSenderPauses.senderIdentity, senderIdentity),
+        eq(outreachSenderPauses.reason, reason),
+        isNotNull(outreachSenderPauses.resumedAt),
+      ),
+    );
+  const value = rows[0]?.pausedAt;
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 async function windowCounts(db: Db, senderIdentity: string, now: Date): Promise<OutreachAutoPauseWindowCounts> {
   const rollingSince = new Date(now.getTime() - OUTREACH_AUTO_PAUSE_ROLLING_DAYS * 24 * 60 * 60 * 1000);
   const deliverySince = new Date(now.getTime() - OUTREACH_DELIVERY_ERROR_WINDOW_HOURS * 60 * 60 * 1000);
+  const [bouncesAcknowledgedAt, complaintsAcknowledgedAt] = await Promise.all([
+    lastResumedAutoPauseStartedAt(db, senderIdentity, "hard_bounce_rate"),
+    lastResumedAutoPauseStartedAt(db, senderIdentity, "spam_complaint"),
+  ]);
 
   const [sentCount, hardBounceCount, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),
-    countEventType(db, senderIdentity, "bounce_hard", rollingSince),
-    countEventType(db, senderIdentity, "complaint", rollingSince),
+    countEventType(db, senderIdentity, "bounce_hard", rollingSince, bouncesAcknowledgedAt),
+    countEventType(db, senderIdentity, "complaint", rollingSince, complaintsAcknowledgedAt),
     countSent(db, senderIdentity, deliverySince),
     countDeliveryErrors(db, senderIdentity, deliverySince),
   ]);

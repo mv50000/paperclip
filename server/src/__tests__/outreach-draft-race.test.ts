@@ -63,7 +63,7 @@ describeEmbeddedPostgres("outreach draft mid-batch races (real DB, RK9-370)", ()
     await db.insert(companies).values({ id: companyId, name: `test-${companyId}`, issuePrefix: companyId.slice(0, 6).toUpperCase() });
     const [prospect] = await db
       .insert(outreachProspects)
-      .values({ companyId, orgName: "org", email: "p@example.com", source: "manual", status })
+      .values({ companyId, orgName: "org", email: "p@acme-oy.fi", source: "manual", status })
       .returning();
     return { companyId, prospect };
   }
@@ -72,7 +72,7 @@ describeEmbeddedPostgres("outreach draft mid-batch races (real DB, RK9-370)", ()
     const { companyId, prospect } = await seedProspect("approved");
     const [sequence] = await db
       .insert(outreachSequences)
-      .values({ companyId, name: "seq", senderIdentity: "a@example.com", active: true })
+      .values({ companyId, name: "seq", senderIdentity: "a@acme-oy.fi", active: true })
       .returning();
     await db.delete(outreachSequences);
 
@@ -86,7 +86,7 @@ describeEmbeddedPostgres("outreach draft mid-batch races (real DB, RK9-370)", ()
     const { companyId, prospect } = await seedProspect("unsubscribed");
     const [sequence] = await db
       .insert(outreachSequences)
-      .values({ companyId, name: "seq", senderIdentity: "a@example.com", active: true })
+      .values({ companyId, name: "seq", senderIdentity: "a@acme-oy.fi", active: true })
       .returning();
 
     const outcome = await draftMessageForProspect(db, companyId, "rk9", prospect.id, sequence.id, okResolver);

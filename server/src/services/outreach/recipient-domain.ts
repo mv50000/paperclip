@@ -26,6 +26,43 @@ export type RecipientDomainVerdict =
   | { status: "unresolvable"; detail: string }
   | { status: "transient"; detail: string };
 
+/**
+ * RK9-1116: domains that only ever appear in an address as template filler.
+ * `contact@mysite.com` is the default footer address of a Wix site template;
+ * enrichment scraped it from a prospect's unfinished site on 9.12.2026, the
+ * domain has a real MX, the mailbox does not exist, and the one hard bounce
+ * paused the sender identity (1 of 10 sent). DNS cannot catch these, so they
+ * are listed. A subdomain matches too (`sentry.wixpress.com`). The reserved
+ * names come from RFC 2606 / RFC 6761.
+ */
+export const PLACEHOLDER_EMAIL_DOMAINS: readonly string[] = [
+  "example.com",
+  "example.org",
+  "example.net",
+  "mysite.com",
+  "mydomain.com",
+  "mycompany.com",
+  "yoursite.com",
+  "yourdomain.com",
+  "yourcompany.com",
+  "domain.com",
+  "company.com",
+  "website.com",
+  "email.com",
+  "wixpress.com",
+  "sentry.io",
+];
+const PLACEHOLDER_EMAIL_TLDS: readonly string[] = ["example", "test", "invalid", "localhost"];
+
+/** True when `email`'s domain is template filler, not a mailbox anyone reads. */
+export function isPlaceholderEmailDomain(email: string): boolean {
+  const domain = recipientDomain(email);
+  if (!domain) return false;
+  const tld = domain.slice(domain.lastIndexOf(".") + 1);
+  if (PLACEHOLDER_EMAIL_TLDS.includes(tld)) return true;
+  return PLACEHOLDER_EMAIL_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`));
+}
+
 /** Per-lookup timeout. A slow resolver must not stall the scheduler transaction. */
 export const RECIPIENT_DOMAIN_LOOKUP_TIMEOUT_MS = 5_000;
 
@@ -133,6 +170,8 @@ export async function checkRecipientDomain(
 ): Promise<RecipientDomainVerdict> {
   const domain = recipientDomain(email);
   if (!domain) return { status: "unresolvable", detail: "malformed_email" };
+  // RK9-1116: before any lookup; these domains resolve fine and still bounce.
+  if (isPlaceholderEmailDomain(email)) return { status: "unresolvable", detail: "placeholder_domain" };
   const fromMx = decideFromMx(await settle(resolver.resolveMx(domain)));
   if (fromMx !== "needs_address_fallback") return fromMx;
   const [a, aaaa] = await Promise.all([settle(resolver.resolve4(domain)), settle(resolver.resolve6(domain))]);
