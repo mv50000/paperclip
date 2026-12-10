@@ -12,11 +12,11 @@
 import type { PluginLogger } from "@paperclipai/plugin-sdk";
 import { describe, expect, it } from "vitest";
 import { createSpendAlertCards, RETIRED_CARD_TEXT, type SpendAlertCardRepo } from "../../src/features/spend-guard/alert-cards.js";
-import { localDaysBetween, readRiskCard, RISK_REMINDER_DAYS, riskKey, standingRisksDue, type RiskCardRecord } from "../../src/features/spend-guard/alerts.js";
+import { hasActiveAd, localDaysBetween, readRiskCard, RISK_REMINDER_DAYS, riskKey, standingRisksDue, type RiskCardRecord } from "../../src/features/spend-guard/alerts.js";
 import type { SpendRisk } from "../../src/features/spend-guard/guard.js";
 import { parseBrandConfig, type BrandConfig } from "../../src/config.js";
 import { ALERT_CHECK_INTERVAL_MS } from "../../src/features/spend-guard/scheduled-pause.js";
-import { SPEND_ALERT_CARD_ORIGIN } from "../../src/features/spend-guard/support.js";
+import { brandReadClient, memoryOnceStore, SPEND_ALERT_CARD_ORIGIN } from "../../src/features/spend-guard/support.js";
 import { createCallbackRouter, GATE_TEXT, type GateBrand } from "../../src/kit/gate/callback-router.js";
 import { createGateCard } from "../../src/kit/gate/state-machine.js";
 import { createBotApi } from "../../src/kit/telegram/bot-api.js";
@@ -421,5 +421,130 @@ describe("one live pause button (RK9-1122)", () => {
       edit: async () => undefined,
     });
     expect(await broken.retireOlder(COMPANY_A, BRAND_CONFIG, "x")).toEqual({ ids: [], error: expect.stringMatching(/not listed: Error: db down/) });
+
+    // One close throws: the others still close, and the error names the one that did not.
+    const { store, send, cards: _cards } = await liveButtonSetup();
+    const a = await send("a");
+    const b = await send("b");
+    const keep = await send("keep");
+    const repo = memoryAlertCardRepo(store);
+    const flaky = createSpendAlertCards({
+      ctx: r.harness.ctx,
+      repo: {
+        olderOpen: repo.olderOpen,
+        async close(companyId, id, outcome) {
+          if (id === a.id) throw new Error("row locked");
+          return repo.close(companyId, id, outcome);
+        },
+      },
+      edit: async () => undefined,
+    });
+    const result = await flaky.retireOlder(COMPANY_A, BRAND_CONFIG, keep.id);
+    expect(result.ids).toEqual([b.id]);
+    expect(result.error).toMatch(new RegExp(`1 older alert card\\(s\\) not retired \\(${a.id}\\): Error: row locked`));
+    expect(store.rows.get(a.id)?.status).toBe("pending");
+    expect(store.rows.get(b.id)?.status).toBe("expired");
+  });
+});
+
+describe("spend alert follow-ups never undo a sent card (RK9-1122)", () => {
+  it("keeps a sent card when retiring the older ones throws, and reports it", async () => {
+    const meta = new FakeMeta();
+    setMtd(meta, "0.00");
+    const r = rig({
+      meta,
+      overrides: {
+        alertCards: {
+          async retireOlder() {
+            throw new Error("boom");
+          },
+        },
+      },
+    });
+    r.clock.now = new Date(DAY_ONE);
+    await expect(r.harness.runJob("scheduled-pause")).rejects.toThrow(/sent, but older alert cards not retired \(Error: boom\)/);
+    expect(r.notifier.cards).toHaveLength(1);
+    expect(r.store.keys()).toEqual([`${COMPANY_A}|${riskKey("OLL", "2026-10-21", HEADROOM)}`]);
+    expect(riskRows(r)[0]).toMatchObject({ applied: true });
+    // The next check sends no duplicate.
+    r.clock.now = new Date(DAY_ONE + ALERT_CHECK_INTERVAL_MS);
+    await r.harness.runJob("scheduled-pause");
+    expect(r.notifier.cards).toHaveLength(1);
+  });
+
+  it("sends the risks as new when the record cannot be read, and reports a record that cannot be saved", async () => {
+    const r = conflictRig();
+    expect(await runDay(r, 1)).toBe(1);
+    const state = r.harness.ctx.state;
+    const get = state.get.bind(state);
+    const set = state.set.bind(state);
+    state.get = async (key) => {
+      if (key.stateKey.startsWith("risk-card:")) throw new Error("state down");
+      return get(key);
+    };
+    state.set = async (key, value) => {
+      if (key.stateKey.startsWith("risk-card:")) throw new Error("state down");
+      return set(key, value);
+    };
+    r.clock.now = new Date(DAY_ONE + DAY_MS);
+    await expect(r.harness.runJob("scheduled-pause")).rejects.toThrow(/sent, but risk card record not saved \(Error: state down\)/);
+    expect(r.notifier.cards).toHaveLength(2);
+    expect(riskRows(r).at(-1)?.metrics).toMatchObject({ repeat: "first" });
+  });
+
+  it("records only the risks a card carried, so a risk whose card failed is still new", async () => {
+    const meta = new FakeMeta();
+    setMtd(meta, "0.00");
+    const base = memoryOnceStore();
+    let releaseFails = true;
+    const store = {
+      ...base,
+      async release(companyId: string, key: string) {
+        if (releaseFails) throw new Error("db down");
+        return base.release(companyId, key);
+      },
+    };
+    const r = rig({ meta, overrides: { store } });
+    // Day 1, 09:00: the headroom risk's card fails, and its marker cannot be given back.
+    r.notifier.fail = new Error("Telegram 502");
+    r.clock.now = new Date(DAY_ONE);
+    await expect(r.harness.runJob("scheduled-pause")).rejects.toThrow(/Telegram failed/);
+    r.notifier.fail = null;
+    releaseFails = false;
+    // 15:00: the projection risk appears; the card can carry only it (the headroom marker is held).
+    r.meta.adsets = [{ id: "200", name: "set", status: "ACTIVE", daily_budget: "2000" }];
+    r.clock.now = new Date(DAY_ONE + 6 * 3_600_000);
+    await r.harness.runJob("scheduled-pause");
+    expect(r.notifier.cards).toHaveLength(1);
+    expect(r.notifier.cards[0]!.text).not.toMatch(/spend_cap sallii/);
+    expect((await readRiskCard(r.harness.ctx, COMPANY_A))?.risks).toEqual([PROJECTION]);
+    // Day 2: the headroom risk was never on a card, so it is new and goes out.
+    expect(await runDay(r, 2)).toBe(1);
+    expect(r.notifier.cards[1]!.text).toMatch(/spend_cap sallii/);
+  });
+});
+
+describe("hasActiveAd", () => {
+  it("answers from the first page when it holds an ACTIVE ad", async () => {
+    const r = conflictRig();
+    r.meta.pageSize = 1;
+    r.meta.ads = [
+      { id: "301", status: "ACTIVE", campaign_id: "100" },
+      { id: "302", status: "PAUSED", campaign_id: "100" },
+    ];
+    expect(await hasActiveAd(brandReadClient(r.harness.ctx, COMPANY_A, BRAND_CONFIG), BRAND_CONFIG)).toBe(true);
+    expect(r.meta.calls.filter((call) => call.path.endsWith("/ads"))).toHaveLength(1);
+  });
+
+  it("reads on when the first page has none but more pages follow", async () => {
+    const r = conflictRig();
+    r.meta.pageSize = 1;
+    r.meta.ads = [
+      { id: "301", status: "ACTIVE", effective_status: "ADSET_PAUSED", campaign_id: "100" },
+      { id: "302", status: "ACTIVE", campaign_id: "100" },
+    ];
+    expect(await hasActiveAd(brandReadClient(r.harness.ctx, COMPANY_A, BRAND_CONFIG), BRAND_CONFIG)).toBe(true);
+    r.meta.ads = [{ id: "301", status: "ACTIVE", effective_status: "ADSET_PAUSED", campaign_id: "100" }];
+    expect(await hasActiveAd(brandReadClient(r.harness.ctx, COMPANY_A, BRAND_CONFIG), BRAND_CONFIG)).toBe(false);
   });
 });

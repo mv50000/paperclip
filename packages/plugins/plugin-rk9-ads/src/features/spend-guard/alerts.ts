@@ -42,7 +42,7 @@ import type { BrandConfig } from "../../config.js";
 import type { Ledger } from "../../db.js";
 import { localDate } from "../../kit/local-time.js";
 import type { MetaGraphClient } from "../../meta/graph.js";
-import { listAds } from "../../meta/methods.js";
+import { adAccountPath, listAds } from "../../meta/methods.js";
 import type { SpendAlertCards } from "./alert-cards.js";
 import { SPEND_RISKS, type GuardResult, type SpendRisk } from "./guard.js";
 import { guardMetrics, recordAction, safeError, type Initiator, type OnceStore, type SpendGuardNotifier } from "./support.js";
@@ -124,8 +124,20 @@ export async function standingRisksDue(
   return null;
 }
 
-/** True when at least one ad of the account has effective_status ACTIVE. */
+/**
+ * True when at least one ad of the account has effective_status ACTIVE. Graph
+ * filters the listing, so the first page answers; only when that page has no
+ * ACTIVE ad and more pages follow is the whole listing read.
+ */
 export async function hasActiveAd(client: MetaGraphClient, config: BrandConfig): Promise<boolean> {
+  const path = `${adAccountPath(config.meta.adAccountId)}/ads`;
+  const first = await client.paginate<{ effective_status?: unknown }>(
+    path,
+    { fields: "id,effective_status", limit: "100", effective_status: ["ACTIVE"] },
+    { maxPages: 1 },
+  );
+  if (first.data.some((ad) => ad.effective_status === "ACTIVE")) return true;
+  if (!first.truncated) return false;
   const ads = await listAds(client, config.meta.adAccountId, { effectiveStatus: ["ACTIVE"], maxPages: ADS_MAX_PAGES });
   return ads.some((ad) => ad.effectiveStatus === "ACTIVE");
 }
@@ -291,27 +303,37 @@ export async function evaluateSpendAlerts(
   const highest = claimed.length > 0 ? claimed[claimed.length - 1]! : null;
   const validUntil = new Date(now.getTime() + CARD_VALID_MS);
   let outcome: AlertOutcome;
+  let sentCardId: string | null = null;
   try {
     const notice = await deps.notifier.sendPauseCard(companyId, config, alertText(config, figures, highest, risks), validUntil);
     outcome = { claimed, risks, telegram: notice.result };
-    if (notice.result === "sent") {
-      const followUp: string[] = [];
-      if (deps.alertCards) {
-        const retired = await deps.alertCards.retireOlder(companyId, config, notice.cardId);
-        outcome.retiredCardIds = retired.ids;
-        if (retired.error) followUp.push(retired.error);
-      }
-      if (risks.length > 0) {
-        const saved = await saveRiskCard(deps, companyId, current);
-        if (saved) followUp.push(saved);
-      }
-      if (followUp.length > 0) outcome.followUpError = followUp.join("; ").slice(0, 500);
-    }
+    if (notice.result === "sent") sentCardId = notice.cardId;
   } catch (error) {
     outcome = { claimed, risks, telegram: "failed", error: safeError(error) };
     // Give the markers back so the next check sends again.
     const failed = await releaseAll();
     if (failed.length > 0) outcome.error = `${outcome.error}; ${failed.join("; ")}`;
+  }
+  if (outcome.telegram === "sent" && sentCardId !== null) {
+    // The card is out: nothing here may count it as failed or give its markers back.
+    const followUp: string[] = [];
+    if (deps.alertCards) {
+      try {
+        const retired = await deps.alertCards.retireOlder(companyId, config, sentCardId);
+        outcome.retiredCardIds = retired.ids;
+        if (retired.error) followUp.push(retired.error);
+      } catch (error) {
+        followUp.push(`older alert cards not retired (${safeError(error)})`);
+      }
+    }
+    if (risks.length > 0) {
+      // The record names what this card carried plus the risks of the last card
+      // that still stand, never a risk no card has carried yet.
+      const carried = sortedRisks([...risks, ...(last?.risks ?? []).filter((risk) => current.risks.includes(risk))]);
+      const saved = await saveRiskCard(deps, companyId, { ...current, risks: carried });
+      if (saved) followUp.push(saved);
+    }
+    if (followUp.length > 0) outcome.followUpError = followUp.join("; ").slice(0, 500);
   }
   if (risks.length > 0 && repeat) outcome.repeat = repeat;
 
