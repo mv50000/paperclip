@@ -109,6 +109,21 @@ same window. This undercounts a message retried more than once in-window
 touched for an unrelated reason within the window — accepted precision loss
 given the AC only requires the *pause*, not an exact rate.
 
+**A message delivered on a retry is not an error (RK9-1124).**
+`markMessageSent` leaves `attempts` as it was, so a message that took a 4xx
+and then arrived used to count on both sides of the rate: 10 messages that
+took one 4xx and were all delivered on the retry read as 10 errors of 20
+attempts (50 %) and paused the identity. `countDeliveryErrors` now counts
+only rows still waiting for a retry (`queued`) or given up after
+`MAX_SEND_ATTEMPTS` (`failed`). A `rejected` row does not count either:
+`rejectQueuedMessage` bumps `updatedAt` without a send attempt. The number is
+therefore the share of messages not delivered after a 4xx, not a
+per-transaction 4xx rate. While rows wait for their retry (5 and 30 min) they
+count, so a burst can still pause before the retries succeed. The daemon
+hands mail to the local Postfix, so the 4xx it reports is the relay's own or
+a transport failure; a remote server's greylisting is retried inside Postfix
+and never reaches this rule.
+
 **Cadence:** `startOutreachAutoPauseCron`, default every 60s
 (`OUTREACH_AUTO_PAUSE_INTERVAL_MS`), same interval as the send scheduler —
 comfortably inside the AC's "<5 min" requirement. Runs whenever
@@ -163,8 +178,11 @@ identity again, and the operator had to wait for the bounce to age out (the
   acknowledged ones, against a week of sends. Each resume therefore grants a
   fresh 2 % allowance; this is acceptable only because a resume is a human
   action.
-- The 4xx delivery-error rule is unchanged: resuming a `delivery_error_rate`
-  pause can pause again on the next tick while the errors are inside 24 h.
+- A resumed `delivery_error_rate` pause acknowledges the 4xx rows whose
+  last attempt was before that pause started (RK9-1124; the bound is on
+  `updatedAt`, which every retry bumps). Before this the queued rows that
+  tripped the pause tripped it again on the next tick. A row that takes
+  another 4xx after the resume counts again.
 - Resuming a `manual` pause (the deploy cutover) acknowledges nothing. The
   filter is the pause `reason`; a board user who pauses by hand with an
   automatic reason gets the automatic behaviour on resume.
