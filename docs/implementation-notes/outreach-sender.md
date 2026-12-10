@@ -197,6 +197,16 @@ NXDOMAIN, a null MX, no address at all, or a malformed address is
 `unresolvable`; a timeout, SERVFAIL or any other resolver error is `transient`
 (5 s per lookup, one try).
 
+**RK9-1125: no implicit-MX fallback.** A domain with no MX record is now
+`unresolvable / no_mx`, whatever its A or AAAA record says. The address of a
+small company's domain is usually its web host or a CDN proxy with port 25
+closed: `toimisto@hrk.in` (9.12.2026) resolved to Cloudflare, so the message
+would have sat deferred in Postfix and come back as a hard bounce. On
+10.12.2026 none of the 184 recipient domains in the prospect base relied on
+an implicit MX. A TCP probe of port 25 was rejected as the fix: the check
+runs on paperclip-01 and the mail leaves from rk9-prod, so the probe would
+test the wrong host's reach.
+
 `runQueueDueMessages` runs it after the contactable/suppressed check and before
 `approved -> queued`. `unresolvable` rejects the message like a no-longer-
 contactable prospect, with `reject_reason = recipient_domain_unresolvable` and

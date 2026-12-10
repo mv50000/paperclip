@@ -6,6 +6,15 @@
 // a message, so such an address never reaches SMTP and never becomes a
 // bounce event. Pure `node:dns` — no new dependency. The verdict mapping is
 // separate from the lookups so it is unit-testable without a network.
+//
+// RK9-1125: a domain with no MX record is rejected. RFC 5321 §5.1 lets a
+// sender fall back to the domain's own A/AAAA record ("implicit MX"), and
+// this check used to accept that. In practice the address of a small
+// company's domain is its web host or a CDN proxy with port 25 closed:
+// `toimisto@hrk.in` (9.12.2026) resolved to Cloudflare, the message would
+// have sat deferred in Postfix for days and come back as a hard bounce. On
+// 10.12.2026 none of the 184 recipient domains in the prospect base relied
+// on an implicit MX, so the stricter rule costs no real recipient.
 
 import { Resolver } from "node:dns/promises";
 
@@ -14,11 +23,9 @@ export interface MxRecord {
   priority: number;
 }
 
-/** The three lookups the check needs; injectable so tests never touch real DNS. */
+/** The one lookup the check needs; injectable so tests never touch real DNS. */
 export interface RecipientDomainResolver {
   resolveMx(domain: string): Promise<MxRecord[]>;
-  resolve4(domain: string): Promise<string[]>;
-  resolve6(domain: string): Promise<string[]>;
 }
 
 export type RecipientDomainVerdict =
@@ -103,11 +110,11 @@ export function recipientDomain(email: string): string | null {
 }
 
 /**
- * First half of the decision, from the MX lookup alone. Returns
- * `"needs_address_fallback"` when there is no MX and RFC 5321 §5.1's implicit
- * MX (the domain's own A/AAAA record) has to decide.
+ * The whole decision, from the MX lookup alone. A domain that exists but has
+ * no MX record (`ENODATA`, or an empty answer) is `unresolvable / no_mx`:
+ * see the RK9-1125 note at the top of this file.
  */
-export function decideFromMx(mx: LookupResult<MxRecord>): RecipientDomainVerdict | "needs_address_fallback" {
+export function decideFromMx(mx: LookupResult<MxRecord>): RecipientDomainVerdict {
   if (mx.ok && mx.records.length > 0) {
     return isNullMx(mx.records) ? { status: "unresolvable", detail: "null_mx" } : { status: "ok" };
   }
@@ -116,18 +123,7 @@ export function decideFromMx(mx: LookupResult<MxRecord>): RecipientDomainVerdict
     if (cls === "nxdomain") return { status: "unresolvable", detail: "nxdomain" };
     if (cls === "transient") return { status: "transient", detail: `mx_lookup_${mx.code || "unknown"}` };
   }
-  return "needs_address_fallback";
-}
-
-/** Implicit-MX decision: any A/AAAA record means the domain accepts mail. */
-export function decideFromAddresses(a: LookupResult<string>, aaaa: LookupResult<string>): RecipientDomainVerdict {
-  if ((a.ok && a.records.length > 0) || (aaaa.ok && aaaa.records.length > 0)) return { status: "ok" };
-  for (const r of [a, aaaa]) {
-    if (!r.ok && classifyDnsError(r.code) === "transient") {
-      return { status: "transient", detail: `address_lookup_${r.code || "unknown"}` };
-    }
-  }
-  return { status: "unresolvable", detail: "no_mx_no_address" };
+  return { status: "unresolvable", detail: "no_mx" };
 }
 
 async function settle<T>(lookup: Promise<T[]>): Promise<LookupResult<T>> {
@@ -154,8 +150,6 @@ export function createSystemRecipientDomainResolver(
   const backstopMs = timeoutMs + 1_000;
   return {
     resolveMx: (domain) => withTimeout(resolver.resolveMx(domain), backstopMs),
-    resolve4: (domain) => withTimeout(resolver.resolve4(domain), backstopMs),
-    resolve6: (domain) => withTimeout(resolver.resolve6(domain), backstopMs),
   };
 }
 
@@ -172,8 +166,5 @@ export async function checkRecipientDomain(
   if (!domain) return { status: "unresolvable", detail: "malformed_email" };
   // RK9-1116: before any lookup; these domains resolve fine and still bounce.
   if (isPlaceholderEmailDomain(email)) return { status: "unresolvable", detail: "placeholder_domain" };
-  const fromMx = decideFromMx(await settle(resolver.resolveMx(domain)));
-  if (fromMx !== "needs_address_fallback") return fromMx;
-  const [a, aaaa] = await Promise.all([settle(resolver.resolve4(domain)), settle(resolver.resolve6(domain))]);
-  return decideFromAddresses(a, aaaa);
+  return decideFromMx(await settle(resolver.resolveMx(domain)));
 }

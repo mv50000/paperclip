@@ -16,8 +16,6 @@ function dnsError(code: string): Error {
 
 function resolverOf(opts: {
   mx?: Array<{ exchange: string; priority: number }> | string;
-  a?: string[] | string;
-  aaaa?: string[] | string;
 }): RecipientDomainResolver & { calls: string[] } {
   const calls: string[] = [];
   const pick = <T>(name: string, v: T[] | string | undefined): Promise<T[]> => {
@@ -28,8 +26,6 @@ function resolverOf(opts: {
   return {
     calls,
     resolveMx: () => pick("mx", opts.mx ?? "ENODATA"),
-    resolve4: () => pick("a", opts.a ?? "ENODATA"),
-    resolve6: () => pick("aaaa", opts.aaaa ?? "ENODATA"),
   };
 }
 
@@ -41,7 +37,7 @@ describe("checkRecipientDomain", () => {
     expect(resolver.calls).toEqual(["mx"]);
   });
 
-  it("MX records present is ok and skips the address lookups", async () => {
+  it("MX records present is ok", async () => {
     const resolver = resolverOf({ mx: [{ exchange: "mx.acme-oy.fi", priority: 10 }] });
     expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({ status: "ok" });
     expect(resolver.calls).toEqual(["mx"]);
@@ -62,43 +58,21 @@ describe("checkRecipientDomain", () => {
     expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({ status: "ok" });
   });
 
-  it("no MX but an A record is ok (RFC 5321 implicit MX)", async () => {
-    const resolver = resolverOf({ mx: "ENODATA", a: ["192.0.2.1"], aaaa: "ENODATA" });
-    expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({ status: "ok" });
+  it("a domain without an MX record is unresolvable, with no implicit-MX fallback — the hrk.in case (RK9-1125)", async () => {
+    const resolver = resolverOf({ mx: "ENODATA" });
+    expect(await checkRecipientDomain("toimisto@hrk.in", resolver)).toEqual({ status: "unresolvable", detail: "no_mx" });
+    expect(resolver.calls).toEqual(["mx"]);
   });
 
-  it("no MX but only an AAAA record is ok", async () => {
-    const resolver = resolverOf({ mx: "ENODATA", a: "ENODATA", aaaa: ["2001:db8::1"] });
-    expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({ status: "ok" });
-  });
-
-  it("no MX and no A/AAAA is unresolvable", async () => {
-    const resolver = resolverOf({ mx: "ENODATA", a: "ENODATA", aaaa: "ENODATA" });
-    expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({
-      status: "unresolvable",
-      detail: "no_mx_no_address",
-    });
-  });
-
-  it("no MX and NXDOMAIN on the address lookups is unresolvable", async () => {
-    const resolver = resolverOf({ mx: "ENODATA", a: "ENOTFOUND", aaaa: "ENOTFOUND" });
-    expect((await checkRecipientDomain("a@acme-oy.fi", resolver)).status).toBe("unresolvable");
+  it("an empty MX answer is unresolvable too (RK9-1125)", async () => {
+    const resolver = resolverOf({ mx: [] });
+    expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({ status: "unresolvable", detail: "no_mx" });
   });
 
   it.each(["ETIMEOUT", "ESERVFAIL", "ECONNREFUSED", "EWHATEVER"])("%s on MX is transient, not unresolvable", async (code) => {
     const resolver = resolverOf({ mx: code });
     const verdict = await checkRecipientDomain("a@acme-oy.fi", resolver);
     expect(verdict.status).toBe("transient");
-  });
-
-  it("no MX and a timeout on the address fallback is transient", async () => {
-    const resolver = resolverOf({ mx: "ENODATA", a: "ETIMEOUT", aaaa: "ENODATA" });
-    expect((await checkRecipientDomain("a@acme-oy.fi", resolver)).status).toBe("transient");
-  });
-
-  it("an address found despite a failing sibling lookup is still ok", async () => {
-    const resolver = resolverOf({ mx: "ENODATA", a: ["192.0.2.1"], aaaa: "ETIMEOUT" });
-    expect(await checkRecipientDomain("a@acme-oy.fi", resolver)).toEqual({ status: "ok" });
   });
 
   it.each(["no-at-sign", "user@", "user@  ", ""])("malformed address %j is unresolvable without a lookup", async (email) => {

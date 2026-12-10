@@ -264,6 +264,90 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.reason).toBe("spam_complaint");
   });
 
+  // RK9-1124: `n` messages that took one SMTP 4xx at `at`, in the given final state.
+  async function seedTook4xx(sequenceId: string, tag: string, n: number, status: "queued" | "sent" | "failed", at: Date) {
+    const ids: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const prospect = await seedProspect(`${tag}-${i}@acme-oy.fi`);
+      const [m] = await db
+        .insert(outreachMessages)
+        .values({
+          companyId,
+          prospectId: prospect.id,
+          sequenceId,
+          subject: "hi",
+          bodyText: "hi",
+          status,
+          attempts: 1,
+          queuedAt: at,
+          sentAt: status === "sent" ? at : null,
+          updatedAt: at,
+        })
+        .returning();
+      ids.push(m.id);
+    }
+    return ids;
+  }
+
+  it("messages that took a 4xx and were then delivered do not pause the identity (RK9-1124)", async () => {
+    companyId = await seedCompany();
+    const identity = "greylisted@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    await seedTook4xx(seq.id, "grey", 10, "sent", new Date(Date.now() - 60 * 60 * 1000));
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(outcome?.decision.shouldPause).toBe(false);
+  });
+
+  it("messages still waiting for a retry, or given up, do pause the identity (RK9-1124)", async () => {
+    companyId = await seedCompany();
+    const identity = "deferred@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const at = new Date(Date.now() - 60 * 60 * 1000);
+    await seedTook4xx(seq.id, "ok", 8, "sent", at);
+    await seedTook4xx(seq.id, "wait", 2, "queued", at);
+    await seedTook4xx(seq.id, "gone", 1, "failed", at);
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(outcome?.newlyPaused).toBe(true);
+    expect(outcome?.decision.reason).toBe("delivery_error_rate");
+    // 3 undelivered of 8 delivered + 3 undelivered; the 8 retried-and-delivered rows are sends only.
+    expect(outcome?.decision.detail).toMatchObject({ deliveryErrorCount: 3, deliveryAttemptCount: 11 });
+  });
+
+  it("a resumed delivery-error pause stays resumed until a row takes another 4xx (RK9-1124)", async () => {
+    companyId = await seedCompany();
+    const identity = "resume4xx@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const at = new Date(Date.now() - 60 * 60 * 1000);
+    await seedTook4xx(seq.id, "r-ok", 7, "sent", at);
+    const waiting = await seedTook4xx(seq.id, "r-wait", 3, "queued", at);
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.reason).toBe("delivery_error_rate");
+
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    // The retries after the resume are rejected again: `updatedAt` moves past the bound.
+    const retriedAt = new Date(Date.now() + 60 * 1000);
+    for (const id of waiting) {
+      await db.update(outreachMessages).set({ attempts: 2, updatedAt: retriedAt }).where(eq(outreachMessages.id, id));
+    }
+    const again = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
+    expect(again?.newlyPaused).toBe(true);
+    expect(again?.decision.detail).toMatchObject({ deliveryErrorCount: 3, deliveryAttemptCount: 10 });
+  });
+
+  it("resuming a bounce pause does not acknowledge 4xx rows (RK9-1124)", async () => {
+    companyId = await seedCompany();
+    const identity = "cross4xx@acme-oy.fi";
+    const seq = await pausedThenResumed(identity); // paused for hard_bounce_rate, not yet resumed
+    await resumeSender(db, identity, "user-1");
+    await seedTook4xx(seq.id, "c-wait", 4, "queued", new Date(Date.now() - 2 * 60 * 60 * 1000));
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(outcome?.decision.reason).toBe("delivery_error_rate");
+  });
+
   it("resuming a manual pause (deploy cutover) does not forgive a bounce (RK9-1116)", async () => {
     companyId = await seedCompany();
     const identity = "cutover@acme-oy.fi";

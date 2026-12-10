@@ -8,12 +8,6 @@ function dnsError(code: string): Error {
 /** Every domain has an MX. */
 export const okResolver: RecipientDomainResolver = {
   resolveMx: async () => [{ exchange: "mx.test.invalid", priority: 10 }],
-  resolve4: async () => {
-    throw dnsError("ENODATA");
-  },
-  resolve6: async () => {
-    throw dnsError("ENODATA");
-  },
 };
 
 /** Per-domain behaviour: "ok" | "nxdomain" | "timeout"; unlisted domains are "ok". Records every MX lookup. */
@@ -26,12 +20,6 @@ export function domainResolver(behaviour: Record<string, "ok" | "nxdomain" | "ti
       if (b === "nxdomain") throw dnsError("ENOTFOUND");
       if (b === "timeout") throw dnsError("ETIMEOUT");
       return [{ exchange: `mx.${domain}`, priority: 10 }];
-    },
-    resolve4: async () => {
-      throw dnsError("ENODATA");
-    },
-    resolve6: async () => {
-      throw dnsError("ENODATA");
     },
   };
   return { resolver, lookups };

@@ -36,7 +36,7 @@ export interface OutreachAutoPauseWindowCounts {
   hardBounceCount: number;
   /** `complaint` events in the rolling window. */
   complaintCount: number;
-  /** Messages that took at least one SMTP 4xx (retryable) rejection in the delivery-error window. */
+  /** Messages that took an SMTP 4xx in the delivery-error window and are NOT delivered: still waiting for a retry, or given up (RK9-1124). */
   deliveryErrorCount: number;
   /** sentCount + deliveryErrorCount within the delivery-error window — the denominator for the 4xx rate (see auto-pause.ts for why this is an approximation). */
   deliveryAttemptCount: number;
