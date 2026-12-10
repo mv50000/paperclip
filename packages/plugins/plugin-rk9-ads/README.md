@@ -498,10 +498,25 @@ the core chat-channels bot is never shared. See
   (RK9-606).
 - **Job** `scheduled-pause` (every 5 min UTC). It sends the 80 % and 100 % MTD
   alerts (once per brand, local month and threshold) and the risk alerts
-  (once per brand, local day and risk): no `spend_cap`, Meta's headroom above
-  the rest of the monthly cap, or a projection above the cap. One pause card
-  carries every new alert (`alert_dedupe`); a failed send gives its markers
-  back, fails the run and is sent on the next check. There is no automatic
+  (at most once per brand, local day and risk): no `spend_cap`, Meta's
+  headroom above the rest of the monthly cap, or a projection above the cap.
+  An unresolved risk is repeated only when it is worth a new card (RK9-1122),
+  compared with the last card that carried the brand's risks (plugin state
+  `spend-guard` / `risk-card:<companyId>`): a risk is new; or the account
+  delivers, that is MTD has grown since that card or an ad has
+  `effective_status` ACTIVE (an unreadable ad listing counts as delivering),
+  and then the repeat is daily; or that card is 7 local days old (weekly
+  reminder). So a standing setting conflict on an account with MTD 0 and no
+  ACTIVE ad comes weekly, not daily. A resolved risk is dropped from the
+  record, so its return is new again. One pause card carries every new
+  alert (`alert_dedupe`); a failed send gives its markers back, does not
+  update the record, fails the run and is sent on the next check. Once a card
+  is out, it retires the brand's older spend-alert cards (pending `pause_all`
+  rows with payload origin `spend_alert`, created before it): they move to
+  `expired`, lose their buttons and say that a newer card replaces them, so
+  only the newest card's ⏸ Pysäytä kaikki works; a tap on an old one answers
+  "vanhentunut" and pauses nothing. A failed retirement fails the run but the
+  sent card stands. There is no automatic
   pause at 100 %: the A6 spec asks for an alert, and Meta's `spend_cap` is the
   hard stop (RK9-523). The job runs the scheduled pause once per local day at
   or after `schedule.scheduledPause.at` (off by default). The day is marked
@@ -525,7 +540,9 @@ the core chat-channels bot is never shared. See
   entry. Refusals and alerts use `rule_type = pause_all_cap` with
   `action = none` (rule ids `spend-guard`, `spend-alert-80`,
   `spend-alert-100`, `spend-risk-<risk>`), because migration 001 has no other
-  fitting type.
+  fitting type. A risk row's metrics name why it was sent (`repeat`: `first`,
+  `new_risk`, `mtd_grew`, `weekly`, `active_ad`, `ads_unread`), and an alert
+  row lists the cards it retired (`retiredCardIds`).
 
 ## Insights, digest and fatigue (RK9-512)
 

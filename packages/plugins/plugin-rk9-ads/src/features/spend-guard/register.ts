@@ -5,6 +5,7 @@ import { registerGateHandler } from "../telegram/gates.js";
 import type { FeatureRuntime } from "../types.js";
 import { spendGuardDeclarations } from "./declarations.js";
 import { alertedThresholds } from "./alerts.js";
+import { controllerCardEditor, createSpendAlertCards, sqlSpendAlertCardRepo, type SpendAlertCards } from "./alert-cards.js";
 import { checkSpend, type GuardResult } from "./guard.js";
 import { DEFAULT_TIME_ZONE } from "../../kit/local-time.js";
 import { clearAdHalt, clearHalt, readAdHalt, readHalt, type HaltState } from "./halt.js";
@@ -67,6 +68,8 @@ export interface SpendGuardOverrides {
   feedFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   closeCards?: PauseAllDeps["closeCards"];
   newerActivation?: UndoRetryDeps["newerActivation"];
+  /** Retires older spend-alert cards (RK9-1122); defaults to the gate_requests table and the Telegram controller. */
+  alertCards?: SpendAlertCards;
 }
 
 type Loaded = { ok: true; config: BrandConfig } | { ok: false; state: string; error: string };
@@ -151,7 +154,20 @@ export function registerSpendGuard(runtime: FeatureRuntime, overrides: SpendGuar
   const now = overrides.now ?? (() => new Date());
   const newerActivation: UndoRetryDeps["newerActivation"] =
     overrides.newerActivation ?? ((companyId, input) => sqlActivationGateRepo(ctx.db).newerActivation(companyId, input));
-  const deps = { ctx, ledger, store, notifier, now, clientFor: overrides.clientFor, feedFetch: overrides.feedFetch, closeCards: overrides.closeCards, newerActivation };
+  const alertCards =
+    overrides.alertCards ?? createSpendAlertCards({ ctx, repo: sqlSpendAlertCardRepo(ctx.db), edit: controllerCardEditor(ctx), now });
+  const deps = {
+    ctx,
+    ledger,
+    store,
+    notifier,
+    alertCards,
+    now,
+    clientFor: overrides.clientFor,
+    feedFetch: overrides.feedFetch,
+    closeCards: overrides.closeCards,
+    newerActivation,
+  };
 
   /**
    * The kill switch. A live run leaves the halt and closes the open cards

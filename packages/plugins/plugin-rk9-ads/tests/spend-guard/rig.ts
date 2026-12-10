@@ -3,7 +3,8 @@ import { createTestHarness, type TestHarness } from "@paperclipai/plugin-sdk/tes
 import type { BrandConfig } from "../../src/config.js";
 import { createLedger } from "../../src/db.js";
 import { registerSpendGuard, type SpendGuardOverrides } from "../../src/features/spend-guard/register.js";
-import { memoryOnceStore, type NoticeResult, type SpendGuardNotifier } from "../../src/features/spend-guard/support.js";
+import type { SpendAlertCards } from "../../src/features/spend-guard/alert-cards.js";
+import { memoryOnceStore, type NoticeResult, type PauseCardNotice, type SpendGuardNotifier } from "../../src/features/spend-guard/support.js";
 import { gateRegistry, resetGateRegistry } from "../../src/features/telegram/gates.js";
 import type { FeatureRuntime } from "../../src/features/types.js";
 import { useCompanyConfigs, useCompanySecrets } from "../../src/kit/testing/harness.js";
@@ -22,7 +23,7 @@ export function telegramBlock() {
 
 export class FakeNotifier implements SpendGuardNotifier {
   readonly messages: Array<{ companyId: string; text: string }> = [];
-  readonly cards: Array<{ companyId: string; text: string; validUntil: Date }> = [];
+  readonly cards: Array<{ companyId: string; text: string; validUntil: Date; cardId: string }> = [];
   fail: Error | null = null;
 
   async sendMessage(companyId: string, config: BrandConfig, text: string): Promise<NoticeResult> {
@@ -32,11 +33,12 @@ export class FakeNotifier implements SpendGuardNotifier {
     return "sent";
   }
 
-  async sendPauseCard(companyId: string, config: BrandConfig, text: string, validUntil: Date): Promise<NoticeResult> {
-    if (!config.telegram) return "not_configured";
+  async sendPauseCard(companyId: string, config: BrandConfig, text: string, validUntil: Date): Promise<PauseCardNotice> {
+    if (!config.telegram) return { result: "not_configured" };
     if (this.fail) throw this.fail;
-    this.cards.push({ companyId, text, validUntil });
-    return "sent";
+    const cardId = `card-${this.cards.length + 1}`;
+    this.cards.push({ companyId, text, validUntil, cardId });
+    return { result: "sent", cardId };
   }
 }
 
@@ -48,6 +50,8 @@ export interface Rig {
   /** Mutable clock. */
   clock: { now: Date };
   feeds: Map<string, () => Response | Promise<Response>>;
+  /** retireOlder calls of the spend-alert cards (RK9-1122); the gate store is not wired here. */
+  retires: Array<{ companyId: string; keepCardId: string }>;
   /** closeCardsForPause calls (the gate is not registered here). */
   cardCloses: Array<{ companyId: string; rule: string; reason: string }>;
   /** rule_actions INSERTs as column -> value, in order. */
@@ -83,8 +87,15 @@ export function rig(input: { config?: Record<string, unknown>; overrides?: Spend
     cardCloses.push({ companyId, ...close });
     return { ids: [], announce: async () => undefined };
   };
+  const retires: Rig["retires"] = [];
+  const alertCards: SpendAlertCards = {
+    async retireOlder(companyId, _config, keepCardId) {
+      retires.push({ companyId, keepCardId });
+      return { ids: [] };
+    },
+  };
   resetGateRegistry();
-  registerSpendGuard(runtime, { store, notifier, now: () => clock.now, closeCards, ...input.overrides });
+  registerSpendGuard(runtime, { store, notifier, now: () => clock.now, closeCards, alertCards, ...input.overrides });
   return {
     harness,
     meta,
@@ -92,6 +103,7 @@ export function rig(input: { config?: Record<string, unknown>; overrides?: Spend
     store,
     clock,
     feeds,
+    retires,
     cardCloses,
     ruleActions: () =>
       harness.dbExecutes
