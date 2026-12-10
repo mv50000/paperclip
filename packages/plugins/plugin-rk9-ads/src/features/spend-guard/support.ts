@@ -131,9 +131,17 @@ export class NoticeFailedError extends Error {
 export interface SpendGuardNotifier {
   /** A plain message to the brand chat. */
   sendMessage(companyId: string, config: BrandConfig, text: string): Promise<NoticeResult>;
-  /** A message with a "Pysäytä kaikki" button (a pause_all gate card). */
-  sendPauseCard(companyId: string, config: BrandConfig, text: string, validUntil: Date): Promise<NoticeResult>;
+  /**
+   * A message with a "Pysäytä kaikki" button (a pause_all gate card, payload
+   * origin "spend_alert"). A sent card names its gate request (RK9-1122).
+   */
+  sendPauseCard(companyId: string, config: BrandConfig, text: string, validUntil: Date): Promise<PauseCardNotice>;
 }
+
+/** The payload origin of a spend-alert card; a newer one retires it (alert-cards.ts). */
+export const SPEND_ALERT_CARD_ORIGIN = "spend_alert";
+
+export type PauseCardNotice = { result: "sent"; cardId: string } | { result: "not_configured" };
 
 /** Uses the running Telegram controller (A5). */
 export const controllerNotifier: SpendGuardNotifier = {
@@ -149,22 +157,22 @@ export const controllerNotifier: SpendGuardNotifier = {
     return "sent";
   },
   async sendPauseCard(companyId, config, text, validUntil) {
-    if (!config.telegram) return "not_configured";
+    if (!config.telegram) return { result: "not_configured" };
     const controller = getTelegramController();
     if (!controller) throw new NoticeFailedError("the Telegram controller is not running");
     try {
-      await controller.sendGateCard({
+      const card = await controller.sendGateCard({
         companyId,
         kind: "pause_all",
         validUntil,
         card: { media: "text", text },
-        payload: { origin: "spend_alert" },
+        payload: { origin: SPEND_ALERT_CARD_ORIGIN },
         labels: { approve: "⏸ Pysäytä kaikki", deny: "Ohita" },
       });
+      return { result: "sent", cardId: card.id };
     } catch (error) {
       throw new NoticeFailedError(safeError(error));
     }
-    return "sent";
   },
 };
 

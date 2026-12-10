@@ -44,7 +44,8 @@ import { listCompanyConfigs } from "../../company-configs.js";
 import type { BrandConfig } from "../../config.js";
 import type { Ledger } from "../../db.js";
 import { isLocalTimeAtOrAfter, localDate } from "../../kit/local-time.js";
-import { evaluateSpendAlerts } from "./alerts.js";
+import type { SpendAlertCards } from "./alert-cards.js";
+import { evaluateSpendAlerts, hasActiveAd } from "./alerts.js";
 import { evaluateDataGate, type FeedFetch } from "./data-gate.js";
 import { checkSpend } from "./guard.js";
 import { haltIdentity, readRuleHalt, storedRuleHalt } from "./halt.js";
@@ -97,6 +98,8 @@ export interface ScheduledPauseDeps extends PauseAllDeps {
   ledger: Ledger;
   store: OnceStore;
   notifier: SpendGuardNotifier;
+  /** Retires older spend-alert cards once a new one is out (RK9-1122). */
+  alertCards?: SpendAlertCards;
   /** Feed fetch for the data gate; defaults to ctx.http.fetch. */
   feedFetch?: FeedFetch;
   now?: () => Date;
@@ -132,18 +135,23 @@ async function runForCompany(
   // 1. Alerts (not on a fallback config: the pause side only)
   try {
     if (!pauseOnly && (await alertsDue(ctx, companyId, now))) {
-      const figures = await checkSpend({ config, client: brandReadClient(ctx, companyId, config), now });
+      const client = brandReadClient(ctx, companyId, config);
+      const figures = await checkSpend({ config, client, now });
       if (figures.pctUsed === null) {
         // Not marked as checked, so the next tick retries. The run fails, so an
         // expired token does not silence the alerts unnoticed.
         failures.push(`${brand} alerts: MTD not read (${figures.reason}: ${figures.detail})`);
       } else {
         await ctx.state.set(alertCheckKey(companyId), now.toISOString());
-        const outcome = await evaluateSpendAlerts(deps, companyId, config, figures, initiator);
+        const outcome = await evaluateSpendAlerts(deps, companyId, config, figures, initiator, {
+          hasActiveAd: () => hasActiveAd(client, config),
+        });
+        const what = [...outcome.claimed.map((threshold) => `${threshold} %`), ...outcome.risks].join("/");
         if (outcome.telegram === "failed") {
-          const what = [...outcome.claimed.map((threshold) => `${threshold} %`), ...outcome.risks].join("/");
           failures.push(`${brand} alert ${what}: Telegram failed (${outcome.error}), retrying next check`);
         }
+        // The card is out and stays sent; this only reports what did not follow.
+        if (outcome.followUpError) failures.push(`${brand} alert ${what}: sent, but ${outcome.followUpError}`);
       }
     }
   } catch (error) {

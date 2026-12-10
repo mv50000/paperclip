@@ -572,7 +572,7 @@ describe("MTD alerts", () => {
     expect(r.notifier.cards).toHaveLength(1);
   });
 
-  it("alerts once per local day when Meta's spend_cap is no backstop (headroom above the rest of the cap)", async () => {
+  it("alerts when Meta's spend_cap is no backstop (headroom above the rest of the cap), at most once per local day", async () => {
     const r = alertRig("10.00");
     // Meta would allow 200 - 10 = 190 EUR more, 90 EUR of the month is left.
     r.meta.account = { ...r.meta.account, spend_cap: "20000" };
@@ -589,8 +589,14 @@ describe("MTD alerts", () => {
     await r.harness.runJob("scheduled-pause");
     expect(r.notifier.cards).toHaveLength(1);
 
-    // The next local day, still unresolved: alerted again.
+    // The next local day, still unresolved, and the account does not deliver (MTD unchanged, no ACTIVE ad): no repeat (RK9-1122).
     r.clock.now = new Date("2026-10-22T05:00:00Z");
+    await r.harness.runJob("scheduled-pause");
+    expect(r.notifier.cards).toHaveLength(1);
+
+    // An ACTIVE ad: the account delivers, so the risk is repeated daily.
+    r.meta.ads = [{ id: "301", name: "ad", status: "ACTIVE", campaign_id: "100" }];
+    r.clock.now = new Date("2026-10-23T05:00:00Z");
     await r.harness.runJob("scheduled-pause");
     expect(r.notifier.cards).toHaveLength(2);
   });
