@@ -265,7 +265,7 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
   });
 
   // RK9-1124: `n` messages that took one SMTP 4xx at `at`, in the given final state.
-  async function seedTook4xx(sequenceId: string, tag: string, n: number, status: "queued" | "sent" | "failed", at: Date) {
+  async function seedTook4xx(sequenceId: string, tag: string, n: number, status: "queued" | "sent" | "failed" | "rejected", at: Date) {
     const ids: string[] = [];
     for (let i = 0; i < n; i++) {
       const prospect = await seedProspect(`${tag}-${i}@acme-oy.fi`);
@@ -335,6 +335,25 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     const again = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
     expect(again?.newlyPaused).toBe(true);
     expect(again?.decision.detail).toMatchObject({ deliveryErrorCount: 3, deliveryAttemptCount: 10 });
+  });
+
+  it("a waiting row rejected after the resume is not a fresh 4xx (RK9-1124)", async () => {
+    companyId = await seedCompany();
+    const identity = "rejected4xx@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const at = new Date(Date.now() - 60 * 60 * 1000);
+    await seedTook4xx(seq.id, "j-ok", 7, "sent", at);
+    const waiting = await seedTook4xx(seq.id, "j-wait", 3, "queued", at);
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.reason).toBe("delivery_error_rate");
+    await resumeSender(db, identity, "user-1");
+
+    // The prospects replied during the pause: the next poll rejects the rows and bumps updatedAt.
+    const rejectedAt = new Date(Date.now() + 60 * 1000);
+    for (const id of waiting) {
+      await db.update(outreachMessages).set({ status: "rejected", updatedAt: rejectedAt }).where(eq(outreachMessages.id, id));
+    }
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
+    expect(outcome?.decision.shouldPause).toBe(false);
   });
 
   it("resuming a bounce pause does not acknowledge 4xx rows (RK9-1124)", async () => {

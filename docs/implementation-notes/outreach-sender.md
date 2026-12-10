@@ -192,9 +192,8 @@ name not found`. Hard bounces feed the auto-pause rule (>2 % over 7 d, min
 sample 10), so one dead address per ~50 sends pauses the sender identity.
 `server/src/services/outreach/recipient-domain.ts#checkRecipientDomain` now
 asks DNS before a send is promised: MX present is `ok` (an RFC 7505 null MX is
-not); no MX falls back to the implicit MX, so an A or AAAA record is `ok`;
-NXDOMAIN, a null MX, no address at all, or a malformed address is
-`unresolvable`; a timeout, SERVFAIL or any other resolver error is `transient`
+not); NXDOMAIN, a null MX, no MX record at all (RK9-1125, below), or a
+malformed address is `unresolvable`; a timeout, SERVFAIL or any other resolver error is `transient`
 (5 s per lookup, one try).
 
 **RK9-1125: no implicit-MX fallback.** A domain with no MX record is now
@@ -205,7 +204,8 @@ would have sat deferred in Postfix and come back as a hard bounce. On
 10.12.2026 none of the 184 recipient domains in the prospect base relied on
 an implicit MX. A TCP probe of port 25 was rejected as the fix: the check
 runs on paperclip-01 and the mail leaves from rk9-prod, so the probe would
-test the wrong host's reach.
+test the wrong host's reach. The reject is final for that message: a domain
+whose MX is missing only for a while (a DNS migration) needs a new draft.
 
 `runQueueDueMessages` runs it after the contactable/suppressed check and before
 `approved -> queued`. `unresolvable` rejects the message like a no-longer-

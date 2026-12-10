@@ -111,11 +111,18 @@ given the AC only requires the *pause*, not an exact rate.
 
 **A message delivered on a retry is not an error (RK9-1124).**
 `markMessageSent` leaves `attempts` as it was, so a message that took a 4xx
-and then arrived used to count on both sides of the rate: 10 greylisted
-messages that were all delivered read as 10 errors of 20 attempts (50 %) and
-paused the identity. `countDeliveryErrors` now skips rows with
-`status = 'sent'`; only rows still waiting for a retry (`queued`) or given up
-after `MAX_SEND_ATTEMPTS` (`failed`) count.
+and then arrived used to count on both sides of the rate: 10 messages that
+took one 4xx and were all delivered on the retry read as 10 errors of 20
+attempts (50 %) and paused the identity. `countDeliveryErrors` now counts
+only rows still waiting for a retry (`queued`) or given up after
+`MAX_SEND_ATTEMPTS` (`failed`). A `rejected` row does not count either:
+`rejectQueuedMessage` bumps `updatedAt` without a send attempt. The number is
+therefore the share of messages not delivered after a 4xx, not a
+per-transaction 4xx rate. While rows wait for their retry (5 and 30 min) they
+count, so a burst can still pause before the retries succeed. The daemon
+hands mail to the local Postfix, so the 4xx it reports is the relay's own or
+a transport failure; a remote server's greylisting is retried inside Postfix
+and never reaches this rule.
 
 **Cadence:** `startOutreachAutoPauseCron`, default every 60s
 (`OUTREACH_AUTO_PAUSE_INTERVAL_MS`), same interval as the send scheduler —

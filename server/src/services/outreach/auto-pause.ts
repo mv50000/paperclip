@@ -13,7 +13,7 @@
 // suppress via `applyEventToProspect`) — a future inbound ticket can record
 // `complaint` events itself once it adds the body heuristic; this job needs
 // no change when it does.
-import { and, eq, gte, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachEvents, outreachMessages, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -83,9 +83,18 @@ async function countSent(db: Db, senderIdentity: string, since: Date): Promise<n
  * RK9-1124: a message that took a 4xx and was then DELIVERED on a retry is a
  * send, not an error. `markMessageSent` leaves `attempts` as it was, so
  * without the status filter such a row was counted on both sides of the
- * rate: 10 greylisted messages that all arrived read as 10 errors of 20
- * attempts (50 %) and paused an identity whose every message was delivered.
- * Only rows still waiting for a retry (`queued`) or given up (`failed`) count.
+ * rate: 10 messages that took one 4xx and all arrived on the retry read as
+ * 10 errors of 20 attempts (50 %) and paused an identity whose every message
+ * was delivered. Only rows still waiting for a retry (`queued`) or given up
+ * (`failed`) count. A `rejected` row does not: `rejectQueuedMessage` bumps
+ * `updatedAt` without a send attempt (the prospect replied or was suppressed
+ * while the message waited), which would read as a fresh 4xx after a resume.
+ *
+ * This makes the number "share of messages not delivered after a 4xx", not a
+ * per-transaction 4xx rate. The daemon hands mail to the local Postfix, so
+ * the 4xx it sees is the relay's own (or a transport failure mapped to 421);
+ * a remote server's greylisting is retried inside Postfix and never reaches
+ * this counter.
  *
  * `recordedSince` is the resume acknowledgement (see
  * `lastResumedAutoPauseStartedAt`): a row whose last attempt was before the
@@ -106,7 +115,7 @@ async function countDeliveryErrors(
       and(
         eq(outreachSequences.senderIdentity, senderIdentity),
         sql`${outreachMessages.attempts} > 0`,
-        ne(outreachMessages.status, "sent"),
+        inArray(outreachMessages.status, ["queued", "failed"]),
         gte(outreachMessages.updatedAt, since),
         recordedSince ? gte(outreachMessages.updatedAt, recordedSince) : undefined,
       ),
