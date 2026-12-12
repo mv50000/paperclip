@@ -50,7 +50,7 @@ const STRONG_IDS: ReadonlySet<string> = new Set(RK9_STRONG_FINDING_IDS);
 /** Owner-language label per sales finding; the evidence line follows it. */
 const SALES_FINDING_LABELS: Record<(typeof RK9_SALES_FINDING_IDS)[number], string> = {
   trust_no_https_redirect: "Sivu aukeaa myös suojaamattomana http-osoitteena",
-  trust_https_broken: "Selain varoittaa sivun suojatusta yhteydestä",
+  trust_https_broken: "Sivun suojattu https-yhteys ei toiminut tarkistuksessa",
   trust_stale_copyright: "Alareunan vuosiluku on vanha",
   trust_stale_news: "Ajankohtaista-osio on vanha",
   contact_no_phone: "Sivulta ei löydy puhelinnumeroa",
@@ -88,11 +88,21 @@ export function isSalesFinding(id: string): boolean {
   return SALES_IDS.has(id);
 }
 
+// site-audit.mjs reports `trust_https_broken` for any failed HTTPS load,
+// a timeout included. A timeout says nothing about the certificate, so it is
+// neither counted nor shown.
+const HTTPS_TIMEOUT_RE = /timeout|timed[\s_-]?out/i;
+
+function isUsableSalesFinding(f: StoredAuditFinding): boolean {
+  if (!SALES_IDS.has(f.id)) return false;
+  return !(f.id === "trust_https_broken" && HTTPS_TIMEOUT_RE.test(f.evidence));
+}
+
 /** Sales findings only, first occurrence of each id, in audit order. */
 export function salesFindings(findings: readonly StoredAuditFinding[]): StoredAuditFinding[] {
   const seen = new Set<string>();
   return findings.filter((f) => {
-    if (!SALES_IDS.has(f.id) || seen.has(f.id)) return false;
+    if (!isUsableSalesFinding(f) || seen.has(f.id)) return false;
     seen.add(f.id);
     return true;
   });
@@ -175,8 +185,10 @@ export function buildStoredAudit(input: SaveOutreachProspectAudit, now: Date = n
 }
 
 /**
- * Stores the audit as `enrichment.audit` with a single jsonb merge, so a
- * concurrent enrichment write to another key is not overwritten. Company
+ * Stores the audit as `enrichment.audit` with a single jsonb merge, so this
+ * write does not drop a concurrent enrichment write to another key. (The
+ * reverse is not guaranteed: enrich.ts writes back the whole object it read,
+ * so a racing enrich run can drop `audit`, which reads as `audit_missing`.) Company
  * scoped; returns null when the prospect does not exist in this company.
  */
 export async function saveProspectAudit(

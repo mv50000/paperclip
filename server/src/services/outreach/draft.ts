@@ -272,10 +272,14 @@ export function buildRk9FindingsBlock(findings: readonly StoredAuditFinding[] | 
   if (lines.length === 0) {
     return ["Sivuauditti ei löytänyt mainittavaa. Älä kirjoita sivusta mitään havaintoa tai väitettä."];
   }
-  return [
-    "Sivuauditin todennetut löydökset. Valitse havainnoksi 2–3 näistä ja kerro ne yrittäjän kielellä. Älä mainitse sivusta mitään muuta ongelmaa tai väitettä:",
-    ...lines,
-  ];
+  // RK9-1181: one strong finding qualifies alone; then the model must not look for a second one.
+  const pick =
+    lines.length === 1
+      ? "Kerro havainnoksi tämä yksi löydös yrittäjän kielellä. Älä keksi toista löydöstä."
+      : lines.length === 2
+        ? "Kerro havainnoksi molemmat löydökset yrittäjän kielellä."
+        : "Valitse havainnoksi 2–3 näistä ja kerro ne yrittäjän kielellä.";
+  return [`Sivuauditin todennetut löydökset. ${pick} Älä mainitse sivusta mitään muuta ongelmaa tai väitettä:`, ...lines];
 }
 
 /**
@@ -524,7 +528,7 @@ export async function draftMessageForProspect(
   }
 
   const suppressed = (await findOutreachSuppressed(db, [prospect.email])).size > 0;
-  const verdict = runQualityGate({ email: prospect.email, bodyText: parsed.bodyText, suppressed, company });
+  const verdict = runQualityGate({ email: prospect.email, bodyText: parsed.bodyText, subject: parsed.subject, suppressed, company });
   if (!verdict.ok) {
     await rejectMessage(db, companyId, created.message.id, "system", verdict.reason);
     return { ok: true, messageId: created.message.id, gate: "rejected", costUsd: call.costUsd };

@@ -234,6 +234,31 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     expect(msg).toContain(RK9_NO_LINK_LINE);
   });
 
+  it("rk9 type B asks for exactly the findings it has: one, both, or 2–3 of many", () => {
+    const base = { company: "rk9" as const, orgName: "A", observation: null, websiteUrl: "https://a.fi" };
+    const one = buildDraftUserMessage({ ...base, auditFindings: [{ id: "trust_stale_copyright", evidence: "© 2019" }] });
+    expect(one).toContain("Kerro havainnoksi tämä yksi löydös");
+    expect(one).toContain("Älä keksi toista löydöstä.");
+    expect(one).not.toContain("2–3");
+    const two = buildDraftUserMessage({
+      ...base,
+      auditFindings: [
+        { id: "contact_no_tel_link", evidence: "numero tekstinä" },
+        { id: "find_title_short", evidence: "otsikko lyhyt" },
+      ],
+    });
+    expect(two).toContain("Kerro havainnoksi molemmat löydökset");
+    const three = buildDraftUserMessage({
+      ...base,
+      auditFindings: [
+        { id: "contact_no_tel_link", evidence: "a" },
+        { id: "find_title_short", evidence: "b" },
+        { id: "contact_no_form_cta", evidence: "c" },
+      ],
+    });
+    expect(three).toContain("Valitse havainnoksi 2–3 näistä");
+  });
+
   it("rk9 type B without findings tells the model to make no observation about the site", () => {
     for (const auditFindings of [undefined, [], [{ id: "speed_slow_mobile", evidence: "hidas" }]]) {
       const msg = buildDraftUserMessage({ company: "rk9", orgName: "A", observation: null, websiteUrl: "https://a.fi", auditFindings });

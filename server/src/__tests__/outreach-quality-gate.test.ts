@@ -89,12 +89,36 @@ describe("outreach quality gate (RK9-196)", () => {
       "Noin 100 eur.",
       "Vain 50e/kk.",
       "Hinta 1 490\u00a0€.",
+      // verifier round 1: idiomatic forms the first regex missed
+      "Uusi sivu alkaen 990 eurosta.",
+      "1500-euroinen sivu.",
+      "Sivu alkaen 1490e.",
+      "Hinta 2 000e.",
+      "Hinta EUR 1490.",
+      "Noin 1500 euroissa.",
+      "Noin 1,5 k€.",
     ]) {
       expect(gate(body)).toEqual({ ok: false, reason: "price_mentioned" });
     }
     expect(gate("Lähetänkö lyhyen listan siitä, mitä muuttaisin sivussanne? Ei maksa mitään.")).toEqual({ ok: true });
     expect(gate("Sivunne alareunassa lukee yhä © 2019.")).toEqual({ ok: true });
     expect(containsEuroAmount("vuonna 2025 Euroopan unioni")).toBe(false);
+    for (const text of ["2 esimerkkiä", "Y-tunnus 3612536-6 · Forssa", "3/12 linkkiä ei toimi", "03 123 4567 näkyy tekstinä"]) {
+      expect(containsEuroAmount(text)).toBe(false);
+    }
+  });
+
+  it("rk9 (RK9-1181): a bare domain is a link, and the subject is checked like the body", () => {
+    const gate = (bodyText: string, subject?: string) =>
+      runQualityGate({ email: "info@acme.fi", bodyText, subject, suppressed: false, company: "rk9" });
+    expect(gate("Kävin sivullanne acme.fi.")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Katso acme.fi/yhteystiedot")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Ei linkkiä.", "acme.fi ja puhelin")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Ei hintaa.", "Sivu 990 eurolla")).toEqual({ ok: false, reason: "price_mentioned" });
+    expect(gate("Ei linkkiä eikä hintaa.", "Puhelinnumero sivuiltanne")).toEqual({ ok: true });
+    expect(gate("RK9 AI Oy · Y-tunnus 3612536-6 · Forssa")).toEqual({ ok: true });
+    // saatavilla keeps its old rules: the subject is not checked and bare domains pass
+    expect(runQualityGate({ email: "info@acme.fi", bodyText: "Katso saatavilla.fi", subject: "acme.fi", suppressed: false, company: "saatavilla" })).toEqual({ ok: true });
   });
 
   it("the price check applies to rk9 only; saatavilla may name its price", () => {

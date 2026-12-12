@@ -57,6 +57,14 @@ describe("site audit karsinta (RK9-1181)", () => {
     expect(salesFindings([f("find_title_short", "a"), f("find_title_short", "b")])).toEqual([f("find_title_short", "a")]);
   });
 
+  it("a trust_https_broken that was only a timeout is neither counted nor shown", () => {
+    const timeout = f("trust_https_broken", "Salattu https-yhteys ei toimi (page.goto: Timeout 25000ms exceeded).");
+    expect(qualifyAuditFindings([timeout]).qualified).toBe(false);
+    expect(formatFindingsForPrompt([timeout])).toEqual([]);
+    const cert = f("trust_https_broken", 'Selain varoittaa sivun varmenteesta (ERR_CERT_DATE_INVALID).');
+    expect(qualifyAuditFindings([cert]).qualified).toBe(true);
+  });
+
   it("a failed audit never qualifies, even with findings", () => {
     expect(qualifyAuditFindings([f("contact_no_phone")], "audit command failed (timeout)")).toMatchObject({
       qualified: false,

@@ -39,8 +39,20 @@ export function allowedLinkHostSuffix(company?: OutreachTemplateCompany): string
 /** RK9-1181: templates whose first touch must not name a price (rk9 template v3). */
 const NO_PRICE_TEMPLATES: ReadonlySet<OutreachTemplateCompany> = new Set(["rk9"]);
 
-// A euro amount: "1 490 €", "39 €/kk", "€99", "1490 euroa", "100 eur", "50e/kk".
-const EURO_AMOUNT_RE = /\d[\d\s\u00a0\u202f.,]*\s*(?:€|euro(?:a|n|t|ja|lla|lle)?(?!\p{L})|eur(?!\p{L})|e\s*\/\s*kk\b)|€\s*\d/iu;
+// A euro amount in any common Finnish form: "1 490 €", "39 €/kk", "39 e/kk",
+// "€99", "EUR 1490", "1490e", "1490 euroa", "990 eurosta", "1500-euroinen",
+// "1,5 k€". `euro(?!op)` keeps "2025 Euroopan" out; a bare "e" counts only when
+// no letter or digit follows it ("2 esimerkkiä" is not a price).
+const EURO_AMOUNT_RE =
+  /\d[\d\s\u00a0\u202f.,]*(?:-\s*)?(?:k\s*)?(?:€|euro(?!op)\p{L}*|eur(?!\p{L})|e(?![\p{L}\d]))|(?:€|\beur)\s*\d/iu;
+
+// RK9-1181: a bare domain ("acme.fi", "acme.fi/yhteystiedot") is a link too in
+// an rk9 first touch; LINK_RE only sees http(s):// and www.
+const BARE_DOMAIN_RE = /\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:fi|com|net|org|eu|io|se|info|biz|app|site|online)\b/i;
+
+export function containsBareDomain(text: string): boolean {
+  return BARE_DOMAIN_RE.test(text);
+}
 
 export function containsEuroAmount(text: string): boolean {
   return EURO_AMOUNT_RE.test(text);
@@ -103,6 +115,8 @@ export interface QualityGateInput {
   suppressed: boolean;
   /** RK9-349: the template that drafted the body; picks the allowed link host (default saatavilla.fi). */
   company?: OutreachTemplateCompany;
+  /** RK9-1181: the subject; for rk9 it is checked for links and prices like the body. */
+  subject?: string;
 }
 
 /**
@@ -115,11 +129,16 @@ export interface QualityGateInput {
 export function runQualityGate(input: QualityGateInput): QualityGateVerdict {
   if (!input.email) return { ok: false, reason: "missing_email" };
   if (containsPlaceholderText(input.bodyText)) return { ok: false, reason: "placeholder_text" };
-  if (hasDisallowedLink(input.bodyText, allowedLinkHostSuffix(input.company))) return { ok: false, reason: "disallowed_link" };
+  const noPrice = !!input.company && NO_PRICE_TEMPLATES.has(input.company);
+  // RK9-1181: for rk9 the subject is checked too, and a bare domain counts as a link.
+  const linkText = noPrice && input.subject ? `${input.subject}\n${input.bodyText}` : input.bodyText;
+  const linkHost = allowedLinkHostSuffix(input.company);
+  if (hasDisallowedLink(linkText, linkHost)) return { ok: false, reason: "disallowed_link" };
+  if (linkHost === null && containsBareDomain(linkText)) return { ok: false, reason: "disallowed_link" };
   if (isPrivateEmailDomain(input.email)) return { ok: false, reason: "private_email_domain" };
   if (input.suppressed) return { ok: false, reason: "suppressed" };
   if (countWords(input.bodyText) > OUTREACH_DRAFT_MAX_WORDS) return { ok: false, reason: "too_long" };
-  if (input.company && NO_PRICE_TEMPLATES.has(input.company) && containsEuroAmount(input.bodyText)) {
+  if (noPrice && containsEuroAmount(linkText)) {
     return { ok: false, reason: "price_mentioned" };
   }
   return { ok: true };

@@ -22,18 +22,27 @@ todennettuihin löydöksiin, ja hinta on poistettu ensiviestistä.
    ```
 
    Komento valitsee prospektit, joilla on osoite ja verkkosivu mutta ei vielä
-   auditia (`--force` auditoi uudelleen). Se ajaa `node <script> <url>`
-   ilman shelliä, yksi kerrallaan. `--lock-file` käärii ajon flock(1):iin,
+   auditia. `--retry-failed` ottaa mukaan myös epäonnistuneet auditit, ja
+   `--force` auditoi kaikki uudelleen. Komento ajaa `node <script> <url>`
+   ilman shelliä, yksi kerrallaan, omassa prosessiryhmässään. Aikakatkaisu
+   tappaa koko ryhmän, joten node tai flock ei jää pitämään lukkoa. (Skriptin
+   itse irrottama Chrome voi jäädä.) `--lock-file` käärii ajon flock(1):iin,
    joten auditti jakaa saman yksi-Lighthouse-kerrallaan-lukon kuin
-   `rk9-suggest.py`. Yksi auditti kestää minuutteja (Lighthouse,
-   `--timeout` oletus 600 s).
+   `rk9-suggest.py`. flock odottaa lukkoa enintään `--timeout`, ja ajo saa
+   toisen `--timeout` (oletus 600 s). Jos sivu ohjautuu toiseen hostiin
+   (esimerkiksi parkkisivu tai Facebook), tulos tallentuu epäonnistuneena,
+   koska löydökset koskisivat toista sivua. Palvelimen hylkäämä tallennus
+   kirjautuu tulosteeseen (`saveError`), eikä se pysäytä erää.
 2. **Tallennus**: `PUT /api/companies/:companyId/outreach/prospects/:prospectId/audit`
    (`saveOutreachProspectAuditSchema`). Skriptin tuloste on ulkoista syötettä,
    joten validaattori rajaa kentät (id snake_case, evidence ≤ 1000 merkkiä,
    ≤ 100 löydöstä, url vain http(s)) ja pudottaa tuntemattomat avaimet.
    Palvelu kirjoittaa tuloksen `enrichment.audit`-avaimeen yhdellä
    jsonb-merge-päivityksellä (`coalesce(enrichment,'{}') || {audit}`), joten
-   rinnakkainen enrichment-kirjoitus muihin avaimiin säilyy. Epäonnistunut
+   auditti ei hävitä rinnakkaista kirjoitusta muihin avaimiin. Toiseen
+   suuntaan tämä ei päde: enrich.ts kirjoittaa koko lukemansa olion takaisin,
+   joten rinnakkainen enrich-ajo voi pudottaa auditin. Silloin tulos on
+   `audit_missing`, eli prospekti ohitetaan. Epäonnistunut
    ajo tallentuu `error`-kentällä, eikä se koskaan läpäise karsintaa.
    Aktiviteettiloki: `outreach.prospect.audited` (löydösten määrä, verdict).
 3. **Karsinta** (`site-audit.ts` `qualifyAuditFindings`): tyypin B luonnos
@@ -50,8 +59,14 @@ todennettuihin löydöksiin, ja hinta on poistettu ensiviestistä.
    URL-osoitteita. Ilman löydöksiä viesti käskee olemaan kirjoittamatta
    havaintoa. Etusivun ote on mukana vain toimialan ymmärtämiseen.
 5. **Laatuportti**: rk9-luonnos hylätään syyllä `price_mentioned`, jos siinä
-   on euromäärä, ja syyllä `disallowed_link`, jos siinä on mikä tahansa linkki
-   (myös rk9.fi). Saatavillan ja muiden pohjien portti ei muuttunut.
+   on euromäärä missä tahansa yleisessä muodossa ("990 eurosta", "1490e",
+   "EUR 1490", "39 e/kk"). Syy on `disallowed_link`, jos luonnoksessa on mikä
+   tahansa linkki (myös rk9.fi) tai paljas domain ("acme.fi"). rk9:llä
+   otsikko tarkistetaan samoin kuin runko. Saatavillan ja muiden pohjien
+   portti ei muuttunut.
+
+`trust_https_broken`, joka johtui pelkästä aikakatkaisusta, ei lasketa eikä
+näytetä mallille, koska se ei kerro varmenteesta mitään.
 
 ## Löydökset
 
