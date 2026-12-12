@@ -5,17 +5,20 @@
 # Env:
 #   QUEUE_THRESHOLD     Per-company todo issue count that triggers alert (default 20)
 #   SLACK_WEBHOOK_URL   Optional Slack webhook for alerts
-#   DATABASE_URL        Optional override (default uses Paperclip local DB)
+#   DATABASE_URL        Required: postgres://user:password@host[:port]/db (RK9-1055: no default password)
 
 set -euo pipefail
 
+# Connection from DATABASE_URL via the repo's scripts/lib-pg-url.sh: the password reaches psql through
+# the environment, not argv (RK9-307). Without a valid DATABASE_URL the script exits 2.
+# shellcheck source=../../../scripts/lib-pg-url.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../scripts/lib-pg-url.sh"
+[ -n "${DATABASE_URL:-}" ] || { echo "issue-queue-depth: DATABASE_URL missing (RK9-1055: no default password)" >&2; exit 2; }
+pg_url_env "$DATABASE_URL" >/dev/null || exit 2
+
 THRESHOLD="${QUEUE_THRESHOLD:-20}"
-DB_URL="${DATABASE_URL:-postgres://paperclip:paperclip@127.0.0.1:5432/paperclip}"
 
-# Parse password and host from URL
-PGPASSWORD_VAL=$(echo "$DB_URL" | sed 's|.*://[^:]*:\([^@]*\)@.*|\1|')
-
-readarray -t rows < <(PGPASSWORD="$PGPASSWORD_VAL" psql -h 127.0.0.1 -U paperclip -d paperclip -t -A -F'|' -c "
+readarray -t rows < <(pg_with "$DATABASE_URL" psql -w -X -t -A -F'|' -c "
 SELECT c.name, COUNT(i.id)
 FROM companies c
 LEFT JOIN issues i ON i.company_id = c.id AND i.status = 'todo'
