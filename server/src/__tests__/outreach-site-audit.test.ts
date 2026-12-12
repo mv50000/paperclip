@@ -95,6 +95,11 @@ describe("site audit karsinta (RK9-1181)", () => {
       "Osoite sivun osoite ei ohjaudu (jää osoitteeseen sivun osoite).",
     );
     expect(evidenceForPrompt("a\n\nb")).toBe("a b");
+    // verifier round 2: a bare-domain page title would trip the rk9 link gate
+    expect(evidenceForPrompt('Sivun otsikko on vain "Putkityo.fi" (11 merkkiä).')).toBe(
+      'Sivun otsikko on vain "sivun osoite" (11 merkkiä).',
+    );
+    expect(evidenceForPrompt("PHP 7.4 ja klo 9.00, esim. näin")).toBe("PHP 7.4 ja klo 9.00, esim. näin");
     expect(evidenceForPrompt("x".repeat(1000))).toHaveLength(400);
   });
 

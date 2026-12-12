@@ -147,11 +147,16 @@ export function readStoredAudit(enrichment: unknown): { findings: StoredAuditFin
 // URLs in evidence ("Osoite http://acme.fi/ ei ohjaudu …") would tempt the
 // model to copy a link, which the rk9 gate rejects.
 const URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s<>()"',]+|\bwww\.[a-z0-9-]+\.[a-z0-9.-]+[^\s<>()"',]*/gi;
+// A bare domain ("Putkityo.fi" as a page title) would be quoted and then
+// rejected by the rk9 gate as a link. Same TLD list as the gate's check.
+const BARE_DOMAIN_IN_TEXT_RE =
+  /\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:fi|com|net|org|eu|io|se|info|biz|app|site|online)\b(?:\/[^\s<>()"',]*)?/gi;
 
 /** Evidence as shown to the model: URLs removed, whitespace collapsed, bounded. */
 export function evidenceForPrompt(evidence: string): string {
   return evidence
     .replace(URL_IN_TEXT_RE, "sivun osoite")
+    .replace(BARE_DOMAIN_IN_TEXT_RE, "sivun osoite")
     .replace(/[\r\n]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
