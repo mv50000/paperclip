@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   allowedLinkHostSuffix,
+  containsEuroAmount,
   containsPlaceholderText,
   countWords,
   emailDomain,
@@ -59,25 +60,71 @@ describe("outreach quality gate (RK9-196)", () => {
 
   // RK9-349: the allowed link host is per template
   it("picks the allowed link host per template, defaulting to saatavilla.fi", () => {
-    expect(allowedLinkHostSuffix("rk9")).toBe("rk9.fi");
+    // RK9-1181: an rk9 first touch carries no link at all
+    expect(allowedLinkHostSuffix("rk9")).toBeNull();
     expect(allowedLinkHostSuffix("saatavilla")).toBe("saatavilla.fi");
     expect(allowedLinkHostSuffix("ololla")).toBe("saatavilla.fi");
     expect(allowedLinkHostSuffix("alli-audit")).toBe("saatavilla.fi");
     expect(allowedLinkHostSuffix(undefined)).toBe("saatavilla.fi");
   });
 
-  it("rk9: allows one rk9.fi link and rejects saatavilla.fi and third-party links", () => {
+  it("rk9 (RK9-1181): rejects every link, rk9.fi included", () => {
     const gate = (bodyText: string) => runQualityGate({ email: "info@acme.fi", bodyText, suppressed: false, company: "rk9" });
-    expect(gate("Keitä olemme, 30 sekunnissa: https://rk9.fi/selitys.")).toEqual({ ok: true });
     expect(gate("Ei linkkejä.")).toEqual({ ok: true });
+    expect(gate("Keitä olemme, 30 sekunnissa: https://rk9.fi/selitys.")).toEqual({ ok: false, reason: "disallowed_link" });
     expect(gate("Katso https://saatavilla.fi")).toEqual({ ok: false, reason: "disallowed_link" });
-    expect(gate("Katso https://hieroja-demo.saatavilla.fi")).toEqual({ ok: false, reason: "disallowed_link" });
-    expect(gate("Sivunne https://www.acme.fi/")).toEqual({ ok: false, reason: "disallowed_link" });
-    expect(gate("https://notrk9.fi/selitys")).toEqual({ ok: false, reason: "disallowed_link" });
-    expect(gate("https://evil.example/rk9.fi")).toEqual({ ok: false, reason: "disallowed_link" });
-    // still at most one link
-    expect(gate("https://rk9.fi/selitys ja https://rk9.fi")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Sivunne www.acme.fi aukeaa")).toEqual({ ok: false, reason: "disallowed_link" });
     expect(hasDisallowedLink("https://www.rk9.fi/selitys", "rk9.fi")).toBe(false);
+    expect(hasDisallowedLink("https://www.rk9.fi/selitys", null)).toBe(true);
+    expect(hasDisallowedLink("Ei linkkiä.", null)).toBe(false);
+  });
+
+  it("rk9 (RK9-1181): rejects a euro amount in the first touch", () => {
+    const gate = (bodyText: string) => runQualityGate({ email: "info@acme.fi", bodyText, suppressed: false, company: "rk9" });
+    for (const body of [
+      "Valmis sivu maksaa alkaen 1 490 € (alv 0 %).",
+      "Ylläpito 39 €/kk.",
+      "Hinta €990.",
+      "Sivu maksaa 1490 euroa.",
+      "Noin 100 eur.",
+      "Vain 50e/kk.",
+      "Hinta 1 490\u00a0€.",
+      // verifier round 1: idiomatic forms the first regex missed
+      "Uusi sivu alkaen 990 eurosta.",
+      "1500-euroinen sivu.",
+      "Sivu alkaen 1490e.",
+      "Hinta 2 000e.",
+      "Hinta EUR 1490.",
+      "Noin 1500 euroissa.",
+      "Noin 1,5 k€.",
+    ]) {
+      expect(gate(body)).toEqual({ ok: false, reason: "price_mentioned" });
+    }
+    expect(gate("Lähetänkö lyhyen listan siitä, mitä muuttaisin sivussanne? Ei maksa mitään.")).toEqual({ ok: true });
+    expect(gate("Sivunne alareunassa lukee yhä © 2019.")).toEqual({ ok: true });
+    expect(containsEuroAmount("vuonna 2025 Euroopan unioni")).toBe(false);
+    for (const text of ["2 esimerkkiä", "Y-tunnus 3612536-6 · Forssa", "3/12 linkkiä ei toimi", "03 123 4567 näkyy tekstinä"]) {
+      expect(containsEuroAmount(text)).toBe(false);
+    }
+  });
+
+  it("rk9 (RK9-1181): a bare domain is a link, and the subject is checked like the body", () => {
+    const gate = (bodyText: string, subject?: string) =>
+      runQualityGate({ email: "info@acme.fi", bodyText, subject, suppressed: false, company: "rk9" });
+    expect(gate("Kävin sivullanne acme.fi.")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Katso acme.fi/yhteystiedot")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Ei linkkiä.", "acme.fi ja puhelin")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Ei hintaa.", "Sivu 990 eurolla")).toEqual({ ok: false, reason: "price_mentioned" });
+    expect(gate("Ei linkkiä eikä hintaa.", "Puhelinnumero sivuiltanne")).toEqual({ ok: true });
+    expect(gate("RK9 AI Oy · Y-tunnus 3612536-6 · Forssa")).toEqual({ ok: true });
+    // saatavilla keeps its old rules: the subject is not checked and bare domains pass
+    expect(runQualityGate({ email: "info@acme.fi", bodyText: "Katso saatavilla.fi", subject: "acme.fi", suppressed: false, company: "saatavilla" })).toEqual({ ok: true });
+  });
+
+  it("the price check applies to rk9 only; saatavilla may name its price", () => {
+    for (const company of ["saatavilla", "ololla", "alli-audit", undefined] as const) {
+      expect(runQualityGate({ email: "info@acme.fi", bodyText: "Pro 19 €/kk.", suppressed: false, company })).toEqual({ ok: true });
+    }
   });
 
   it("saatavilla gate is unchanged when the template is passed explicitly", () => {

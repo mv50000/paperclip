@@ -17,6 +17,7 @@ import { createDraftMessage, rejectMessage } from "./messages.js";
 import { runQualityGate } from "./quality-gate.js";
 import { checkRecipientDomain, type RecipientDomainResolver } from "./recipient-domain.js";
 import { getSequence, listActiveSequencesForTemplate } from "./sequences.js";
+import { formatFindingsForPrompt, readStoredAudit, type AuditDisqualifyReason, type StoredAuditFinding } from "./site-audit.js";
 
 const CLAUDE_MODEL = "claude-opus-5-5";
 // Opus 5.5 always thinks and thinking counts against max_tokens, so the cap
@@ -81,6 +82,12 @@ export interface DraftProspectFacts {
    * called local; the model gets the region so it cannot assume Kanta-Häme.
    */
   region?: string | null;
+  /**
+   * RK9-1181 (rk9 type B only): the site audit findings stored in
+   * `enrichment.audit`. Only sales findings reach the prompt, and they are
+   * the only observation the model may make about the site.
+   */
+  auditFindings?: StoredAuditFinding[];
 }
 
 /**
@@ -151,6 +158,9 @@ export function demoUrlForSegment(segment: string | null | undefined): string {
  */
 export const RK9_NO_LINK_LINE = "Älä lisää viestiin linkkejä.";
 
+/** RK9-1181 (template v3): no price in any rk9 first touch; the quality gate enforces it. */
+export const RK9_NO_PRICE_LINE = "Älä mainitse hintaa, euromäärää tai kuukausimaksua.";
+
 /**
  * Builds the user turn. The template file (loaded by the caller) is the
  * system prompt in full — it carries the company voice, the value
@@ -158,10 +168,10 @@ export const RK9_NO_LINK_LINE = "Älä lisää viestiin linkkejä.";
  * truth for both the human reviewer and the model.
  */
 export function buildDraftUserMessage(facts: DraftProspectFacts): string {
+  if (facts.company === "rk9") return buildRk9UserMessage(facts);
   const observationLine = facts.observation
     ? `Ote heidän verkkosivultaan (käytä siitä VAIN tarkistettavaa faktaa, älä kerro sivua uudelleen): "${facts.observation}"`
     : "Ei tietoa verkkosivusta — älä keksi havaintoa, pidäydy yleisessä arvolupauksessa.";
-  if (facts.company === "rk9") return buildRk9UserMessage(facts, observationLine);
   const providers = facts.providers ?? [];
   const providerLine =
     providers.length > 0
@@ -233,23 +243,70 @@ export function buildRk9LocationLine(municipality: string | null | undefined, re
   return `Vastaanottajan maakuntaa ei tiedetä${town ? ` (kotikunta ${town})` : ""}. → ${notHome} Älä mainitse paikallisuutta.`;
 }
 
+export type Rk9MessageType = "A" | "B" | "C";
+
+/** RK9-349: no website -> A; a site reporting an end-of-life PHP branch -> C; otherwise B. */
+export function rk9MessageType(websiteUrl: string | null | undefined, phpVersion: string | null | undefined): Rk9MessageType {
+  if (!websiteUrl) return "A";
+  return isEndOfLifePhp(phpVersion) ? "C" : "B";
+}
+
+/**
+ * RK9-1181: the front-page snippet is context only. It tells the model what
+ * the company does, and it is never the observation: in v2 the model built a
+ * generic worry ("kuka päivittää") on top of it.
+ */
+export function buildRk9ContextLine(snippet: string | null | undefined): string | null {
+  const text = snippet?.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  return `Ote etusivulta VAIN toimialan ymmärtämiseen. Älä tee siitä havaintoa, älä lainaa sitä äläkä kerro sivua uudelleen: "${text}"`;
+}
+
+/**
+ * RK9-1181: the type B observation block. The model may use only these
+ * audit findings; with none, it gets an explicit "no observation" line, so a
+ * finding-free input cannot produce a claim about the site.
+ */
+export function buildRk9FindingsBlock(findings: readonly StoredAuditFinding[] | undefined): string[] {
+  const lines = formatFindingsForPrompt(findings ?? []);
+  if (lines.length === 0) {
+    return ["Sivuauditti ei löytänyt mainittavaa. Älä kirjoita sivusta mitään havaintoa tai väitettä."];
+  }
+  // RK9-1181: one strong finding qualifies alone; then the model must not look for a second one.
+  const pick =
+    lines.length === 1
+      ? "Kerro havainnoksi tämä yksi löydös yrittäjän kielellä. Älä keksi toista löydöstä."
+      : lines.length === 2
+        ? "Kerro havainnoksi molemmat löydökset yrittäjän kielellä."
+        : "Valitse havainnoksi 2–3 näistä ja kerro ne yrittäjän kielellä.";
+  return [`Sivuauditin todennetut löydökset. ${pick} Älä mainitse sivusta mitään muuta ongelmaa tai väitettä:`, ...lines];
+}
+
 /**
  * RK9-349: the rk9 template sells a website, not booking — so no provider
  * line; the branch is "is there a website at all" (docs/outreach/templates/rk9.md, A/B),
  * and a site that reports an end-of-life PHP branch gets type C.
+ * RK9-1181 (template v3): type B is grounded on site audit findings only.
  */
-function buildRk9UserMessage(facts: DraftProspectFacts, observationLine: string): string {
-  const websiteLine = !facts.websiteUrl
-    ? "Verkkosivua ei löytynyt. → Kirjoita viestityyppi A (EI SIVUA)."
-    : isEndOfLifePhp(facts.phpVersion)
-      ? `Verkkosivu löytyi: ${facts.websiteUrl}. Sivuston palvelin kertoo käyttävänsä PHP-versiota ${facts.phpVersion}, jonka tietoturvatuki on päättynyt. → Kirjoita viestityyppi C (VANHA PHP).`
-      : `Verkkosivu löytyi: ${facts.websiteUrl}. → Kirjoita viestityyppi B (SIVU ON).`;
+function buildRk9UserMessage(facts: DraftProspectFacts): string {
+  const type = rk9MessageType(facts.websiteUrl, facts.phpVersion);
+  const websiteLine =
+    type === "A"
+      ? "Verkkosivua ei löytynyt. → Kirjoita viestityyppi A (EI SIVUA)."
+      : type === "C"
+        ? `Verkkosivu löytyi: ${facts.websiteUrl}. Sivuston palvelin kertoo käyttävänsä PHP-versiota ${facts.phpVersion}, jonka tietoturvatuki on päättynyt. → Kirjoita viestityyppi C (VANHA PHP).`
+        : `Verkkosivu löytyi: ${facts.websiteUrl}. → Kirjoita viestityyppi B (SIVU ON).`;
+  const contextLine = type === "A" ? null : buildRk9ContextLine(facts.observation);
   return [
     `Yrityksen nimi: ${facts.orgName}`,
     websiteLine,
     buildRk9LocationLine(facts.municipality, facts.region),
-    observationLine,
+    ...(type === "B"
+      ? buildRk9FindingsBlock(facts.auditFindings)
+      : [`Älä keksi muuta havaintoa: käytä vain viestityypin ${type} havaintoa.`]),
+    ...(contextLine ? [contextLine] : []),
     RK9_NO_LINK_LINE,
+    RK9_NO_PRICE_LINE,
     "",
     "Vastaa TÄSMÄLLEEN tässä muodossa, ei muuta tekstiä ennen tai jälkeen:",
     "SUBJECT: <otsikko>",
@@ -358,6 +415,7 @@ export type DraftOutcome =
         | "recipient_domain_transient"
         | "sequence_not_found"
         | "prospect_not_contactable"
+        | AuditDisqualifyReason
         | "generation_failed";
       costUsd: number;
     };
@@ -403,6 +461,24 @@ export async function draftMessageForProspect(
         region?: unknown;
       }
     | null;
+  let auditFindings: StoredAuditFinding[] | undefined;
+  const websiteUrl = enrichment?.website?.url || prospect.sourceUrl || null;
+  const phpVersion = typeof enrichment?.php?.version === "string" ? enrichment.php.version : null;
+  if (company === "rk9" && rk9MessageType(websiteUrl, phpVersion) === "B") {
+    // RK9-1181 karsinta: a type B draft needs audit findings (>= 2 sales
+    // findings or 1 strong). Checked before the Claude call, so a skipped
+    // prospect costs nothing and creates no message row.
+    const stored = readStoredAudit(prospect.enrichment);
+    if (!stored.qualification.qualified) {
+      logger.info(
+        { prospectId, reason: stored.qualification.reason, salesFindingIds: stored.qualification.salesFindingIds },
+        "outreach draft: rk9 type B prospect skipped by site audit karsinta",
+      );
+      return { ok: false, reason: stored.qualification.reason, costUsd: 0 };
+    }
+    auditFindings = stored.findings;
+  }
+
   const system = loadTemplate(company);
   const user =
     company === "rk9"
@@ -410,10 +486,11 @@ export async function draftMessageForProspect(
           company,
           orgName: prospect.orgName,
           observation: enrichment?.website?.snippet ?? null,
-          websiteUrl: enrichment?.website?.url || prospect.sourceUrl || null,
-          phpVersion: typeof enrichment?.php?.version === "string" ? enrichment.php.version : null,
+          websiteUrl,
+          phpVersion,
           municipality: typeof enrichment?.municipality === "string" ? enrichment.municipality : null,
           region: typeof enrichment?.region === "string" ? enrichment.region : null,
+          auditFindings,
         })
       : buildDraftUserMessage({
           orgName: prospect.orgName,
@@ -451,7 +528,7 @@ export async function draftMessageForProspect(
   }
 
   const suppressed = (await findOutreachSuppressed(db, [prospect.email])).size > 0;
-  const verdict = runQualityGate({ email: prospect.email, bodyText: parsed.bodyText, suppressed, company });
+  const verdict = runQualityGate({ email: prospect.email, bodyText: parsed.bodyText, subject: parsed.subject, suppressed, company });
   if (!verdict.ok) {
     await rejectMessage(db, companyId, created.message.id, "system", verdict.reason);
     return { ok: true, messageId: created.message.id, gate: "rejected", costUsd: call.costUsd };

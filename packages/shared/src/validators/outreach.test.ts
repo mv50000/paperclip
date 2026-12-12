@@ -6,6 +6,7 @@ import {
   draftOutreachMessagesSchema,
   enrichOutreachProspectsSchema,
   importOutreachProspectsSchema,
+  saveOutreachProspectAuditSchema,
   updateOutreachMessageSchema,
   updateOutreachProspectSchema,
 } from "./outreach.js";
@@ -124,5 +125,25 @@ describe("outreach validators", () => {
         sequenceId: "not-a-uuid",
       }),
     ).toThrow();
+  });
+
+  // RK9-1181: site-audit.mjs output is external input
+  it("RK9-1181: an audit save keeps only bounded known fields", () => {
+    const parsed = saveOutreachProspectAuditSchema.parse({
+      url: "https://acme.fi/",
+      auditedAt: "2026-12-12T10:00:00Z",
+      findings: [{ id: "contact_no_phone", evidence: " Ei numeroa. ", fixHint: "x", ownerRelevant: true }],
+      meta: {},
+    });
+    expect(parsed).toEqual({
+      url: "https://acme.fi/",
+      auditedAt: new Date("2026-12-12T10:00:00Z"),
+      findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }],
+    });
+    expect(saveOutreachProspectAuditSchema.parse({ error: "audit command failed (timeout)" }).findings).toEqual([]);
+    expect(() => saveOutreachProspectAuditSchema.parse({ url: "file:///etc/passwd" })).toThrow();
+    expect(() => saveOutreachProspectAuditSchema.parse({ findings: [{ id: "a-b", evidence: "x" }] })).toThrow();
+    expect(() => saveOutreachProspectAuditSchema.parse({ findings: [{ id: "a", evidence: "x", severity: "critical" }] })).toThrow();
+    expect(() => saveOutreachProspectAuditSchema.parse({ auditedAt: "2019-01-01" })).toThrow();
   });
 });

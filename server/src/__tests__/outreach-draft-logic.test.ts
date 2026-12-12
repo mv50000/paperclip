@@ -9,6 +9,8 @@ import {
   parseDraftResponse,
   parseProviders,
   RK9_NO_LINK_LINE,
+  RK9_NO_PRICE_LINE,
+  rk9MessageType,
 } from "../services/outreach/draft.js";
 
 describe("outreach AI drafting — pure logic (RK9-196)", () => {
@@ -192,12 +194,99 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     for (const r of ["Varsinais-Suomi", "Pirkanmaa", "Päijät-Häme", "Häme", null, undefined, ""]) expect(isKantaHameRegion(r)).toBe(false);
   });
 
-  it("rk9 template allows locality only for a Kanta-Häme recipient and keeps the price format", () => {
+  it("rk9 template allows locality only for a Kanta-Häme recipient and carries no price (v3)", () => {
     const template = loadTemplate("rk9");
     expect(template).toContain("vain, jos\n  käyttäjäviesti sanoo vastaanottajan olevan Kanta-Hämeestä");
     expect(template).toContain("älä väitä häntä\n  kantahämäläiseksi");
     expect(template).toContain("Älä viittaa skannaukseen");
-    expect(template).toContain("alkaen 1 490 € (alv 0 %)");
+    // RK9-1181: the template body (after the maintainer comment) names no price
+    const body = template.slice(template.indexOf("-->"));
+    expect(body).not.toMatch(/€|\d\s*euro/);
+    expect(body).toContain("Lähetänkö lyhyen listan siitä, mitä\n   muuttaisin sivussanne? Ei maksa mitään.");
+    expect(body).toContain("Teen pienyritysten sivuja ja korjaan tällaisia.");
+    expect(body).not.toContain("kolme konkreettista parannusehdotusta");
+    expect(body).not.toContain("kun kiire on työmaalla");
+  });
+
+  // RK9-1181: type B is grounded on site audit findings, the snippet is context only
+  it("rk9 type B lists only the sales findings, with URLs removed, and the snippet as context", () => {
+    const msg = buildDraftUserMessage({
+      company: "rk9",
+      orgName: "Acme Oy",
+      observation: "Rakennuspalvelu Acme, Forssa. Remontit ja saneeraukset.",
+      websiteUrl: "https://www.acme.fi/",
+      auditFindings: [
+        { id: "trust_stale_copyright", evidence: "Sivun alareunassa lukee © 2019, eli sivu näyttää päivittämättömältä (nyt on 2026)." },
+        { id: "speed_slow_mobile", evidence: "Puhelimella suorituskykypiste on 23/100; LCP 95 s." },
+        { id: "a11y_low_contrast", evidence: "12 tekstiä, joiden kontrasti on heikko." },
+        { id: "trust_no_https_redirect", evidence: "Osoite http://acme.fi/ ei ohjaudu https-osoitteeseen (jää osoitteeseen http://acme.fi/)." },
+      ],
+    });
+    expect(msg).toContain("Verkkosivu löytyi: https://www.acme.fi/. → Kirjoita viestityyppi B (SIVU ON).");
+    expect(msg).toContain("Sivuauditin todennetut löydökset");
+    expect(msg).toContain("© 2019");
+    expect(msg).toContain("ei ohjaudu https-osoitteeseen");
+    expect(msg).not.toContain("http://acme.fi");
+    expect(msg).not.toMatch(/suorituskyky|LCP|kontrasti/);
+    expect(msg).toContain("VAIN toimialan ymmärtämiseen");
+    expect(msg).toContain("Remontit ja saneeraukset.");
+    expect(msg).toContain(RK9_NO_PRICE_LINE);
+    expect(msg).toContain(RK9_NO_LINK_LINE);
+  });
+
+  it("rk9 type B asks for exactly the findings it has: one, both, or 2–3 of many", () => {
+    const base = { company: "rk9" as const, orgName: "A", observation: null, websiteUrl: "https://a.fi" };
+    const one = buildDraftUserMessage({ ...base, auditFindings: [{ id: "trust_stale_copyright", evidence: "© 2019" }] });
+    expect(one).toContain("Kerro havainnoksi tämä yksi löydös");
+    expect(one).toContain("Älä keksi toista löydöstä.");
+    expect(one).not.toContain("2–3");
+    const two = buildDraftUserMessage({
+      ...base,
+      auditFindings: [
+        { id: "contact_no_tel_link", evidence: "numero tekstinä" },
+        { id: "find_title_short", evidence: "otsikko lyhyt" },
+      ],
+    });
+    expect(two).toContain("Kerro havainnoksi molemmat löydökset");
+    const three = buildDraftUserMessage({
+      ...base,
+      auditFindings: [
+        { id: "contact_no_tel_link", evidence: "a" },
+        { id: "find_title_short", evidence: "b" },
+        { id: "contact_no_form_cta", evidence: "c" },
+      ],
+    });
+    expect(three).toContain("Valitse havainnoksi 2–3 näistä");
+  });
+
+  it("rk9 type B without findings tells the model to make no observation about the site", () => {
+    for (const auditFindings of [undefined, [], [{ id: "speed_slow_mobile", evidence: "hidas" }]]) {
+      const msg = buildDraftUserMessage({ company: "rk9", orgName: "A", observation: null, websiteUrl: "https://a.fi", auditFindings });
+      expect(msg).toContain("Älä kirjoita sivusta mitään havaintoa tai väitettä.");
+      expect(msg).not.toContain("Sivuauditin todennetut löydökset");
+      expect(msg).not.toContain("hidas");
+    }
+  });
+
+  it("rk9 types A and C get no audit block, and every rk9 type forbids a price", () => {
+    const findings = [{ id: "contact_no_phone", evidence: "Puhelinnumeroa ei löytynyt." }];
+    const a = buildDraftUserMessage({ company: "rk9", orgName: "A", observation: "UNIQSNIPPET", websiteUrl: null, auditFindings: findings });
+    const c = buildDraftUserMessage({ company: "rk9", orgName: "A", observation: "UNIQSNIPPET", websiteUrl: "https://a.fi", phpVersion: "7.4.33", auditFindings: findings });
+    for (const msg of [a, c]) {
+      expect(msg).not.toContain("Sivuauditin");
+      expect(msg).not.toContain("Puhelinnumeroa ei löytynyt.");
+      expect(msg).toContain(RK9_NO_PRICE_LINE);
+    }
+    expect(a).not.toContain("UNIQSNIPPET");
+    expect(c).toContain("viestityyppi C");
+  });
+
+  it("rk9MessageType: A without a site, C for end-of-life PHP, else B", () => {
+    expect(rk9MessageType(null, null)).toBe("A");
+    expect(rk9MessageType(null, "7.4")).toBe("A");
+    expect(rk9MessageType("https://a.fi", "7.4.33")).toBe("C");
+    expect(rk9MessageType("https://a.fi", "8.3.1")).toBe("B");
+    expect(rk9MessageType("https://a.fi", null)).toBe("B");
   });
 
   it("isEndOfLifePhp: branches below 8.2 are end-of-life", () => {

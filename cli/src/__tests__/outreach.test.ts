@@ -1,7 +1,14 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { Command } from "commander";
 import { describe, expect, it } from "vitest";
 import {
+  auditTargetUrl,
   formatMessageForReview,
+  mapSiteAuditOutput,
+  runAuditScript,
+  selectAuditCandidates,
   mapPrhRecordToProspect,
   parsePrhImportFile,
   parseReviewChoice,
@@ -14,7 +21,7 @@ describe("registerOutreachCommands", () => {
     expect(() => registerOutreachCommands(program)).not.toThrow();
     const outreach = program.commands.find((c) => c.name() === "outreach");
     expect(outreach).toBeDefined();
-    expect(outreach?.commands.map((c) => c.name())).toEqual(["import", "enrich", "draft", "review"]);
+    expect(outreach?.commands.map((c) => c.name())).toEqual(["import", "enrich", "audit", "draft", "review"]);
   });
 
   // RK9-224: --sequence is the only way to hand the server an explicit
@@ -113,5 +120,133 @@ describe("formatMessageForReview", () => {
 
     const withoutSequence = formatMessageForReview({ ...base, sequenceName: null }, undefined);
     expect(withoutSequence).toContain("(none)");
+  });
+});
+
+// RK9-1181: the audit batch command
+describe("outreach audit helpers", () => {
+  const prospect = (over: Record<string, unknown>) => ({
+    id: "p1",
+    orgName: "Acme Oy",
+    email: "info@acme.fi",
+    status: "new",
+    sourceUrl: null,
+    enrichment: {},
+    ...over,
+  });
+
+  it("auditTargetUrl prefers the enriched website and accepts only http(s)", () => {
+    expect(auditTargetUrl(prospect({ enrichment: { website: { url: "https://acme.fi/" } }, sourceUrl: "https://other.fi" }))).toBe(
+      "https://acme.fi/",
+    );
+    expect(auditTargetUrl(prospect({ sourceUrl: "http://acme.fi" }))).toBe("http://acme.fi/");
+    expect(auditTargetUrl(prospect({ sourceUrl: "file:///etc/passwd" }))).toBeNull();
+    expect(auditTargetUrl(prospect({ sourceUrl: "--inspect" }))).toBeNull();
+    expect(auditTargetUrl(prospect({}))).toBeNull();
+  });
+
+  it("selectAuditCandidates skips no-address, no-site and already audited prospects unless forced", () => {
+    const list = [
+      prospect({ id: "a", sourceUrl: "https://a.fi" }),
+      prospect({ id: "b", email: null, sourceUrl: "https://b.fi" }),
+      prospect({ id: "c" }),
+      prospect({ id: "d", sourceUrl: "https://d.fi", enrichment: { audit: { findings: [] } } }),
+      prospect({ id: "e", sourceUrl: "https://e.fi" }),
+    ];
+    expect(selectAuditCandidates(list, { limit: 10 }).map((c) => c.prospect.id)).toEqual(["a", "e"]);
+    expect(selectAuditCandidates(list, { limit: 10, force: true }).map((c) => c.prospect.id)).toEqual(["a", "d", "e"]);
+    expect(selectAuditCandidates(list, { limit: 1 }).map((c) => c.prospect.id)).toEqual(["a"]);
+  });
+
+  it("mapSiteAuditOutput keeps id/category/severity/evidence and drops malformed findings", () => {
+    const mapped = mapSiteAuditOutput({
+      url: "https://acme.fi",
+      findings: [
+        { id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa.", fixHint: "x", details: {} },
+        { id: "Bad Id", evidence: "x" },
+        { id: "trust_stale_news", evidence: "   " },
+        { id: "find_title_short", severity: "critical", evidence: "Otsikko lyhyt." },
+        null,
+      ],
+      meta: { finalUrl: "https://www.acme.fi/", fetchedAt: "2026-12-12T10:00:00.000Z" },
+    });
+    expect(mapped).toEqual({
+      url: "https://www.acme.fi/",
+      auditedAt: new Date("2026-12-12T10:00:00.000Z"),
+      findings: [
+        { id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa." },
+        { id: "find_title_short", category: null, severity: null, evidence: "Otsikko lyhyt." },
+      ],
+    });
+    expect(() => mapSiteAuditOutput({ url: "x" })).toThrow(/findings/);
+    expect(() => mapSiteAuditOutput(null)).toThrow(/findings/);
+    expect(mapSiteAuditOutput({ findings: [], meta: { fetchedAt: "nope" } }).auditedAt).toBeUndefined();
+  });
+
+  it("selectAuditCandidates --retry-failed takes failed audits but not successful ones", () => {
+    const list = [
+      prospect({ id: "ok", sourceUrl: "https://a.fi", enrichment: { audit: { findings: [], error: null } } }),
+      prospect({ id: "failed", sourceUrl: "https://b.fi", enrichment: { audit: { findings: [], error: "audit command failed (timeout)" } } }),
+      prospect({ id: "new", sourceUrl: "https://c.fi" }),
+    ];
+    expect(selectAuditCandidates(list, { limit: 10 }).map((c) => c.prospect.id)).toEqual(["new"]);
+    expect(selectAuditCandidates(list, { limit: 10, retryFailed: true }).map((c) => c.prospect.id)).toEqual(["failed", "new"]);
+  });
+
+  it("mapSiteAuditOutput turns a redirect to another host into a failed audit", () => {
+    const raw = {
+      url: "https://acme.fi",
+      findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }],
+      meta: { finalUrl: "https://www.facebook.com/acme" },
+    };
+    expect(mapSiteAuditOutput(raw, "https://acme.fi/")).toMatchObject({
+      findings: [],
+      error: "site redirected to another host (facebook.com)",
+    });
+    // www. and the bare host are the same site
+    const same = { ...raw, meta: { finalUrl: "https://www.acme.fi/etusivu" } };
+    expect(mapSiteAuditOutput(same, "https://acme.fi/").findings).toHaveLength(1);
+  });
+
+  it("mapSiteAuditOutput bounds what the server would reject", () => {
+    const longUrl = `https://acme.fi/${"a".repeat(2100)}`;
+    const emoji = "😀".repeat(1200);
+    const mapped = mapSiteAuditOutput({
+      url: longUrl,
+      findings: [{ id: "contact_no_phone", evidence: emoji }],
+      meta: { finalUrl: longUrl, fetchedAt: "2019-01-01T00:00:00Z" },
+    });
+    expect(mapped.url).toBeNull();
+    expect(mapped.auditedAt).toBeUndefined();
+    expect(Array.from(mapped.findings[0].evidence)).toHaveLength(1000);
+    expect(mapped.findings[0].evidence).not.toMatch(/[\uD800-\uDBFF]$/);
+  });
+});
+
+describe("runAuditScript", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "outreach-audit-test-"));
+  const script = (name: string, body: string) => {
+    const file = path.join(dir, name);
+    writeFileSync(file, body);
+    return file;
+  };
+
+  it("returns stdout on success and passes the URL as one argument", async () => {
+    const file = script("ok.mjs", "process.stdout.write(JSON.stringify({ args: process.argv.slice(2) }));");
+    const run = await runAuditScript(file, "https://acme.fi/?a=1&b=$(id)", { timeoutMs: 10_000 });
+    expect(run).toEqual({ ok: true, stdout: JSON.stringify({ args: ["https://acme.fi/?a=1&b=$(id)"] }) });
+  });
+
+  it("reports a non-zero exit and a timeout", async () => {
+    const fail = script("fail.mjs", "process.exit(3);");
+    expect(await runAuditScript(fail, "https://acme.fi/", { timeoutMs: 10_000 })).toEqual({
+      ok: false,
+      error: "audit command failed (exit 3)",
+    });
+    const hang = script("hang.mjs", "setInterval(() => {}, 1000);");
+    expect(await runAuditScript(hang, "https://acme.fi/", { timeoutMs: 300 })).toEqual({
+      ok: false,
+      error: "audit command failed (timeout)",
+    });
   });
 });

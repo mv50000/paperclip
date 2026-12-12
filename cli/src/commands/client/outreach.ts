@@ -1,8 +1,15 @@
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import pc from "picocolors";
 import { Command } from "commander";
-import { OUTREACH_TEMPLATE_COMPANIES, type CreateOutreachProspect, type OutreachTemplateCompany } from "@paperclipai/shared";
+import {
+  OUTREACH_TEMPLATE_COMPANIES,
+  type CreateOutreachProspect,
+  type OutreachTemplateCompany,
+  type SaveOutreachProspectAudit,
+} from "@paperclipai/shared";
 import { ApiRequestError } from "../../client/http.js";
 import {
   addCommonClientOptions,
@@ -22,6 +29,7 @@ interface OutreachProspect {
   email: string | null;
   status: string;
   sourceUrl: string | null;
+  enrichment?: Record<string, unknown> | null;
 }
 
 interface OutreachMessage {
@@ -87,6 +95,168 @@ export function parsePrhImportFile(raw: string): Record<string, unknown>[] {
   const records = Array.isArray(parsed) ? parsed : (parsed as { companies?: unknown[] }).companies;
   if (!Array.isArray(records)) throw new Error("expected a JSON array or an object with a `companies` array");
   return records as Record<string, unknown>[];
+}
+
+// --- site audit (RK9-1181) ---------------------------------------------
+
+const AUDIT_URL_MAX = 2000;
+
+function httpUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const text = url.toString();
+    return text.length <= AUDIT_URL_MAX ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The site to audit: the enriched website URL, else the import's source URL. Only http(s). */
+export function auditTargetUrl(prospect: OutreachProspect): string | null {
+  const website = (prospect.enrichment?.website ?? null) as { url?: unknown } | null;
+  return httpUrl(website?.url) ?? httpUrl(prospect.sourceUrl);
+}
+
+/**
+ * Prospects worth auditing: they have an address (a draft is possible) and a
+ * website, and no stored audit yet unless `force`. `retryFailed` also takes
+ * prospects whose stored audit failed. First `limit` in list order.
+ */
+export function selectAuditCandidates(
+  prospects: OutreachProspect[],
+  opts: { force?: boolean; retryFailed?: boolean; limit: number },
+): Array<{ prospect: OutreachProspect; url: string }> {
+  const out: Array<{ prospect: OutreachProspect; url: string }> = [];
+  for (const prospect of prospects) {
+    if (out.length >= opts.limit) break;
+    if (!prospect.email) continue;
+    const audit = prospect.enrichment && "audit" in prospect.enrichment ? (prospect.enrichment.audit as { error?: unknown } | null) : undefined;
+    const failed = !!audit && typeof audit === "object" && typeof audit.error === "string" && audit.error.length > 0;
+    if (audit !== undefined && !opts.force && !(opts.retryFailed && failed)) continue;
+    const url = auditTargetUrl(prospect);
+    if (url) out.push({ prospect, url });
+  }
+  return out;
+}
+
+const AUDIT_FINDING_ID_RE = /^[a-z0-9_]{1,64}$/;
+const AUDIT_SEVERITIES = new Set(["high", "medium", "low"]);
+
+/** Slices by code points, so a cut never leaves a lone surrogate (jsonb rejects it). */
+function sliceCodePoints(text: string, max: number): string {
+  const points = Array.from(text);
+  return points.length <= max ? text : points.slice(0, max).join("");
+}
+
+/** "www.acme.fi" and "acme.fi" are the same site. */
+function siteHost(url: string): string {
+  return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+}
+
+/**
+ * Maps site-audit.mjs stdout (`{ url, findings: [...], meta: { finalUrl, fetchedAt } }`,
+ * external to this repo) to the audit save payload. Malformed findings are
+ * dropped rather than failing the whole audit; the server validates again.
+ * With `targetUrl`, a final URL on another host (a parking page, a social
+ * page, a chain's main site) turns the result into a failed audit: its
+ * findings describe some other site.
+ */
+export function mapSiteAuditOutput(raw: unknown, targetUrl?: string): SaveOutreachProspectAudit {
+  if (!raw || typeof raw !== "object" || !Array.isArray((raw as { findings?: unknown }).findings)) {
+    throw new Error("audit output has no findings array");
+  }
+  const out = raw as { url?: unknown; findings: unknown[]; meta?: { finalUrl?: unknown; fetchedAt?: unknown } };
+  const findings = out.findings
+    .flatMap((f) => {
+      if (!f || typeof f !== "object") return [];
+      const { id, category, severity, evidence } = f as Record<string, unknown>;
+      if (typeof id !== "string" || !AUDIT_FINDING_ID_RE.test(id)) return [];
+      if (typeof evidence !== "string" || !evidence.trim()) return [];
+      return [
+        {
+          id,
+          category: typeof category === "string" ? sliceCodePoints(category, 40) : null,
+          severity: typeof severity === "string" && AUDIT_SEVERITIES.has(severity) ? (severity as "high" | "medium" | "low") : null,
+          evidence: sliceCodePoints(evidence.trim(), 1000),
+        },
+      ];
+    })
+    .slice(0, 100);
+  const fetchedAt = typeof out.meta?.fetchedAt === "string" ? new Date(out.meta.fetchedAt) : null;
+  // The server accepts 2020 .. now + 1 day; a skewed script clock falls back to the server's time.
+  const auditedAt =
+    fetchedAt && fetchedAt.getTime() > Date.UTC(2020, 0, 1) && fetchedAt.getTime() < Date.now() + 3600 * 1000
+      ? fetchedAt
+      : undefined;
+  const finalUrl = httpUrl(out.meta?.finalUrl);
+  const url = finalUrl ?? httpUrl(out.url);
+  if (targetUrl && finalUrl && siteHost(finalUrl) !== siteHost(targetUrl)) {
+    return {
+      url: finalUrl,
+      auditedAt,
+      findings: [],
+      error: sliceCodePoints(`site redirected to another host (${siteHost(finalUrl)})`, 500),
+    };
+  }
+  return { url, auditedAt, findings };
+}
+
+const AUDIT_STDOUT_MAX = 20 * 1024 * 1024;
+
+/**
+ * Runs the audit script for one URL without a shell (`node <script> <url>`).
+ * With `lockFile`, wraps it in flock(1) so it shares the one-Lighthouse-at-a-time
+ * lock with rk9-suggest.py; flock waits at most `timeoutMs` for the lock, and
+ * the run itself gets another `timeoutMs`. The child runs in its own process
+ * group, and a timeout kills the whole group, so neither node nor flock keeps
+ * running (or keeps the lock) after it.
+ */
+export function runAuditScript(
+  script: string,
+  url: string,
+  opts: { timeoutMs: number; lockFile?: string },
+): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
+  const nodeArgs = [script, url];
+  const [cmd, args] = opts.lockFile
+    ? ["flock", ["-w", String(Math.ceil(opts.timeoutMs / 1000)), opts.lockFile, process.execPath, ...nodeArgs]]
+    : [process.execPath, nodeArgs];
+  const limitMs = opts.lockFile ? opts.timeoutMs * 2 : opts.timeoutMs;
+  return new Promise((resolve) => {
+    const child = spawn(cmd as string, args as string[], {
+      cwd: path.dirname(script),
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let failure: string | null = null;
+    const killGroup = (reason: string) => {
+      failure ??= reason;
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    };
+    const timer = setTimeout(() => killGroup("timeout"), limitMs);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > AUDIT_STDOUT_MAX) killGroup("output too large");
+      else chunks.push(chunk);
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: `audit command failed (${err.message})`.slice(0, 500) });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (failure) resolve({ ok: false, error: `audit command failed (${failure})` });
+      else if (code !== 0) resolve({ ok: false, error: `audit command failed (exit ${String(code)})` });
+      else resolve({ ok: true, stdout: Buffer.concat(chunks).toString("utf8") });
+    });
+  });
 }
 
 // --- review formatting (pure, unit-testable) ----------------------------
@@ -181,6 +351,82 @@ export function registerOutreachCommands(program: Command): void {
           handleCommandError(err);
         }
       }),
+    { includeCompany: true },
+  );
+
+  addCommonClientOptions(
+    outreach
+      .command("audit")
+      .description("Run the site audit script for prospects with a website and store the result as enrichment.audit (RK9-1181)")
+      .requiredOption("--audit-script <path>", "Path to site-audit.mjs (run as `node <path> <url>`)")
+      .option("--status <status>", "Prospect status to target", "new")
+      .option("--limit <n>", "Max prospects to audit in this run", "20")
+      .option("--force", "Re-audit prospects that already have an audit")
+      .option("--retry-failed", "Also re-audit prospects whose stored audit failed")
+      .option("--timeout <seconds>", "Per-site timeout for the audit script", "600")
+      .option("--lock-file <path>", "flock(1) lock shared with other Lighthouse callers (e.g. ~/.local/state/rk9-site-suggest/audit.lock)")
+      .action(
+        async (
+          opts: CompanyOption & { auditScript: string; force?: boolean; retryFailed?: boolean; timeout?: string; lockFile?: string },
+        ) => {
+          try {
+            const ctx = resolveCommandContext(opts, { requireCompany: true });
+            const script = path.resolve(opts.auditScript);
+            const limit = Math.max(1, Math.min(200, Number(opts.limit ?? 20) || 20));
+            const timeoutSec = Math.max(30, Math.min(3600, Number(opts.timeout ?? 600) || 600));
+            const prospects = await ctx.api.get<OutreachProspect[]>(
+              `/api/companies/${ctx.companyId}/outreach/prospects?status=${encodeURIComponent(opts.status ?? "new")}&limit=1000`,
+            );
+            const candidates = selectAuditCandidates(prospects ?? [], {
+              force: opts.force,
+              retryFailed: opts.retryFailed,
+              limit,
+            });
+            const results: Array<Record<string, unknown>> = [];
+            for (const { prospect, url } of candidates) {
+              if (!ctx.json) console.error(pc.dim(`audit ${prospect.orgName} ${url}`));
+              const run = await runAuditScript(script, url, {
+                timeoutMs: timeoutSec * 1000,
+                lockFile: opts.lockFile ? path.resolve(opts.lockFile) : undefined,
+              });
+              let payload: SaveOutreachProspectAudit;
+              if (!run.ok) {
+                payload = { url, findings: [], error: run.error };
+              } else {
+                try {
+                  payload = mapSiteAuditOutput(JSON.parse(run.stdout), url);
+                } catch (err) {
+                  payload = { url, findings: [], error: `audit output unreadable: ${(err as Error).message}`.slice(0, 500) };
+                }
+              }
+              // One prospect the server rejects must not stop the batch (or every later run).
+              try {
+                const saved = await ctx.api.put<{ audit: { qualification: Record<string, unknown> } }>(
+                  `/api/companies/${ctx.companyId}/outreach/prospects/${prospect.id}/audit`,
+                  payload,
+                );
+                results.push({ prospectId: prospect.id, orgName: prospect.orgName, ...(saved?.audit.qualification ?? {}) });
+              } catch (err) {
+                results.push({
+                  prospectId: prospect.id,
+                  orgName: prospect.orgName,
+                  saveError: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+            printOutput(
+              {
+                audited: results.length,
+                qualified: results.filter((r) => r.qualified === true).length,
+                results,
+              },
+              { json: ctx.json },
+            );
+          } catch (err) {
+            handleCommandError(err);
+          }
+        },
+      ),
     { includeCompany: true },
   );
 
