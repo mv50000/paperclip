@@ -1,8 +1,15 @@
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import pc from "picocolors";
 import { Command } from "commander";
-import { OUTREACH_TEMPLATE_COMPANIES, type CreateOutreachProspect, type OutreachTemplateCompany } from "@paperclipai/shared";
+import {
+  OUTREACH_TEMPLATE_COMPANIES,
+  type CreateOutreachProspect,
+  type OutreachTemplateCompany,
+  type SaveOutreachProspectAudit,
+} from "@paperclipai/shared";
 import { ApiRequestError } from "../../client/http.js";
 import {
   addCommonClientOptions,
@@ -22,6 +29,7 @@ interface OutreachProspect {
   email: string | null;
   status: string;
   sourceUrl: string | null;
+  enrichment?: Record<string, unknown> | null;
 }
 
 interface OutreachMessage {
@@ -87,6 +95,111 @@ export function parsePrhImportFile(raw: string): Record<string, unknown>[] {
   const records = Array.isArray(parsed) ? parsed : (parsed as { companies?: unknown[] }).companies;
   if (!Array.isArray(records)) throw new Error("expected a JSON array or an object with a `companies` array");
   return records as Record<string, unknown>[];
+}
+
+// --- site audit (RK9-1181) ---------------------------------------------
+
+function httpUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The site to audit: the enriched website URL, else the import's source URL. Only http(s). */
+export function auditTargetUrl(prospect: OutreachProspect): string | null {
+  const website = (prospect.enrichment?.website ?? null) as { url?: unknown } | null;
+  return httpUrl(website?.url) ?? httpUrl(prospect.sourceUrl);
+}
+
+/**
+ * Prospects worth auditing: they have an address (a draft is possible) and a
+ * website, and no stored audit yet unless `force`. First `limit` in list order.
+ */
+export function selectAuditCandidates(
+  prospects: OutreachProspect[],
+  opts: { force?: boolean; limit: number },
+): Array<{ prospect: OutreachProspect; url: string }> {
+  const out: Array<{ prospect: OutreachProspect; url: string }> = [];
+  for (const prospect of prospects) {
+    if (out.length >= opts.limit) break;
+    if (!prospect.email) continue;
+    if (!opts.force && prospect.enrichment && "audit" in prospect.enrichment) continue;
+    const url = auditTargetUrl(prospect);
+    if (url) out.push({ prospect, url });
+  }
+  return out;
+}
+
+const AUDIT_FINDING_ID_RE = /^[a-z0-9_]{1,64}$/;
+const AUDIT_SEVERITIES = new Set(["high", "medium", "low"]);
+
+/**
+ * Maps site-audit.mjs stdout (`{ url, findings: [...], meta: { finalUrl, fetchedAt } }`,
+ * external to this repo) to the audit save payload. Malformed findings are
+ * dropped rather than failing the whole audit; the server validates again.
+ */
+export function mapSiteAuditOutput(raw: unknown): SaveOutreachProspectAudit {
+  if (!raw || typeof raw !== "object" || !Array.isArray((raw as { findings?: unknown }).findings)) {
+    throw new Error("audit output has no findings array");
+  }
+  const out = raw as { url?: unknown; findings: unknown[]; meta?: { finalUrl?: unknown; fetchedAt?: unknown } };
+  const findings = out.findings
+    .flatMap((f) => {
+      if (!f || typeof f !== "object") return [];
+      const { id, category, severity, evidence } = f as Record<string, unknown>;
+      if (typeof id !== "string" || !AUDIT_FINDING_ID_RE.test(id)) return [];
+      if (typeof evidence !== "string" || !evidence.trim()) return [];
+      return [
+        {
+          id,
+          category: typeof category === "string" ? category.slice(0, 40) : null,
+          severity: typeof severity === "string" && AUDIT_SEVERITIES.has(severity) ? (severity as "high" | "medium" | "low") : null,
+          evidence: evidence.trim().slice(0, 1000),
+        },
+      ];
+    })
+    .slice(0, 100);
+  const fetchedAt = typeof out.meta?.fetchedAt === "string" ? new Date(out.meta.fetchedAt) : null;
+  return {
+    url: httpUrl(out.meta?.finalUrl) ?? httpUrl(out.url),
+    auditedAt: fetchedAt && !Number.isNaN(fetchedAt.getTime()) ? fetchedAt : undefined,
+    findings,
+  };
+}
+
+/**
+ * Runs the audit script for one URL without a shell (`node <script> <url>`).
+ * With `lockFile`, wraps it in flock(1) so it shares the one-Lighthouse-at-a-time
+ * lock with rk9-suggest.py.
+ */
+function runAuditScript(
+  script: string,
+  url: string,
+  opts: { timeoutMs: number; lockFile?: string },
+): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
+  const nodeArgs = [script, url];
+  const [cmd, args] = opts.lockFile
+    ? ["flock", ["-w", String(Math.ceil(opts.timeoutMs / 1000)), opts.lockFile, process.execPath, ...nodeArgs]]
+    : [process.execPath, nodeArgs];
+  return new Promise((resolve) => {
+    execFile(
+      cmd as string,
+      args as string[],
+      { cwd: path.dirname(script), timeout: opts.lockFile ? opts.timeoutMs * 2 : opts.timeoutMs, maxBuffer: 20 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) {
+          const reason = error.killed ? "timeout" : `exit ${String((error as { code?: unknown }).code ?? "?")}`;
+          resolve({ ok: false, error: `audit command failed (${reason})` });
+          return;
+        }
+        resolve({ ok: true, stdout });
+      },
+    );
+  });
 }
 
 // --- review formatting (pure, unit-testable) ----------------------------
@@ -181,6 +294,66 @@ export function registerOutreachCommands(program: Command): void {
           handleCommandError(err);
         }
       }),
+    { includeCompany: true },
+  );
+
+  addCommonClientOptions(
+    outreach
+      .command("audit")
+      .description("Run the site audit script for prospects with a website and store the result as enrichment.audit (RK9-1181)")
+      .requiredOption("--audit-script <path>", "Path to site-audit.mjs (run as `node <path> <url>`)")
+      .option("--status <status>", "Prospect status to target", "new")
+      .option("--limit <n>", "Max prospects to audit in this run", "20")
+      .option("--force", "Re-audit prospects that already have an audit")
+      .option("--timeout <seconds>", "Per-site timeout for the audit script", "600")
+      .option("--lock-file <path>", "flock(1) lock shared with other Lighthouse callers (e.g. ~/.local/state/rk9-site-suggest/audit.lock)")
+      .action(
+        async (opts: CompanyOption & { auditScript: string; force?: boolean; timeout?: string; lockFile?: string }) => {
+          try {
+            const ctx = resolveCommandContext(opts, { requireCompany: true });
+            const script = path.resolve(opts.auditScript);
+            const limit = Math.max(1, Math.min(200, Number(opts.limit ?? 20) || 20));
+            const timeoutSec = Math.max(30, Math.min(3600, Number(opts.timeout ?? 600) || 600));
+            const prospects = await ctx.api.get<OutreachProspect[]>(
+              `/api/companies/${ctx.companyId}/outreach/prospects?status=${encodeURIComponent(opts.status ?? "new")}&limit=1000`,
+            );
+            const candidates = selectAuditCandidates(prospects ?? [], { force: opts.force, limit });
+            const results: Array<Record<string, unknown>> = [];
+            for (const { prospect, url } of candidates) {
+              if (!ctx.json) console.error(pc.dim(`audit ${prospect.orgName} ${url}`));
+              const run = await runAuditScript(script, url, {
+                timeoutMs: timeoutSec * 1000,
+                lockFile: opts.lockFile ? path.resolve(opts.lockFile) : undefined,
+              });
+              let payload: SaveOutreachProspectAudit;
+              if (!run.ok) {
+                payload = { url, findings: [], error: run.error };
+              } else {
+                try {
+                  payload = mapSiteAuditOutput(JSON.parse(run.stdout));
+                } catch (err) {
+                  payload = { url, findings: [], error: `audit output unreadable: ${(err as Error).message}`.slice(0, 500) };
+                }
+              }
+              const saved = await ctx.api.put<{ audit: { qualification: Record<string, unknown> } }>(
+                `/api/companies/${ctx.companyId}/outreach/prospects/${prospect.id}/audit`,
+                payload,
+              );
+              results.push({ prospectId: prospect.id, orgName: prospect.orgName, ...(saved?.audit.qualification ?? {}) });
+            }
+            printOutput(
+              {
+                audited: results.length,
+                qualified: results.filter((r) => r.qualified === true).length,
+                results,
+              },
+              { json: ctx.json },
+            );
+          } catch (err) {
+            handleCommandError(err);
+          }
+        },
+      ),
     { includeCompany: true },
   );
 

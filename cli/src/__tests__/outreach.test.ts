@@ -1,7 +1,10 @@
 import { Command } from "commander";
 import { describe, expect, it } from "vitest";
 import {
+  auditTargetUrl,
   formatMessageForReview,
+  mapSiteAuditOutput,
+  selectAuditCandidates,
   mapPrhRecordToProspect,
   parsePrhImportFile,
   parseReviewChoice,
@@ -14,7 +17,7 @@ describe("registerOutreachCommands", () => {
     expect(() => registerOutreachCommands(program)).not.toThrow();
     const outreach = program.commands.find((c) => c.name() === "outreach");
     expect(outreach).toBeDefined();
-    expect(outreach?.commands.map((c) => c.name())).toEqual(["import", "enrich", "draft", "review"]);
+    expect(outreach?.commands.map((c) => c.name())).toEqual(["import", "enrich", "audit", "draft", "review"]);
   });
 
   // RK9-224: --sequence is the only way to hand the server an explicit
@@ -113,5 +116,66 @@ describe("formatMessageForReview", () => {
 
     const withoutSequence = formatMessageForReview({ ...base, sequenceName: null }, undefined);
     expect(withoutSequence).toContain("(none)");
+  });
+});
+
+// RK9-1181: the audit batch command
+describe("outreach audit helpers", () => {
+  const prospect = (over: Record<string, unknown>) => ({
+    id: "p1",
+    orgName: "Acme Oy",
+    email: "info@acme.fi",
+    status: "new",
+    sourceUrl: null,
+    enrichment: {},
+    ...over,
+  });
+
+  it("auditTargetUrl prefers the enriched website and accepts only http(s)", () => {
+    expect(auditTargetUrl(prospect({ enrichment: { website: { url: "https://acme.fi/" } }, sourceUrl: "https://other.fi" }))).toBe(
+      "https://acme.fi/",
+    );
+    expect(auditTargetUrl(prospect({ sourceUrl: "http://acme.fi" }))).toBe("http://acme.fi/");
+    expect(auditTargetUrl(prospect({ sourceUrl: "file:///etc/passwd" }))).toBeNull();
+    expect(auditTargetUrl(prospect({ sourceUrl: "--inspect" }))).toBeNull();
+    expect(auditTargetUrl(prospect({}))).toBeNull();
+  });
+
+  it("selectAuditCandidates skips no-address, no-site and already audited prospects unless forced", () => {
+    const list = [
+      prospect({ id: "a", sourceUrl: "https://a.fi" }),
+      prospect({ id: "b", email: null, sourceUrl: "https://b.fi" }),
+      prospect({ id: "c" }),
+      prospect({ id: "d", sourceUrl: "https://d.fi", enrichment: { audit: { findings: [] } } }),
+      prospect({ id: "e", sourceUrl: "https://e.fi" }),
+    ];
+    expect(selectAuditCandidates(list, { limit: 10 }).map((c) => c.prospect.id)).toEqual(["a", "e"]);
+    expect(selectAuditCandidates(list, { limit: 10, force: true }).map((c) => c.prospect.id)).toEqual(["a", "d", "e"]);
+    expect(selectAuditCandidates(list, { limit: 1 }).map((c) => c.prospect.id)).toEqual(["a"]);
+  });
+
+  it("mapSiteAuditOutput keeps id/category/severity/evidence and drops malformed findings", () => {
+    const mapped = mapSiteAuditOutput({
+      url: "https://acme.fi",
+      findings: [
+        { id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa.", fixHint: "x", details: {} },
+        { id: "Bad Id", evidence: "x" },
+        { id: "trust_stale_news", evidence: "   " },
+        { id: "find_title_short", severity: "critical", evidence: "Otsikko lyhyt." },
+        null,
+      ],
+      meta: { finalUrl: "https://www.acme.fi/", fetchedAt: "2026-12-12T10:00:00.000Z" },
+    });
+    expect(mapped).toEqual({
+      url: "https://www.acme.fi/",
+      auditedAt: new Date("2026-12-12T10:00:00.000Z"),
+      findings: [
+        { id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa." },
+        { id: "find_title_short", category: null, severity: null, evidence: "Otsikko lyhyt." },
+      ],
+    });
+    expect(() => mapSiteAuditOutput({ url: "x" })).toThrow(/findings/);
+    expect(() => mapSiteAuditOutput(null)).toThrow(/findings/);
+    expect(mapSiteAuditOutput({ findings: [], meta: { fetchedAt: "nope" } }).auditedAt).toBeUndefined();
   });
 });

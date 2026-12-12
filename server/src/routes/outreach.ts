@@ -17,6 +17,7 @@ import {
   pauseOutreachSenderSchema,
   rejectOutreachMessageSchema,
   resumeOutreachSenderSchema,
+  saveOutreachProspectAuditSchema,
   updateOutreachMessageSchema,
   updateOutreachProspectSchema,
   updateOutreachSequenceSchema,
@@ -53,6 +54,7 @@ import {
   recordEvent,
   rejectMessage,
   resumeSender,
+  saveProspectAudit,
   updateDraftMessage,
   updateProspect,
   updateSequence,
@@ -224,6 +226,32 @@ export function outreachRoutes(db: Db) {
         fields: Object.keys(req.body),
       });
       res.json(result.prospect);
+    },
+  );
+
+  // RK9-1181: stores one site audit result (run outside the server by
+  // `paperclipai outreach audit`) as `enrichment.audit`. The draft step
+  // re-derives the karsinta verdict from the stored findings.
+  router.put(
+    "/companies/:companyId/outreach/prospects/:prospectId/audit",
+    validate(saveOutreachProspectAuditSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const id = pathId(req.params.prospectId);
+      const saved = await saveProspectAudit(db, companyId, id, req.body);
+      if (!saved) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const { qualification } = saved.audit;
+      await audit(req, companyId, "outreach.prospect.audited", "outreach_prospect", id, {
+        findings: saved.audit.findings.length,
+        failed: saved.audit.error !== null,
+        qualified: qualification.qualified,
+        reason: qualification.qualified ? null : qualification.reason,
+      });
+      res.json({ prospectId: id, audit: saved.audit });
     },
   );
 

@@ -177,6 +177,42 @@ export const draftOutreachMessagesSchema = z.object({
 });
 export type DraftOutreachMessages = z.infer<typeof draftOutreachMessagesSchema>;
 
+// RK9-1181: one site audit result (site-audit.mjs output, mapped by the CLI)
+// stored as `enrichment.audit`. The script's output is external input, so
+// every field is bounded and unknown keys (fixHint, details, …) are dropped.
+export const outreachAuditFindingSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9_]{1,64}$/, "finding id must be snake_case"),
+  category: z.string().trim().max(40).optional().nullable(),
+  severity: z.enum(["high", "medium", "low"]).optional().nullable(),
+  evidence: z.string().trim().min(1).max(1000),
+});
+
+export const saveOutreachProspectAuditSchema = z
+  .object({
+    url: z
+      .string()
+      .trim()
+      .url()
+      .max(2000)
+      .refine((value) => /^https?:\/\//i.test(value), "url must be http(s)")
+      .optional()
+      .nullable(),
+    auditedAt: z
+      .coerce.date()
+      .refine(
+        (d) => d.getTime() > Date.UTC(2020, 0, 1) && d.getTime() < Date.now() + 24 * 3600 * 1000,
+        "auditedAt out of range",
+      )
+      .optional(),
+    findings: z.array(outreachAuditFindingSchema).max(100).default([]),
+    /** Set when the audit command failed; such an audit never qualifies a prospect. */
+    error: z.string().trim().min(1).max(500).optional().nullable(),
+  });
+export type SaveOutreachProspectAudit = z.infer<typeof saveOutreachProspectAuditSchema>;
+
 export const createOutreachEventSchema = z.object({
   prospectId: z.string().guid(),
   messageId: z.string().guid().optional().nullable(),

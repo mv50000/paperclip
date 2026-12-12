@@ -8,6 +8,7 @@ const mockOutreach = vi.hoisted(() => ({
   getProspect: vi.fn(),
   createProspect: vi.fn(),
   updateProspect: vi.fn(),
+  saveProspectAudit: vi.fn(),
   deleteProspect: vi.fn(),
   listSequences: vi.fn(),
   getSequence: vi.fn(),
@@ -248,6 +249,81 @@ describe("outreach routes", { sequential: true }, () => {
     const res = await requestApp(app, (base) => request(base).get("/api/companies/company-1/outreach/prospects/not-a-uuid"));
     expect(res.status).toBe(404);
     expect(mockOutreach.getProspect).not.toHaveBeenCalled();
+  });
+
+  // RK9-1181: site audit results are saved through a validated, company-scoped route
+  it("audit PUT strips unknown keys, passes a company-scoped save and logs the verdict", async () => {
+    mockOutreach.saveProspectAudit.mockResolvedValueOnce({
+      prospect: { id: "11111111-1111-1111-1111-111111111111" },
+      audit: {
+        url: "https://acme.fi/",
+        auditedAt: "2026-12-12T10:00:00.000Z",
+        findings: [{ id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa." }],
+        error: null,
+        qualification: { qualified: true, salesFindingIds: ["contact_no_phone"] },
+      },
+    });
+    const app = await createApp();
+    const res = await requestApp(app, (base) =>
+      request(base)
+        .put("/api/companies/company-1/outreach/prospects/11111111-1111-1111-1111-111111111111/audit")
+        .send({
+          url: "https://acme.fi/",
+          auditedAt: "2026-12-12T10:00:00.000Z",
+          findings: [
+            { id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa.", fixHint: "x", details: { a: 1 } },
+          ],
+          meta: { lighthouse: {} },
+        }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.audit.qualification.qualified).toBe(true);
+    const [, companyId, prospectId, body] = mockOutreach.saveProspectAudit.mock.calls[0];
+    expect(companyId).toBe("company-1");
+    expect(prospectId).toBe("11111111-1111-1111-1111-111111111111");
+    expect(body).not.toHaveProperty("meta");
+    expect(body.findings[0]).toEqual({ id: "contact_no_phone", category: "contact", severity: "high", evidence: "Ei numeroa." });
+    expect(body.auditedAt).toBeInstanceOf(Date);
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "outreach.prospect.audited",
+        entityId: "11111111-1111-1111-1111-111111111111",
+        details: { findings: 1, failed: false, qualified: true, reason: null },
+      }),
+    );
+  });
+
+  it("audit PUT rejects malformed findings with 400 and an unknown prospect with 404", async () => {
+    const app = await createApp();
+    const url = "/api/companies/company-1/outreach/prospects/11111111-1111-1111-1111-111111111111/audit";
+    for (const body of [
+      { findings: [{ id: "Bad Id!", evidence: "x" }] },
+      { findings: [{ id: "contact_no_phone", evidence: "" }] },
+      { findings: [{ id: "contact_no_phone", evidence: "x".repeat(1001) }] },
+      { findings: Array.from({ length: 101 }, () => ({ id: "contact_no_phone", evidence: "x" })) },
+      { url: "javascript:alert(1)", findings: [] },
+    ]) {
+      const res = await requestApp(app, (base) => request(base).put(url).send(body));
+      expect(res.status).toBe(400);
+    }
+    expect(mockOutreach.saveProspectAudit).not.toHaveBeenCalled();
+
+    mockOutreach.saveProspectAudit.mockResolvedValueOnce(null);
+    const res = await requestApp(app, (base) => request(base).put(url).send({ findings: [] }));
+    expect(res.status).toBe(404);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it("audit PUT refuses another company's path", async () => {
+    const app = await createApp();
+    const res = await requestApp(app, (base) =>
+      request(base)
+        .put("/api/companies/company-2/outreach/prospects/11111111-1111-1111-1111-111111111111/audit")
+        .send({ findings: [] }),
+    );
+    expect(res.status).toBe(403);
+    expect(mockOutreach.saveProspectAudit).not.toHaveBeenCalled();
   });
 
   it("prospect PATCH maps the service's invalid_transition to 409", async () => {

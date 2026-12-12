@@ -152,9 +152,11 @@ Finnish small businesses whose website is missing or old. Its user turn
 provider lines. It says instead whether a website was found
 (`enrichment.website.url`, else the prospect's `sourceUrl`): found → message
 type B (SIVU ON), not found → type A (EI SIVUA). The observation line stays.
-The only allowed link is `https://rk9.fi/selitys` (`RK9_EXPLAINER_URL`);
 `draftMessageForProspect` never calls `demoUrlForSegment` for `rk9`, so an
-rk9 draft is never offered a saatavilla.fi URL, and the gate rejects one.
+rk9 draft is never offered a saatavilla.fi URL. **RK9-1181 (12.12.2026):**
+the rk9 gate rejects every link (rk9.fi included) and any euro amount, and
+type B is drafted only from site audit findings after a karsinta step — see
+[`outreach-site-audit.md`](outreach-site-audit.md).
 The Saatavilla user turn is byte-identical to before.
 
 ## Tests

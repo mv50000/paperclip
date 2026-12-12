@@ -16,21 +16,34 @@ export type QualityGateReason =
   | "disallowed_link"
   | "private_email_domain"
   | "suppressed"
-  | "too_long";
+  | "too_long"
+  | "price_mentioned";
 
 // RK9-223: the body may carry at most ONE link, and only to saatavilla.fi or
 // a subdomain (segment demo tenants). Anything else (a hallucinated URL, a
 // competitor page, a bare "www.") is rejected verbatim as `disallowed_link`.
 // RK9-349: the allowed host is per template (rk9 -> rk9.fi); templates not
 // listed keep the original default so alli-audit / ololla are unchanged.
+// RK9-1181: `null` means no link at all — an rk9 first touch carries none.
 export const OUTREACH_ALLOWED_LINK_HOST_SUFFIX = "saatavilla.fi";
-const ALLOWED_LINK_HOST_SUFFIX_BY_TEMPLATE: Partial<Record<OutreachTemplateCompany, string>> = {
+const ALLOWED_LINK_HOST_SUFFIX_BY_TEMPLATE: Partial<Record<OutreachTemplateCompany, string | null>> = {
   saatavilla: "saatavilla.fi",
-  rk9: "rk9.fi",
+  rk9: null,
 };
 
-export function allowedLinkHostSuffix(company?: OutreachTemplateCompany): string {
-  return (company && ALLOWED_LINK_HOST_SUFFIX_BY_TEMPLATE[company]) || OUTREACH_ALLOWED_LINK_HOST_SUFFIX;
+export function allowedLinkHostSuffix(company?: OutreachTemplateCompany): string | null {
+  if (company && company in ALLOWED_LINK_HOST_SUFFIX_BY_TEMPLATE) return ALLOWED_LINK_HOST_SUFFIX_BY_TEMPLATE[company] ?? null;
+  return OUTREACH_ALLOWED_LINK_HOST_SUFFIX;
+}
+
+/** RK9-1181: templates whose first touch must not name a price (rk9 template v3). */
+const NO_PRICE_TEMPLATES: ReadonlySet<OutreachTemplateCompany> = new Set(["rk9"]);
+
+// A euro amount: "1 490 €", "39 €/kk", "€99", "1490 euroa", "100 eur", "50e/kk".
+const EURO_AMOUNT_RE = /\d[\d\s\u00a0\u202f.,]*\s*(?:€|euro(?:a|n|t|ja|lla|lle)?(?!\p{L})|eur(?!\p{L})|e\s*\/\s*kk\b)|€\s*\d/iu;
+
+export function containsEuroAmount(text: string): boolean {
+  return EURO_AMOUNT_RE.test(text);
 }
 const LINK_RE = /\bhttps?:\/\/[^\s<>()"']+|\bwww\.[a-z0-9-]+\.[a-z0-9.-]+[^\s<>()"']*/gi;
 
@@ -46,8 +59,9 @@ function linkHost(link: string): string | null {
   }
 }
 
-export function hasDisallowedLink(text: string, hostSuffix: string = OUTREACH_ALLOWED_LINK_HOST_SUFFIX): boolean {
+export function hasDisallowedLink(text: string, hostSuffix: string | null = OUTREACH_ALLOWED_LINK_HOST_SUFFIX): boolean {
   const links = findLinks(text);
+  if (hostSuffix === null) return links.length > 0;
   if (links.length > 1) return true;
   return links.some((l) => {
     const host = linkHost(l);
@@ -93,7 +107,8 @@ export interface QualityGateInput {
 
 /**
  * Runs the AC-mandated checks in order: missing address, placeholder text,
- * disallowed link (RK9-223), private/free e-mail domain, global suppression, word count. The first
+ * disallowed link (RK9-223), private/free e-mail domain, global suppression, word count, and for
+ * the rk9 template a euro amount (RK9-1181). The first
  * failure wins — callers store it verbatim as the message's `reject_reason`
  * so prompt iteration has a concrete signal (RK9-196 AC).
  */
@@ -104,5 +119,8 @@ export function runQualityGate(input: QualityGateInput): QualityGateVerdict {
   if (isPrivateEmailDomain(input.email)) return { ok: false, reason: "private_email_domain" };
   if (input.suppressed) return { ok: false, reason: "suppressed" };
   if (countWords(input.bodyText) > OUTREACH_DRAFT_MAX_WORDS) return { ok: false, reason: "too_long" };
+  if (input.company && NO_PRICE_TEMPLATES.has(input.company) && containsEuroAmount(input.bodyText)) {
+    return { ok: false, reason: "price_mentioned" };
+  }
   return { ok: true };
 }
