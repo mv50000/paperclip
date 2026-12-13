@@ -61,6 +61,14 @@ export interface InboundEmailEvent {
     from?: string;
     to?: string[];
     cc?: string[];
+    /**
+     * SMTP envelope recipients (SES `mail.destination`), when the provider
+     * reports them. The `To` header is sender-controlled: spam and BCC'd mail
+     * often carry a `To` that names no address of ours at all, even though the
+     * envelope proves which of our mailboxes the message was delivered to.
+     * Routing falls back to these only when no `To` address matches a route.
+     */
+    envelope_to?: string[];
     subject?: string;
     text?: string | null;
     html?: string | null;
@@ -299,7 +307,11 @@ export function createInboundRouter(
 
     let matchedRoute: typeof emailRoutes.$inferSelect | null = null;
     let matchedAddress = "";
-    for (const addr of to) {
+    // Header `To` first (it is what the sender addressed), then the envelope:
+    // a forged or BCC-style `To` must not leave mail that was genuinely
+    // delivered to one of our mailboxes without an owner.
+    const envelopeTo = Array.isArray(data.envelope_to) ? data.envelope_to : [];
+    for (const addr of [...to, ...envelopeTo]) {
       const parsed = parseAddress(addr);
       if (!parsed) continue;
       if (enforceTenantDomain && config && parsed.domain !== config.primaryDomain.toLowerCase()) {
