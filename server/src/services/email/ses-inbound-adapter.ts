@@ -186,6 +186,7 @@ export async function normalizeInbound(rawMime: Buffer, mail: SesMail): Promise<
       from: firstAddress(parsed.from) ?? mail.source ?? "",
       to: to.length > 0 ? to : (mail.destination ?? []),
       cc,
+      envelope_to: mail.destination ?? [],
       subject: parsed.subject ?? mail.commonHeaders?.subject ?? "(ei aihetta)",
       text: parsed.text ?? null,
       html: typeof parsed.html === "string" ? parsed.html : null,
