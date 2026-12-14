@@ -139,6 +139,40 @@ describe("runAgentHealthMonitor", () => {
     expect(result.risksCreated).toBe(1);
   });
 
+  it("reads heartbeat.intervalSec: a 24 h interval with 5 h of silence does not alert", async () => {
+    const db = createDbStub({
+      agents: [makeAgent({
+        id: "daily-agent",
+        name: "DailyAgent",
+        lastHeartbeatAt: new Date(Date.now() - 5 * 60 * 60 * 1000),
+        runtimeConfig: { heartbeat: { enabled: true, intervalSec: 86400 } },
+      })],
+      agentsWithRoutines: [{ agentId: "daily-agent" }],
+    });
+
+    const { riskMonitorService } = await import("../services/risk-monitors.js");
+    const result = await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
+
+    expect(mockRegistry.upsertMonitorRisk).not.toHaveBeenCalled();
+    expect(result.risksCreated).toBe(0);
+  });
+
+  it("skips agents whose heartbeat is disabled", async () => {
+    const db = createDbStub({
+      agents: [makeAgent({
+        id: "off-agent",
+        name: "OffAgent",
+        runtimeConfig: { heartbeat: { enabled: false, intervalSec: 3600 } },
+      })],
+      agentsWithRoutines: [{ agentId: "off-agent" }],
+    });
+
+    const { riskMonitorService } = await import("../services/risk-monitors.js");
+    await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
+
+    expect(mockRegistry.upsertMonitorRisk).not.toHaveBeenCalled();
+  });
+
   it("does not create or resolve monitor risks when the policy is disabled", async () => {
     mockRegistry.getPolicy.mockResolvedValue({
       enabled: false,
