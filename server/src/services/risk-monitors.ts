@@ -190,7 +190,15 @@ export function riskMonitorService(db: Db) {
           continue;
         }
 
-        const intervalSec = (agent.runtimeConfig as Record<string, unknown>)?.heartbeatIntervalSec as number ?? 3600;
+        const runtimeConfig = (agent.runtimeConfig ?? {}) as Record<string, unknown>;
+        const heartbeatConfig = (runtimeConfig.heartbeat ?? {}) as Record<string, unknown>;
+        if (heartbeatConfig.enabled === false) {
+          await resolveAndCleanup(companyId, "AGENT_SILENT", "agent", agent.id);
+          continue;
+        }
+        const configuredSec = [heartbeatConfig.intervalSec, runtimeConfig.heartbeatIntervalSec]
+          .find((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+        const intervalSec = configuredSec ?? 3600;
         const lastRun = agent.lastHeartbeatAt;
         if (!lastRun) continue;
 
