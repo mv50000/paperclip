@@ -19,6 +19,30 @@ import { riskRegistryService, computeRiskScore } from "./risk-registry.js";
 import { riskIncidentService } from "./risk-incidents.js";
 import { PLAYBOOKS } from "./risk-playbooks.js";
 import { logger } from "../middleware/logger.js";
+import { asBoolean } from "../adapters/utils.js";
+import { nextCronTick, parseCron } from "./cron.js";
+
+const AGENT_SILENT_FALLBACK_INTERVAL_SEC = 3600;
+const CRON_PERIOD_SAMPLE_TICKS = 8;
+
+/** Longest gap in seconds between consecutive firings of a cron expression, or null if it cannot be computed. */
+export function longestCronPeriodSec(expression: string | null | undefined, from: Date = new Date()): number | null {
+  if (!expression) return null;
+  try {
+    const parsed = parseCron(expression);
+    let prev = nextCronTick(parsed, from);
+    let longestMs = 0;
+    for (let i = 0; i < CRON_PERIOD_SAMPLE_TICKS && prev; i++) {
+      const next = nextCronTick(parsed, prev);
+      if (!next) break;
+      longestMs = Math.max(longestMs, next.getTime() - prev.getTime());
+      prev = next;
+    }
+    return longestMs > 0 ? longestMs / 1000 : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Model ids an agent may run on when a company's MODEL_NONCOMPLIANT policy sets
@@ -172,7 +196,11 @@ export function riskMonitorService(db: Db) {
         .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));
 
       const agentsWithRoutines = await db
-        .select({ agentId: routines.assigneeAgentId })
+        .select({
+          agentId: routines.assigneeAgentId,
+          kind: routineTriggers.kind,
+          cronExpression: routineTriggers.cronExpression,
+        })
         .from(routines)
         .innerJoin(routineTriggers, eq(routineTriggers.routineId, routines.id))
         .where(and(
@@ -180,7 +208,15 @@ export function riskMonitorService(db: Db) {
           eq(routines.status, "active"),
           eq(routineTriggers.enabled, true),
         ))
-        .then((rows) => new Set(rows.map((r) => r.agentId)));
+        .then((rows) => {
+          const byAgent = new Map<string, number>();
+          for (const r of rows) {
+            if (!r.agentId) continue;
+            const period = r.kind === "schedule" ? longestCronPeriodSec(r.cronExpression) ?? 0 : 0;
+            byAgent.set(r.agentId, Math.max(byAgent.get(r.agentId) ?? 0, period));
+          }
+          return byAgent;
+        });
 
       for (const agent of activeAgents) {
         if (agent.status === "paused") continue;
@@ -190,15 +226,18 @@ export function riskMonitorService(db: Db) {
           continue;
         }
 
+        // RK9-1219: a disabled timer does not exempt the agent; routines wake it, and
+        // lastHeartbeatAt is the liveness signal. Expected gap = max(timer, longest routine period).
         const runtimeConfig = (agent.runtimeConfig ?? {}) as Record<string, unknown>;
         const heartbeatConfig = (runtimeConfig.heartbeat ?? {}) as Record<string, unknown>;
-        if (heartbeatConfig.enabled === false) {
-          await resolveAndCleanup(companyId, "AGENT_SILENT", "agent", agent.id);
-          continue;
-        }
-        const configuredSec = [heartbeatConfig.intervalSec, runtimeConfig.heartbeatIntervalSec]
-          .find((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-        const intervalSec = configuredSec ?? 3600;
+        const positive = (v: unknown): number | null =>
+          typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+        const timerSec = asBoolean(heartbeatConfig.enabled, false) ? positive(heartbeatConfig.intervalSec) : null;
+        const routineSec = positive(agentsWithRoutines.get(agent.id));
+        const derivedSec = Math.max(timerSec ?? 0, routineSec ?? 0);
+        const intervalSec = derivedSec > 0
+          ? derivedSec
+          : positive(runtimeConfig.heartbeatIntervalSec) ?? AGENT_SILENT_FALLBACK_INTERVAL_SEC;
         const lastRun = agent.lastHeartbeatAt;
         if (!lastRun) continue;
 
