@@ -157,20 +157,71 @@ describe("runAgentHealthMonitor", () => {
     expect(result.risksCreated).toBe(0);
   });
 
-  it("skips agents whose heartbeat is disabled", async () => {
-    const db = createDbStub({
-      agents: [makeAgent({
-        id: "off-agent",
-        name: "OffAgent",
-        runtimeConfig: { heartbeat: { enabled: false, intervalSec: 3600 } },
-      })],
-      agentsWithRoutines: [{ agentId: "off-agent" }],
-    });
+  const H = 60 * 60 * 1000;
+  const dailyRoutine = [{ agentId: "r-agent", kind: "schedule", cronExpression: "0 6 * * *" }];
+  const routineAgent = (silenceMs: number, runtimeConfig: Record<string, unknown>) =>
+    makeAgent({ id: "r-agent", name: "RoutineAgent", lastHeartbeatAt: new Date(Date.now() - silenceMs), runtimeConfig });
 
+  it("timer off + daily routine + 5 h of silence: no alert", async () => {
+    const db = createDbStub({
+      agents: [routineAgent(5 * H, { heartbeat: { enabled: false, intervalSec: 3600 } })],
+      agentsWithRoutines: dailyRoutine,
+    });
     const { riskMonitorService } = await import("../services/risk-monitors.js");
     await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
-
     expect(mockRegistry.upsertMonitorRisk).not.toHaveBeenCalled();
+  });
+
+  it("timer off + daily routine + 4 days of silence: alert with the cron period as expected interval", async () => {
+    const db = createDbStub({
+      agents: [routineAgent(96 * H, { heartbeat: { enabled: false } })],
+      agentsWithRoutines: dailyRoutine,
+    });
+    const { riskMonitorService } = await import("../services/risk-monitors.js");
+    await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
+    expect(mockRegistry.upsertMonitorRisk).toHaveBeenCalledWith(
+      "company-1", "AGENT_SILENT", "agent", "r-agent",
+      expect.objectContaining({ expectedIntervalSec: 86400 }),
+      expect.any(Object),
+    );
+  });
+
+  it("enabled timer interval beats a shorter routine period", async () => {
+    const db = createDbStub({
+      agents: [routineAgent(5 * H, { heartbeat: { enabled: true, intervalSec: 7 * 86400 } })],
+      agentsWithRoutines: [{ agentId: "r-agent", kind: "schedule", cronExpression: "*/30 * * * *" }],
+    });
+    const { riskMonitorService } = await import("../services/risk-monitors.js");
+    await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
+    expect(mockRegistry.upsertMonitorRisk).not.toHaveBeenCalled();
+  });
+
+  it("a disabled timer's intervalSec is ignored (longer routine period wins)", async () => {
+    const db = createDbStub({
+      agents: [routineAgent(240 * H, { heartbeat: { enabled: false, intervalSec: 99 * 86400 } })],
+      agentsWithRoutines: dailyRoutine,
+    });
+    const { riskMonitorService } = await import("../services/risk-monitors.js");
+    await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
+    expect(mockRegistry.upsertMonitorRisk).toHaveBeenCalledWith(
+      "company-1", "AGENT_SILENT", "agent", "r-agent",
+      expect.objectContaining({ expectedIntervalSec: 86400 }),
+      expect.any(Object),
+    );
+  });
+
+  it("falls back to 3600 s when the routine has only a webhook trigger and no timer", async () => {
+    const db = createDbStub({
+      agents: [routineAgent(5 * H, { heartbeat: { enabled: false } })],
+      agentsWithRoutines: [{ agentId: "r-agent", kind: "webhook", cronExpression: null }],
+    });
+    const { riskMonitorService } = await import("../services/risk-monitors.js");
+    await riskMonitorService(db as any).runAgentHealthMonitor("company-1");
+    expect(mockRegistry.upsertMonitorRisk).toHaveBeenCalledWith(
+      "company-1", "AGENT_SILENT", "agent", "r-agent",
+      expect.objectContaining({ expectedIntervalSec: 3600 }),
+      expect.any(Object),
+    );
   });
 
   it("does not create or resolve monitor risks when the policy is disabled", async () => {
