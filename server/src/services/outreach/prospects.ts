@@ -21,8 +21,14 @@ export function withoutAuditKey(enrichment: Record<string, unknown>): Record<str
   return rest;
 }
 
-/** The stored audit as a one-key jsonb object, or `{}` when there is none. */
-const STORED_AUDIT_JSONB = sql`(CASE WHEN ${outreachProspects.enrichment} ? 'audit' THEN jsonb_build_object('audit', ${outreachProspects.enrichment}->'audit') ELSE '{}'::jsonb END)`;
+/**
+ * The stored audit as a one-key jsonb object, or `{}` when there is none.
+ * Built per call, not at module load: tests that mock `@paperclipai/db`
+ * without `outreachProspects` still import this module.
+ */
+function storedAuditJsonb() {
+  return sql`(CASE WHEN ${outreachProspects.enrichment} ? 'audit' THEN jsonb_build_object('audit', ${outreachProspects.enrichment}->'audit') ELSE '{}'::jsonb END)`;
+}
 
 export async function listProspects(
   db: Db,
@@ -175,7 +181,7 @@ export async function updateProspect(
         // RK9-1184: a PATCH replaces the enrichment object, but the stored
         // audit always survives it (and an incoming `audit` key is dropped).
         ...(enrichment !== undefined
-          ? { enrichment: sql`${JSON.stringify(withoutAuditKey(enrichment))}::jsonb || ${STORED_AUDIT_JSONB}` }
+          ? { enrichment: sql`${JSON.stringify(withoutAuditKey(enrichment))}::jsonb || ${storedAuditJsonb()}` }
           : {}),
         updatedAt: new Date(),
       })
