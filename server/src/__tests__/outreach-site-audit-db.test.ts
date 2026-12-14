@@ -7,6 +7,7 @@ import { eq } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { draftMessageForProspect } from "../services/outreach/draft.js";
 import { saveProspectAudit } from "../services/outreach/site-audit.js";
+import { createProspect, mergeProspectEnrichment, updateProspect } from "../services/outreach/prospects.js";
 import { okResolver } from "./helpers/recipient-domain-resolver.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -129,6 +130,7 @@ describeEmbeddedPostgres("outreach site audit (real DB, RK9-1181)", () => {
   it("drafts a qualified type B prospect from its sales findings only", async () => {
     const { companyId, prospect, sequence } = await seed({ website });
     await saveProspectAudit(db, companyId, prospect.id, {
+      url: "https://acme-oy.fi/",
       findings: [
         { id: "trust_stale_copyright", evidence: "Sivun alareunassa lukee © 2019." },
         { id: "speed_slow_mobile", evidence: "Suorituskykypiste 12/100" },
@@ -146,7 +148,10 @@ describeEmbeddedPostgres("outreach site audit (real DB, RK9-1181)", () => {
     draftBody = `Sivunne alareunassa lukee yhä © 2019. Uusi sivu maksaa alkaen 1 490 € (alv 0 %). Kiinnostaako?\n\n${SIGNATURE}`;
     try {
       const { companyId, prospect, sequence } = await seed({ website });
-      await saveProspectAudit(db, companyId, prospect.id, { findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }] });
+      await saveProspectAudit(db, companyId, prospect.id, {
+        url: "https://acme-oy.fi/",
+        findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }],
+      });
       const outcome = await draftMessageForProspect(db, companyId, "rk9", prospect.id, sequence.id, okResolver);
       expect(outcome).toMatchObject({ ok: true, gate: "rejected" });
       const [message] = await db.select().from(outreachMessages);
@@ -155,6 +160,80 @@ describeEmbeddedPostgres("outreach site audit (real DB, RK9-1181)", () => {
     } finally {
       draftBody = `Sivunne alareunassa lukee yhä © 2019. Teen pienyritysten sivuja ja korjaan tällaisia. Lähetänkö lyhyen listan siitä, mitä muuttaisin sivussanne? Ei maksa mitään.\n\n${SIGNATURE}`;
     }
+  });
+
+  it("skips a type B prospect whose audit is for another site or too old (RK9-1184)", async () => {
+    const moved = await seed({ website });
+    await saveProspectAudit(db, moved.companyId, moved.prospect.id, {
+      url: "https://vanha-acme.fi/",
+      findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }],
+    });
+    expect(await draftMessageForProspect(db, moved.companyId, "rk9", moved.prospect.id, moved.sequence.id, okResolver)).toEqual({
+      ok: false,
+      reason: "audit_site_mismatch",
+      costUsd: 0,
+    });
+    const old = await seed({ website });
+    await saveProspectAudit(db, old.companyId, old.prospect.id, {
+      url: "https://www.acme-oy.fi/",
+      auditedAt: new Date(Date.now() - 61 * 24 * 3600 * 1000),
+      findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }],
+    });
+    expect(await draftMessageForProspect(db, old.companyId, "rk9", old.prospect.id, old.sequence.id, okResolver)).toEqual({
+      ok: false,
+      reason: "audit_stale",
+      costUsd: 0,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a PATCH keeps the stored audit and cannot write one (RK9-1184)", async () => {
+    const { companyId, prospect } = await seed({ website });
+    await saveProspectAudit(db, companyId, prospect.id, {
+      url: "https://acme-oy.fi/",
+      findings: [{ id: "trust_stale_copyright", severity: "medium", evidence: "© 2019" }],
+    });
+    const forged = { findings: [{ id: "contact_no_phone", evidence: "keksitty" }], auditedAt: new Date().toISOString() };
+    const result = await updateProspect(db, companyId, prospect.id, { enrichment: { region: "Pirkanmaa", audit: forged } });
+    expect(result.ok).toBe(true);
+    const enrichment = (result.ok ? result.prospect.enrichment : {}) as Record<string, any>;
+    expect(enrichment.region).toBe("Pirkanmaa");
+    expect(enrichment.website).toBeUndefined();
+    expect(enrichment.audit.findings).toEqual([{ id: "trust_stale_copyright", category: null, severity: "medium", evidence: "© 2019" }]);
+
+    // No stored audit: a PATCH cannot create one either.
+    const bare = await seed({ website });
+    const r2 = await updateProspect(db, bare.companyId, bare.prospect.id, { enrichment: { website, audit: forged } });
+    expect(r2.ok && (r2.prospect.enrichment as Record<string, unknown>).audit).toBeUndefined();
+  });
+
+  it("an import cannot carry an audit (RK9-1184)", async () => {
+    const { companyId } = await seed({});
+    const created = await createProspect(db, companyId, {
+      orgName: "Forged Oy",
+      email: "info@forged-oy.fi",
+      source: "manual",
+      legalBasis: "b2b_legitimate_interest",
+      enrichment: { website, audit: { findings: [{ id: "contact_no_phone", evidence: "x" }] } },
+    });
+    expect(created.ok).toBe(true);
+    const enrichment = (created.ok ? created.prospect.enrichment : {}) as Record<string, unknown>;
+    expect(enrichment.website).toEqual(website);
+    expect(enrichment.audit).toBeUndefined();
+  });
+
+  it("an enrichment merge does not drop an audit saved after it was read (RK9-1184)", async () => {
+    const { companyId, prospect } = await seed({ region: "Kanta-Häme" });
+    // The enrich run read the row before the audit landed; its write merges only `website`.
+    await saveProspectAudit(db, companyId, prospect.id, { url: "https://acme-oy.fi/", findings: [] });
+    const merged = await mergeProspectEnrichment(db, companyId, prospect.id, { website, audit: "forged" });
+    expect(merged.ok).toBe(true);
+    const enrichment = (merged.ok ? merged.prospect.enrichment : {}) as Record<string, any>;
+    expect(enrichment.website).toEqual(website);
+    expect(enrichment.region).toBe("Kanta-Häme");
+    expect(enrichment.audit.url).toBe("https://acme-oy.fi/");
+    const other = await seed({});
+    expect(await mergeProspectEnrichment(db, other.companyId, prospect.id, { website })).toEqual({ ok: false, reason: "not_found" });
   });
 
   it("types A and C still draft without an audit", async () => {

@@ -326,6 +326,19 @@ describe("outreach routes", { sequential: true }, () => {
     expect(mockOutreach.saveProspectAudit).not.toHaveBeenCalled();
   });
 
+  // RK9-1184: the findings reach the drafting prompt, so only the board writes them.
+  it("audit PUT is board only: an agent key of the same company gets 403", async () => {
+    const app = await createApp({ type: "agent", agentId: "agent-1", companyId: "company-1", source: "agent_key" });
+    const res = await requestApp(app, (base) =>
+      request(base)
+        .put("/api/companies/company-1/outreach/prospects/11111111-1111-1111-1111-111111111111/audit")
+        .send({ url: "https://acme.fi/", findings: [{ id: "contact_no_phone", evidence: "keksitty" }] }),
+    );
+    expect(res.status).toBe(403);
+    expect(mockOutreach.saveProspectAudit).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
   it("prospect PATCH maps the service's invalid_transition to 409", async () => {
     mockOutreach.updateProspect.mockResolvedValueOnce({ ok: false, reason: "invalid_transition" });
     const app = await createApp();

@@ -22,47 +22,73 @@ todennettuihin löydöksiin, ja hinta on poistettu ensiviestistä.
    ```
 
    Komento valitsee prospektit, joilla on osoite ja verkkosivu mutta ei vielä
-   auditia. `--retry-failed` ottaa mukaan myös epäonnistuneet auditit, ja
-   `--force` auditoi kaikki uudelleen. Komento ajaa `node <script> <url>`
+   käyttökelpoista auditia. Yli 60 päivää vanha auditti ja auditti, joka on
+   tehty toiselle hostille kuin nykyinen sivu, lasketaan puuttuvaksi
+   (RK9-1184). `--retry-failed` ottaa mukaan myös epäonnistuneet auditit,
+   paitsi uudelleenohjauksen toiseen hostiin, koska se toistuisi samana.
+   `--force` auditoi kaikki uudelleen.
+
+   Komento vaatii board-tunnuksen (RK9-1184). Jos `PAPERCLIP_API_KEY`
+   (agenttiavain) on asetettu, CLI käyttää sitä ja tallennus saa 403:n. Aja
+   komento ilman sitä (`env -u PAPERCLIP_API_KEY npx paperclipai outreach
+   audit …`), jolloin CLI käyttää tallennettua board-kirjautumista. Komento ajaa `node <script> <url>`
    ilman shelliä, yksi kerrallaan, omassa prosessiryhmässään. Aikakatkaisu
    tappaa koko ryhmän, joten node tai flock ei jää pitämään lukkoa. (Skriptin
    itse irrottama Chrome voi jäädä.) `--lock-file` käärii ajon flock(1):iin,
    joten auditti jakaa saman yksi-Lighthouse-kerrallaan-lukon kuin
    `rk9-suggest.py`. flock odottaa lukkoa enintään `--timeout`, ja ajo saa
-   toisen `--timeout` (oletus 600 s). Jos sivu ohjautuu toiseen hostiin
+   toisen `--timeout` (oletus 600 s). Ctrl-C tai SIGTERM tappaa ryhmän
+   ennen kuin komento poistuu, koska irrotettu ryhmä ei saa päätteen
+   signaalia. Jos sivu ohjautuu toiseen hostiin
    (esimerkiksi parkkisivu tai Facebook), tulos tallentuu epäonnistuneena,
    koska löydökset koskisivat toista sivua. Palvelimen hylkäämä tallennus
    kirjautuu tulosteeseen (`saveError`), eikä se pysäytä erää.
 2. **Tallennus**: `PUT /api/companies/:companyId/outreach/prospects/:prospectId/audit`
-   (`saveOutreachProspectAuditSchema`). Skriptin tuloste on ulkoista syötettä,
+   (`saveOutreachProspectAuditSchema`), vain board (RK9-1184). Skriptin
+   tuloste on ulkoista syötettä,
    joten validaattori rajaa kentät (id snake_case, evidence ≤ 1000 merkkiä,
    ≤ 100 löydöstä, url vain http(s)) ja pudottaa tuntemattomat avaimet.
    Palvelu kirjoittaa tuloksen `enrichment.audit`-avaimeen yhdellä
    jsonb-merge-päivityksellä (`coalesce(enrichment,'{}') || {audit}`), joten
-   auditti ei hävitä rinnakkaista kirjoitusta muihin avaimiin. Toiseen
-   suuntaan tämä ei päde: enrich.ts kirjoittaa koko lukemansa olion takaisin,
-   joten rinnakkainen enrich-ajo voi pudottaa auditin. Silloin tulos on
-   `audit_missing`, eli prospekti ohitetaan. Epäonnistunut
+   auditti ei hävitä rinnakkaista kirjoitusta muihin avaimiin. RK9-1184:
+   myös toiseen suuntaan. enrich.ts kirjoittaa vain `website`-avaimen
+   jsonb-mergellä (`mergeProspectEnrichment`). Prospektin PATCH korvaa
+   `enrichment`-olion mutta säilyttää tallennetun auditin, ja PATCH tai
+   import ei voi kirjoittaa `audit`-avainta lainkaan. Agenttiavain ei siis
+   voi väärentää löydöksiä. Epäonnistunut
    ajo tallentuu `error`-kentällä, eikä se koskaan läpäise karsintaa.
    Aktiviteettiloki: `outreach.prospect.audited` (löydösten määrä, verdict).
 3. **Karsinta** (`site-audit.ts` `qualifyAuditFindings`): tyypin B luonnos
    syntyy vain, jos myyntilöydöksiä on vähintään 2 tai vähintään 1 vahva.
+   RK9-1184: severity `low` -löydös ei laske eikä näy mallille (skripti
+   antaa sen vuosiluvulle © edellisvuotta edeltävä ja 13–24 kk vanhalle
+   uutiselle). Auditti ei kelpaa, jos se on yli 60 päivää vanha
+   (`audit_stale`) tai sen `url` on eri host kuin sivu, jonka luonnos
+   nimeää (`audit_site_mismatch`, `www.` ei erota).
    `draftMessageForProspect` laskee verdictin uudelleen tallennetuista
    löydöksistä ennen Claude-kutsua. Tallennettu `qualification` on vain
    näyttöä varten. Ohitettu prospekti ei maksa mitään eikä luo viestiriviä.
    Syy näkyy kahdessa paikassa: `enrichment.audit.qualification.reason` ja
    draft-erän `failed[].reason` (`audit_missing`, `audit_failed`,
-   `audit_insufficient_findings`). Tyypit A (ei sivua) ja C (vanha PHP)
+   `audit_stale`, `audit_site_mismatch`, `audit_insufficient_findings`). Tyypit A (ei sivua) ja C (vanha PHP)
    eivät vaadi auditia.
 4. **Käyttäjäviesti** (`buildRk9UserMessage`): tyypille B löydöslista, jossa
-   on vain myyntilöydökset, omistajan kielen otsikko ja evidence ilman
-   URL-osoitteita. Ilman löydöksiä viesti käskee olemaan kirjoittamatta
+   on vain myyntilöydökset. RK9-1184: rivi on kiinteä omistajan kielen lause
+   ja sen perässä vain evidencestä kapeilla regexeillä poimitut arvot
+   (vuosiluku, päivämäärä, linkkien määrä, lyhyt pelkistä sanoista koostuva
+   sivun otsikko, `findingDetail`). Evidence-tekstiä itseään malli ei näe,
+   koska se lainaa prospektin omaa sivua (otsikko, linkkipolut,
+   uudelleenohjauksen kohde). Ilman löydöksiä viesti käskee olemaan kirjoittamatta
    havaintoa. Etusivun ote on mukana vain toimialan ymmärtämiseen.
 5. **Laatuportti**: rk9-luonnos hylätään syyllä `price_mentioned`, jos siinä
    on euromäärä missä tahansa yleisessä muodossa ("990 eurosta", "1490e",
    "EUR 1490", "39 e/kk"). Syy on `disallowed_link`, jos luonnoksessa on mikä
    tahansa linkki (myös rk9.fi) tai paljas domain ("acme.fi"). rk9:llä
-   otsikko tarkistetaan samoin kuin runko. Saatavillan ja muiden pohjien
+   otsikko tarkistetaan samoin kuin runko. RK9-1184: paljas "e" lasketaan
+   euroksi vain heti numeron jälkeen ("1 e-lomake" ja "9–17, ke" eivät ole
+   hintoja), "1490,-" ja "tonni" lasketaan. Domain-tunnistus kattaa myös
+   .ax, .de, .co.uk ja ei-ASCII-nimet, mutta ei "Tervehdys.Se"- eikä
+   "jne.se"-tyyppisiä välilyönnin unohduksia. Saatavillan ja muiden pohjien
    portti ei muuttunut.
 
 `trust_https_broken`, joka johtui pelkästä aikakatkaisusta, ei lasketa eikä

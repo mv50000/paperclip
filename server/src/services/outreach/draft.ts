@@ -466,9 +466,10 @@ export async function draftMessageForProspect(
   const phpVersion = typeof enrichment?.php?.version === "string" ? enrichment.php.version : null;
   if (company === "rk9" && rk9MessageType(websiteUrl, phpVersion) === "B") {
     // RK9-1181 karsinta: a type B draft needs audit findings (>= 2 sales
-    // findings or 1 strong). Checked before the Claude call, so a skipped
+    // findings or 1 strong; RK9-1184: low severity does not count). Checked before the Claude call, so a skipped
     // prospect costs nothing and creates no message row.
-    const stored = readStoredAudit(prospect.enrichment);
+    // RK9-1184: the audit must also be fresh and about the site the draft names.
+    const stored = readStoredAudit(prospect.enrichment, { siteUrl: websiteUrl });
     if (!stored.qualification.qualified) {
       logger.info(
         { prospectId, reason: stored.qualification.reason, salesFindingIds: stored.qualification.salesFindingIds },

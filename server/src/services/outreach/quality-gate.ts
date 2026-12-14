@@ -41,17 +41,33 @@ const NO_PRICE_TEMPLATES: ReadonlySet<OutreachTemplateCompany> = new Set(["rk9"]
 
 // A euro amount in any common Finnish form: "1 490 €", "39 €/kk", "39 e/kk",
 // "€99", "EUR 1490", "1490e", "1490 euroa", "990 eurosta", "1500-euroinen",
-// "1,5 k€". `euro(?!op)` keeps "2025 Euroopan" out; a bare "e" counts only when
-// no letter or digit follows it ("2 esimerkkiä" is not a price).
+// "1,5 k€". `euro(?!op)` keeps "2025 Euroopan" out.
+// RK9-1184: a bare "e" counts only right after a digit (one space allowed)
+// and when no letter, digit or hyphen follows it, so "1 e-lomake" and
+// "ma–pe 9–17, ke 9–19" are not prices; "k" is a prefix only for € and euro.
+// Also caught: "1490,-" and "tonni" ("parin tonnin hintaan").
 const EURO_AMOUNT_RE =
-  /\d[\d\s\u00a0\u202f.,]*(?:-\s*)?(?:k\s*)?(?:€|euro(?!op)\p{L}*|eur(?!\p{L})|e(?![\p{L}\d]))|(?:€|\beur)\s*\d/iu;
+  /\d[\d\s\u00a0\u202f.,]*(?:-\s*)?(?:k\s*)?(?:€|euro(?!op)\p{L}*|eur(?!\p{L}))|(?:€|\beur)\s*\d|\d[\s\u00a0]?e(?![\p{L}\d-])|\d\s*,-(?!\d)|(?<![\p{L}])tonn[ie]\p{L}*/iu;
 
 // RK9-1181: a bare domain ("acme.fi", "acme.fi/yhteystiedot") is a link too in
 // an rk9 first touch; LINK_RE only sees http(s):// and www.
-const BARE_DOMAIN_RE = /\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:fi|com|net|org|eu|io|se|info|biz|app|site|online)\b/i;
+// RK9-1184: also .ax, .de, .co.uk and neighbours, and non-ASCII labels
+// ("köökki.fi"). Not a domain: a capitalised
+// "TLD" after a missing space ("Tervehdys.Se on") and an abbreviation
+// ("jne.se", "esim.fi").
+const BARE_DOMAIN_RE =
+  /(?<![\p{L}\d-])([\p{L}\d][\p{L}\d-]*)((?:\.[\p{L}\d-]+)*)\.(fi|ax|se|ee|dk|de|uk|eu|com|net|org|io|info|biz|app|site|online|shop|store|nu)(?![\p{L}\d-])/giu;
+const NOT_A_DOMAIN_LABEL = new Set(["jne", "esim", "ym", "yms", "mm", "ns", "ks", "tms", "vrt", "ts", "nk", "em", "mrd", "milj", "kpl"]);
 
 export function containsBareDomain(text: string): boolean {
-  return BARE_DOMAIN_RE.test(text);
+  for (const m of text.matchAll(BARE_DOMAIN_RE)) {
+    const [, first, middle, tld] = m;
+    // "Se", "Fi": a sentence that lost its space, not a domain. "FI" and "fi" count.
+    if (tld !== tld.toLowerCase() && tld !== tld.toUpperCase()) continue;
+    if (!middle && NOT_A_DOMAIN_LABEL.has(first.toLowerCase())) continue;
+    return true;
+  }
+  return false;
 }
 
 export function containsEuroAmount(text: string): boolean {

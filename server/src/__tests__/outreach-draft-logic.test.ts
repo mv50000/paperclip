@@ -209,7 +209,7 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
   });
 
   // RK9-1181: type B is grounded on site audit findings, the snippet is context only
-  it("rk9 type B lists only the sales findings, with URLs removed, and the snippet as context", () => {
+  it("rk9 type B lists only the sales findings, as fixed sentences, and the snippet as context", () => {
     const msg = buildDraftUserMessage({
       company: "rk9",
       orgName: "Acme Oy",
@@ -225,7 +225,7 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     expect(msg).toContain("Verkkosivu löytyi: https://www.acme.fi/. → Kirjoita viestityyppi B (SIVU ON).");
     expect(msg).toContain("Sivuauditin todennetut löydökset");
     expect(msg).toContain("© 2019");
-    expect(msg).toContain("ei ohjaudu https-osoitteeseen");
+    expect(msg).toContain("eikä se ohjaudu https-osoitteeseen");
     expect(msg).not.toContain("http://acme.fi");
     expect(msg).not.toMatch(/suorituskyky|LCP|kontrasti/);
     expect(msg).toContain("VAIN toimialan ymmärtämiseen");
