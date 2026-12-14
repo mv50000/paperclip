@@ -232,11 +232,14 @@ export function outreachRoutes(db: Db) {
   // RK9-1181: stores one site audit result (run outside the server by
   // `paperclipai outreach audit`) as `enrichment.audit`. The draft step
   // re-derives the karsinta verdict from the stored findings.
+  // RK9-1184: board only. The findings reach the drafting prompt, so an agent
+  // key must not be able to write them (PATCH/import drop `audit` too).
   router.put(
     "/companies/:companyId/outreach/prospects/:prospectId/audit",
     validate(saveOutreachProspectAuditSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
+      assertBoard(req);
       assertCompanyAccess(req, companyId);
       const id = pathId(req.params.prospectId);
       const saved = await saveProspectAudit(db, companyId, id, req.body);

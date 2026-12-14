@@ -6,12 +6,12 @@
 
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachProspects } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { findOutreachSuppressed } from "./suppressions.js";
-import { getProspect, updateProspect } from "./prospects.js";
+import { getProspect, mergeProspectEnrichment } from "./prospects.js";
 import { isPrivateEmailDomain } from "./quality-gate.js";
 import { isPlaceholderEmailDomain } from "./recipient-domain.js";
 
@@ -100,27 +100,25 @@ export type EnrichResult =
  * RK9-368: records a failed attempt as `enrichment.website = { attemptedAt,
  * error }` (no snippet) so the `unenriched` filter skips the row instead of
  * re-selecting it on every run. Never clobbers a snippet from an earlier
- * successful scrape. Best-effort: a write failure must not mask the outcome.
+ * successful scrape: the check is in the UPDATE's WHERE, so it also holds
+ * against a concurrent run. Best-effort: a write failure must not mask the outcome.
  */
 async function recordFailedAttempt(
   db: Db,
   companyId: string,
-  prospect: typeof outreachProspects.$inferSelect,
+  prospectId: string,
   error: "scrape_failed" | "duplicate_email",
 ): Promise<void> {
-  const existing = (prospect.enrichment as Record<string, unknown>)?.website as
-    | { snippet?: unknown }
-    | undefined;
-  if (existing && typeof existing.snippet === "string") return;
   try {
-    await updateProspect(db, companyId, prospect.id, {
-      enrichment: {
-        ...(prospect.enrichment as Record<string, unknown>),
-        website: { attemptedAt: new Date().toISOString(), error },
-      },
-    });
+    await mergeProspectEnrichment(
+      db,
+      companyId,
+      prospectId,
+      { website: { attemptedAt: new Date().toISOString(), error } },
+      { onlyIf: sql`NOT coalesce((${outreachProspects.enrichment}->'website') ? 'snippet', false)` },
+    );
   } catch (err) {
-    logger.warn({ err, prospectId: prospect.id }, "outreach enrichment: could not record failed attempt");
+    logger.warn({ err, prospectId }, "outreach enrichment: could not record failed attempt");
   }
 }
 
@@ -141,15 +139,14 @@ export async function enrichProspectFromWebsite(
 
   const scraped = await runFirecrawlScrape(prospect.sourceUrl);
   if (!scraped) {
-    await recordFailedAttempt(db, companyId, prospect, "scrape_failed");
+    await recordFailedAttempt(db, companyId, prospectId, "scrape_failed");
     return { ok: false, reason: "scrape_failed" };
   }
 
   const snippet = buildEnrichmentSnippet(scraped.markdown);
-  const enrichment = {
-    ...(prospect.enrichment as Record<string, unknown>),
-    website: { snippet, url: prospect.sourceUrl, scrapedAt: new Date().toISOString() },
-  };
+  // RK9-1184: only the `website` key is written (jsonb merge), so a
+  // concurrent audit save or another enrichment key is never dropped.
+  const keys = { website: { snippet, url: prospect.sourceUrl, scrapedAt: new Date().toISOString() } };
 
   let discoveredEmail: string | null = null;
   if (!prospect.email) {
@@ -159,16 +156,15 @@ export async function enrichProspectFromWebsite(
     }
   }
 
-  const result = await updateProspect(db, companyId, prospectId, {
-    enrichment,
+  const result = await mergeProspectEnrichment(db, companyId, prospectId, keys, {
     ...(discoveredEmail ? { email: discoveredEmail } : {}),
   });
   if (!result.ok) {
     if (result.reason === "duplicate_email") {
       // Keep the scraped snippet: store enrichment without the clashing
       // address, so the row counts as enriched and retries do not repeat.
-      const saved = await updateProspect(db, companyId, prospectId, { enrichment });
-      if (!saved.ok) await recordFailedAttempt(db, companyId, prospect, "duplicate_email");
+      const saved = await mergeProspectEnrichment(db, companyId, prospectId, keys);
+      if (!saved.ok) await recordFailedAttempt(db, companyId, prospectId, "duplicate_email");
       return { ok: false, reason: "duplicate_email" };
     }
     return { ok: false, reason: "not_found" };

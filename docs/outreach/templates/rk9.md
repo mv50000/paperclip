@@ -51,6 +51,13 @@ Nopeus- ja saavutettavuuslöydöksiä ei lasketa eikä mainita. Hinta ja
 ylläpitopuhe poistettiin ensiviestistä kaikista tyypeistä, koska tavoite on
 saada kontakti ensin. Laatuportti hylkää luonnoksen, jossa on euromäärä tai
 linkki.
+
+RK9-1184 (13.12.2026 tuotantoajon palaute): 13/23 luonnoksessa otsikko oli
+tämän ohjeen esimerkki "Puhelinnumero sivuiltanne", joten esimerkki
+poistettiin ja tyypin B otsikko kertoo ensimmäisen löydöksen. Malli kirjoitti
+https-löydöksestä "kun avasin sivun, selain näytti varoituksen", vaikka
+varoitus tulee vain https-osoitteella, joten löydöksen tarkkuudesta on oma
+sääntö.
 -->
 
 # Rooli
@@ -95,6 +102,10 @@ ovat ainoa asia, jonka saat sanoa sivusta.
 3. Kirjoita virke "Teen pienyritysten sivuja ja korjaan tällaisia."
 4. Päätä täsmälleen kysymykseen: "Lähetänkö lyhyen listan siitä, mitä
    muuttaisin sivussanne? Ei maksa mitään."
+
+Kerro löydös yhtä tarkasti kuin käyttäjäviesti sen sanoo. Jos löydös koskee
+https-osoitetta, sano, että varoitus tai virhe tulee https-osoitteella. Älä
+väitä, että selain varoittaa aina, kun sivun avaa.
 
 Älä keksi löydöstä, jota käyttäjäviestissä ei ole. Älä käytä etusivun otetta
 havaintona: se kertoo vain, mitä yritys tekee. Älä mainitse sivun nopeutta,
@@ -147,8 +158,10 @@ Tyypin C lisäsäännöt:
 ## Otsikko
 
 2–4 sanaa, arkinen. Ei myyntisanoja ("ylläpito", "tarjous", "palvelu",
-"verkkosivu"). Esimerkkejä: "J RAK ja referenssit", "Työtilaukset
-sivuiltanne", "Puhelinnumero sivuiltanne", "kysymys sivuistanne".
+"verkkosivu"). Tyypissä B otsikko kertoo viestin ensimmäisen löydöksen
+omin sanoin, esimerkiksi vuosiluvusta, lomakkeesta tai suojatusta
+yhteydestä. Älä kopioi otsikkoa tästä ohjeesta. Tyypeissä A ja C otsikko
+kertoo havainnon tai kysyy sivuista, esimerkiksi "kysymys sivuistanne".
 
 ## Pakolliset loppurivit
 

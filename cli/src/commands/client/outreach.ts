@@ -119,24 +119,50 @@ export function auditTargetUrl(prospect: OutreachProspect): string | null {
   return httpUrl(website?.url) ?? httpUrl(prospect.sourceUrl);
 }
 
+/** RK9-1184: same limit as the server's karsinta (site-audit.ts RK9_AUDIT_MAX_AGE_DAYS). */
+export const AUDIT_MAX_AGE_DAYS = 60;
+
+/** Error prefix of an audit whose site redirected to another host; a retry would only repeat it. */
+const REDIRECT_ERROR_PREFIX = "site redirected to another host";
+
 /**
  * Prospects worth auditing: they have an address (a draft is possible) and a
- * website, and no stored audit yet unless `force`. `retryFailed` also takes
- * prospects whose stored audit failed. First `limit` in list order.
+ * website, and no usable audit yet unless `force`. RK9-1184: an audit older
+ * than AUDIT_MAX_AGE_DAYS, or one made for another host than the current
+ * target, counts as missing (the server no longer accepts it either).
+ * `retryFailed` also takes prospects whose stored audit failed, except a
+ * redirect to another host: that result would only repeat (`force` re-runs
+ * it). First `limit` in list order.
  */
 export function selectAuditCandidates(
   prospects: OutreachProspect[],
-  opts: { force?: boolean; retryFailed?: boolean; limit: number },
+  opts: { force?: boolean; retryFailed?: boolean; limit: number; now?: Date },
 ): Array<{ prospect: OutreachProspect; url: string }> {
   const out: Array<{ prospect: OutreachProspect; url: string }> = [];
+  const now = (opts.now ?? new Date()).getTime();
   for (const prospect of prospects) {
     if (out.length >= opts.limit) break;
     if (!prospect.email) continue;
-    const audit = prospect.enrichment && "audit" in prospect.enrichment ? (prospect.enrichment.audit as { error?: unknown } | null) : undefined;
-    const failed = !!audit && typeof audit === "object" && typeof audit.error === "string" && audit.error.length > 0;
-    if (audit !== undefined && !opts.force && !(opts.retryFailed && failed)) continue;
     const url = auditTargetUrl(prospect);
-    if (url) out.push({ prospect, url });
+    if (!url) continue;
+    const audit = prospect.enrichment && "audit" in prospect.enrichment ? (prospect.enrichment.audit as Record<string, unknown> | null) : undefined;
+    if (audit === undefined || opts.force || !audit || typeof audit !== "object") {
+      out.push({ prospect, url });
+      continue;
+    }
+    const error = typeof audit.error === "string" && audit.error.length > 0 ? audit.error : null;
+    const auditedAt = typeof audit.auditedAt === "string" ? Date.parse(audit.auditedAt) : Number.NaN;
+    const stale = !Number.isFinite(auditedAt) || now - auditedAt > AUDIT_MAX_AGE_DAYS * 24 * 3600 * 1000;
+    if (stale) {
+      out.push({ prospect, url });
+      continue;
+    }
+    if (error) {
+      if (opts.retryFailed && !error.startsWith(REDIRECT_ERROR_PREFIX)) out.push({ prospect, url });
+      continue;
+    }
+    const auditUrl = typeof audit.url === "string" ? audit.url : null;
+    if (!auditUrl || hostOf(auditUrl) !== hostOf(url)) out.push({ prospect, url });
   }
   return out;
 }
@@ -153,6 +179,18 @@ function sliceCodePoints(text: string, max: number): string {
 /** "www.acme.fi" and "acme.fi" are the same site. */
 function siteHost(url: string): string {
   return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+}
+
+/** siteHost for any string; null when it is not an http(s) URL. No length cap, unlike httpUrl. */
+function hostOf(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return siteHost(url.toString());
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -192,12 +230,15 @@ export function mapSiteAuditOutput(raw: unknown, targetUrl?: string): SaveOutrea
       : undefined;
   const finalUrl = httpUrl(out.meta?.finalUrl);
   const url = finalUrl ?? httpUrl(out.url);
-  if (targetUrl && finalUrl && siteHost(finalUrl) !== siteHost(targetUrl)) {
+  // RK9-1184: the host check reads the raw final URL, so one longer than
+  // AUDIT_URL_MAX (dropped by httpUrl) cannot skip it.
+  const finalHost = hostOf(out.meta?.finalUrl);
+  if (targetUrl && finalHost && finalHost !== siteHost(targetUrl)) {
     return {
-      url: finalUrl,
+      url: finalUrl ?? targetUrl,
       auditedAt,
       findings: [],
-      error: sliceCodePoints(`site redirected to another host (${siteHost(finalUrl)})`, 500),
+      error: sliceCodePoints(`${REDIRECT_ERROR_PREFIX} (${finalHost})`, 500),
     };
   }
   return { url, auditedAt, findings };
@@ -241,6 +282,19 @@ export function runAuditScript(
       }
     };
     const timer = setTimeout(() => killGroup("timeout"), limitMs);
+    // RK9-1184: the detached group does not get the terminal's Ctrl-C, so a
+    // signal to this process kills the group first and then exits as the
+    // signal would have (130 / 143).
+    const onSignal = (signal: NodeJS.Signals) => {
+      killGroup(`interrupted (${signal})`);
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    const removeSignalHandlers = () => {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    };
     child.stdout?.on("data", (chunk: Buffer) => {
       size += chunk.length;
       if (size > AUDIT_STDOUT_MAX) killGroup("output too large");
@@ -248,10 +302,12 @@ export function runAuditScript(
     });
     child.on("error", (err) => {
       clearTimeout(timer);
+      removeSignalHandlers();
       resolve({ ok: false, error: `audit command failed (${err.message})`.slice(0, 500) });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      removeSignalHandlers();
       if (failure) resolve({ ok: false, error: `audit command failed (${failure})` });
       else if (code !== 0) resolve({ ok: false, error: `audit command failed (exit ${String(code)})` });
       else resolve({ ok: true, stdout: Buffer.concat(chunks).toString("utf8") });

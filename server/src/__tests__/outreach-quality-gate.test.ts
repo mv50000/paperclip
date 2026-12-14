@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   allowedLinkHostSuffix,
+  containsBareDomain,
   containsEuroAmount,
   containsPlaceholderText,
   countWords,
@@ -105,6 +106,62 @@ describe("outreach quality gate (RK9-196)", () => {
     expect(containsEuroAmount("vuonna 2025 Euroopan unioni")).toBe(false);
     for (const text of ["2 esimerkkiä", "Y-tunnus 3612536-6 · Forssa", "3/12 linkkiä ei toimi", "03 123 4567 näkyy tekstinä"]) {
       expect(containsEuroAmount(text)).toBe(false);
+    }
+  });
+
+  it("rk9 price check (RK9-1184): no false hit on a bare e after a word, catches ,- and tonni", () => {
+    for (const text of ["1 e-lomake riittää", "2 e-kirjettä", "Avoinna ma–pe 9–17, ke 9–19.", "Soita 9–17, ke ja to myös."]) {
+      expect(containsEuroAmount(text)).toBe(false);
+    }
+    for (const text of [
+      "Hinta 1490,-",
+      "Sivu 990,- alv 0",
+      "Parin tonnin sivu.",
+      "Tonnilla saa sivun.",
+      "39 e/kk",
+      "1490e",
+      "Hinta 1 490 e.",
+      // verifier round 1: forms origin/master caught
+      "1490  e",
+      "1490-e",
+      "1490 -e",
+      "1490e-paketti",
+      "990 e-hintaan",
+      "1490.- e",
+    ]) {
+      expect(containsEuroAmount(text)).toBe(true);
+    }
+  });
+
+  it("rk9 bare domain check (RK9-1184): wider TLDs and non-ASCII labels, not a sentence that lost its space", () => {
+    for (const text of [
+      "Katso acme.ax",
+      "acme.de",
+      "acme.co.uk",
+      "köökki.fi",
+      "ACME.FI",
+      "info@acme.fi",
+      // verifier round 1: forms origin/master caught
+      "kävin läpi acme-oy.fi-sivustonne",
+      "acme.com-osoite",
+      "Acme-Oy.Fi näyttää vanhalta",
+      "Acme.Com",
+      "acme.Net",
+      "acme.Online",
+      "ks.fi",
+      "ts.fi",
+      "ym.fi",
+      "kpl.fi",
+      "acme.SE",
+      // verifier round 2: a domain after a lone hyphen, a multi-label ".Se"
+      "-acme.fi:n etusivu",
+      "(-acme.fi)",
+      "acme.co.Se",
+    ]) {
+      expect(containsBareDomain(text)).toBe(true);
+    }
+    for (const text of ["Tervehdys.Se on hyvä.", "Kahvi, tee jne.se riittää", "esim.fi-päätteinen", "PHP 7.4 ja klo 9.00", "© 2019. Teen sivuja."]) {
+      expect(containsBareDomain(text)).toBe(false);
     }
   });
 

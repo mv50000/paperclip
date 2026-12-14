@@ -150,7 +150,7 @@ describe("outreach audit helpers", () => {
       prospect({ id: "a", sourceUrl: "https://a.fi" }),
       prospect({ id: "b", email: null, sourceUrl: "https://b.fi" }),
       prospect({ id: "c" }),
-      prospect({ id: "d", sourceUrl: "https://d.fi", enrichment: { audit: { findings: [] } } }),
+      prospect({ id: "d", sourceUrl: "https://d.fi", enrichment: { audit: { url: "https://d.fi/", auditedAt: new Date().toISOString(), findings: [] } } }),
       prospect({ id: "e", sourceUrl: "https://e.fi" }),
     ];
     expect(selectAuditCandidates(list, { limit: 10 }).map((c) => c.prospect.id)).toEqual(["a", "e"]);
@@ -184,13 +184,45 @@ describe("outreach audit helpers", () => {
   });
 
   it("selectAuditCandidates --retry-failed takes failed audits but not successful ones", () => {
+    const at = new Date().toISOString();
     const list = [
-      prospect({ id: "ok", sourceUrl: "https://a.fi", enrichment: { audit: { findings: [], error: null } } }),
-      prospect({ id: "failed", sourceUrl: "https://b.fi", enrichment: { audit: { findings: [], error: "audit command failed (timeout)" } } }),
+      prospect({ id: "ok", sourceUrl: "https://a.fi", enrichment: { audit: { url: "https://a.fi/", auditedAt: at, findings: [], error: null } } }),
+      prospect({ id: "failed", sourceUrl: "https://b.fi", enrichment: { audit: { url: "https://b.fi/", auditedAt: at, findings: [], error: "audit command failed (timeout)" } } }),
       prospect({ id: "new", sourceUrl: "https://c.fi" }),
     ];
     expect(selectAuditCandidates(list, { limit: 10 }).map((c) => c.prospect.id)).toEqual(["new"]);
     expect(selectAuditCandidates(list, { limit: 10, retryFailed: true }).map((c) => c.prospect.id)).toEqual(["failed", "new"]);
+  });
+
+  it("selectAuditCandidates (RK9-1184): stale or other-host audits are re-run, a redirect failure is not retried", () => {
+    const now = new Date("2026-12-14T10:00:00Z");
+    const daysAgo = (n: number) => new Date(now.getTime() - n * 24 * 3600 * 1000).toISOString();
+    const audit = (over: Record<string, unknown>) => ({ audit: { url: "https://www.a.fi/", auditedAt: daysAgo(1), findings: [], error: null, ...over } });
+    const list = [
+      prospect({ id: "fresh", sourceUrl: "https://a.fi", enrichment: audit({}) }),
+      prospect({ id: "old", sourceUrl: "https://a.fi", enrichment: audit({ auditedAt: daysAgo(61) }) }),
+      prospect({ id: "nodate", sourceUrl: "https://a.fi", enrichment: audit({ auditedAt: undefined }) }),
+      prospect({ id: "moved", sourceUrl: "https://uusi-a.fi", enrichment: audit({}) }),
+      prospect({ id: "redirect", sourceUrl: "https://a.fi", enrichment: audit({ url: "https://facebook.com/a", error: "site redirected to another host (facebook.com)" }) }),
+      prospect({ id: "redirect-old", sourceUrl: "https://a.fi", enrichment: audit({ auditedAt: daysAgo(70), error: "site redirected to another host (facebook.com)" }) }),
+    ];
+    expect(selectAuditCandidates(list, { limit: 10, now }).map((c) => c.prospect.id)).toEqual(["old", "nodate", "moved", "redirect-old"]);
+    expect(selectAuditCandidates(list, { limit: 10, now, retryFailed: true }).map((c) => c.prospect.id)).toEqual([
+      "old",
+      "nodate",
+      "moved",
+      "redirect-old",
+    ]);
+    expect(selectAuditCandidates(list, { limit: 10, now, force: true })).toHaveLength(6);
+  });
+
+  it("mapSiteAuditOutput (RK9-1184): an overlong final URL on another host is still a redirect failure", () => {
+    const longOther = `https://parkki.example/${"a".repeat(2100)}`;
+    const mapped = mapSiteAuditOutput(
+      { url: "https://acme.fi", findings: [{ id: "contact_no_phone", evidence: "Ei numeroa." }], meta: { finalUrl: longOther } },
+      "https://acme.fi/",
+    );
+    expect(mapped).toMatchObject({ url: "https://acme.fi/", findings: [], error: "site redirected to another host (parkki.example)" });
   });
 
   it("mapSiteAuditOutput turns a redirect to another host into a failed audit", () => {

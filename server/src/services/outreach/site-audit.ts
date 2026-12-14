@@ -7,6 +7,10 @@
 // stores it as `enrichment.audit`. This module holds the pure part: which
 // findings count as sales findings, the qualification rule, and how a stored
 // finding is shown to the model. See docs/implementation-notes/outreach-site-audit.md.
+// RK9-1184: only the board writes an audit; it expires after
+// RK9_AUDIT_MAX_AGE_DAYS and must match the prospect's current site; a
+// low-severity finding does not count; the model sees fixed sentences, not
+// the page's own text.
 
 import type { Db } from "@paperclipai/db";
 import { outreachProspects } from "@paperclipai/db";
@@ -47,10 +51,15 @@ export const RK9_STRONG_FINDING_IDS = [
 const SALES_IDS: ReadonlySet<string> = new Set(RK9_SALES_FINDING_IDS);
 const STRONG_IDS: ReadonlySet<string> = new Set(RK9_STRONG_FINDING_IDS);
 
-/** Owner-language label per sales finding; the evidence line follows it. */
+/**
+ * Owner-language sentence per sales finding. RK9-1184: the model sees only
+ * this sentence plus a few values parsed from the evidence (a year, a date,
+ * a count), never the evidence text itself, which quotes the prospect's own
+ * page (title, link paths, redirect targets).
+ */
 const SALES_FINDING_LABELS: Record<(typeof RK9_SALES_FINDING_IDS)[number], string> = {
-  trust_no_https_redirect: "Sivu aukeaa myös suojaamattomana http-osoitteena",
-  trust_https_broken: "Sivun suojattu https-yhteys ei toiminut tarkistuksessa",
+  trust_no_https_redirect: "Sivu aukeaa myös suojaamattomana http-osoitteena, eikä se ohjaudu https-osoitteeseen",
+  trust_https_broken: "Sivun suojattu yhteys ei toiminut https-osoitteella",
   trust_stale_copyright: "Alareunan vuosiluku on vanha",
   trust_stale_news: "Ajankohtaista-osio on vanha",
   contact_no_phone: "Sivulta ei löydy puhelinnumeroa",
@@ -62,6 +71,9 @@ const SALES_FINDING_LABELS: Record<(typeof RK9_SALES_FINDING_IDS)[number], strin
   trust_broken_links: "Osa sivun linkeistä vie virhesivulle",
   contact_phone_not_above_fold: "Puhelinnumero ei näy puhelimella ilman vierittämistä",
 };
+
+/** RK9-1184: an audit older than this no longer qualifies a prospect (re-audit it). */
+export const RK9_AUDIT_MAX_AGE_DAYS = 60;
 
 export interface StoredAuditFinding {
   id: string;
@@ -78,7 +90,12 @@ export interface StoredSiteAudit {
   qualification: AuditQualification;
 }
 
-export type AuditDisqualifyReason = "audit_missing" | "audit_failed" | "audit_insufficient_findings";
+export type AuditDisqualifyReason =
+  | "audit_missing"
+  | "audit_failed"
+  | "audit_stale"
+  | "audit_site_mismatch"
+  | "audit_insufficient_findings";
 
 export type AuditQualification =
   | { qualified: true; salesFindingIds: string[] }
@@ -93,12 +110,16 @@ export function isSalesFinding(id: string): boolean {
 // neither counted nor shown.
 const HTTPS_TIMEOUT_RE = /timeout|timed[\s_-]?out/i;
 
+// RK9-1184: site-audit.mjs marks a mildly stale year or news item (© last
+// year but one, news 13–24 months old) as `low`. The operator rejected a
+// draft built on © 2024 alone, so a low finding neither counts nor is shown.
 function isUsableSalesFinding(f: StoredAuditFinding): boolean {
   if (!SALES_IDS.has(f.id)) return false;
+  if (f.severity === "low") return false;
   return !(f.id === "trust_https_broken" && HTTPS_TIMEOUT_RE.test(f.evidence));
 }
 
-/** Sales findings only, first occurrence of each id, in audit order. */
+/** Usable sales findings only (no low severity), first occurrence of each id, in audit order. */
 export function salesFindings(findings: readonly StoredAuditFinding[]): StoredAuditFinding[] {
   const seen = new Set<string>();
   return findings.filter((f) => {
@@ -121,12 +142,35 @@ export function qualifyAuditFindings(findings: readonly StoredAuditFinding[], er
   return { qualified: false, reason: "audit_insufficient_findings", salesFindingIds };
 }
 
+/** "www.acme.fi" and "acme.fi" are the same site; null for anything that is not an http(s) URL. */
+export function auditSiteHost(url: unknown): string | null {
+  if (typeof url !== "string" || !url.trim()) return null;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.hostname.toLowerCase().replace(/^www\./, "") || null;
+  } catch {
+    return null;
+  }
+}
+
+const AUDIT_SEVERITIES: ReadonlySet<string> = new Set(["high", "medium", "low"]);
+
 /**
  * Reads `enrichment.audit` defensively (the column is free-form JSON) and
  * re-derives the qualification from the stored findings. A stored
  * `qualification` flag is display only and never trusted here.
+ *
+ * RK9-1184: the audit must also be fresh and about the current site. An
+ * audit older than `RK9_AUDIT_MAX_AGE_DAYS` (or without a readable
+ * `auditedAt`) is `audit_stale`. With `siteUrl` (the URL the draft will name),
+ * an audit whose `url` is on another host, or has no url, is
+ * `audit_site_mismatch`.
  */
-export function readStoredAudit(enrichment: unknown): { findings: StoredAuditFinding[]; qualification: AuditQualification } {
+export function readStoredAudit(
+  enrichment: unknown,
+  opts: { siteUrl?: string | null; now?: Date } = {},
+): { findings: StoredAuditFinding[]; qualification: AuditQualification } {
   const audit = (enrichment as { audit?: unknown } | null | undefined)?.audit;
   if (!audit || typeof audit !== "object") {
     return { findings: [], qualification: { qualified: false, reason: "audit_missing", salesFindingIds: [] } };
@@ -135,39 +179,81 @@ export function readStoredAudit(enrichment: unknown): { findings: StoredAuditFin
   const findings: StoredAuditFinding[] = Array.isArray(raw)
     ? raw.flatMap((f) => {
         if (!f || typeof f !== "object") return [];
-        const { id, evidence } = f as { id?: unknown; evidence?: unknown };
+        const { id, evidence, severity } = f as { id?: unknown; evidence?: unknown; severity?: unknown };
         if (typeof id !== "string" || typeof evidence !== "string" || !evidence.trim()) return [];
-        return [{ id, evidence }];
+        return [{ id, evidence, severity: typeof severity === "string" && AUDIT_SEVERITIES.has(severity) ? severity : null }];
       })
     : [];
   const error = (audit as { error?: unknown }).error;
-  return { findings, qualification: qualifyAuditFindings(findings, typeof error === "string" ? error : null) };
+  const qualification = qualifyAuditFindings(findings, typeof error === "string" ? error : null);
+  if (!qualification.qualified) return { findings, qualification };
+
+  const { salesFindingIds } = qualification;
+  const auditedAtRaw = (audit as { auditedAt?: unknown }).auditedAt;
+  const auditedAt = typeof auditedAtRaw === "string" ? Date.parse(auditedAtRaw) : Number.NaN;
+  const now = (opts.now ?? new Date()).getTime();
+  if (!Number.isFinite(auditedAt) || now - auditedAt > RK9_AUDIT_MAX_AGE_DAYS * 24 * 3600 * 1000) {
+    return { findings, qualification: { qualified: false, reason: "audit_stale", salesFindingIds } };
+  }
+  if (opts.siteUrl !== undefined) {
+    const siteHost = auditSiteHost(opts.siteUrl);
+    const auditHost = auditSiteHost((audit as { url?: unknown }).url);
+    if (!siteHost || !auditHost || siteHost !== auditHost) {
+      return { findings, qualification: { qualified: false, reason: "audit_site_mismatch", salesFindingIds } };
+    }
+  }
+  return { findings, qualification };
 }
 
-// URLs in evidence ("Osoite http://acme.fi/ ei ohjaudu …") would tempt the
-// model to copy a link, which the rk9 gate rejects.
-const URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s<>()"',]+|\bwww\.[a-z0-9-]+\.[a-z0-9.-]+[^\s<>()"',]*/gi;
-// A bare domain ("Putkityo.fi" as a page title) would be quoted and then
-// rejected by the rk9 gate as a link. Same TLD list as the gate's check.
-const BARE_DOMAIN_IN_TEXT_RE =
-  /\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:fi|com|net|org|eu|io|se|info|biz|app|site|online)\b(?:\/[^\s<>()"',]*)?/gi;
+// RK9-1184: a page title may be quoted only when it is short and plain
+// words: no dots (so no domain), no quotes or links, and at most 4 digits
+// (no phone number or price).
+const QUOTABLE_TITLE_RE = /^[\p{L}][\p{L}\p{N} &|–-]{0,29}$/u;
+const MAX_TITLE_DIGITS = 4;
 
-/** Evidence as shown to the model: URLs removed, whitespace collapsed, bounded. */
-export function evidenceForPrompt(evidence: string): string {
-  return evidence
-    .replace(URL_IN_TEXT_RE, "sivun osoite")
-    .replace(BARE_DOMAIN_IN_TEXT_RE, "sivun osoite")
-    .replace(/[\r\n]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 400);
+/**
+ * The detail shown after a finding's fixed sentence: only values parsed from
+ * the evidence with narrow patterns (a year, a date, a count, a short plain
+ * title). Returns null when nothing safe can be parsed; the sentence alone
+ * is then shown.
+ */
+export function findingDetail(f: StoredAuditFinding): string | null {
+  const ev = f.evidence.slice(0, 1000);
+  switch (f.id) {
+    case "trust_https_broken":
+      return /varmente/i.test(ev) ? "selain varoittaa https-osoitteella sivun varmenteesta" : "salattu https-yhteys ei avautunut";
+    case "trust_stale_copyright": {
+      const year = /©\s*((?:19|20)\d{2})\b/.exec(ev)?.[1];
+      return year ? `alareunassa lukee © ${year}` : null;
+    }
+    case "trust_stale_news": {
+      const date = /\b(\d{1,2}\.\d{1,2}\.(?:19|20)\d{2})\b/.exec(ev)?.[1];
+      const months = /\bnoin (\d{1,3}) kk\b/.exec(ev)?.[1];
+      if (date && months) return `uusin päivämäärä on ${date}, noin ${months} kk sitten`;
+      if (date) return `uusin päivämäärä on ${date}`;
+      return months ? `uusin päivämäärä on noin ${months} kk sitten` : null;
+    }
+    case "find_title_short": {
+      const title = /otsikko on vain "([^"]{1,60})"/.exec(ev)?.[1]?.trim();
+      if (title && QUOTABLE_TITLE_RE.test(title) && (title.match(/\p{N}/gu) ?? []).length <= MAX_TITLE_DIGITS) return `sivun otsikko on vain "${title}"`;
+      const length = /\((\d{1,3}) merkkiä\)/.exec(ev)?.[1];
+      return length ? `sivun otsikossa on vain ${length} merkkiä` : null;
+    }
+    case "trust_broken_links": {
+      const m = /\b(\d{1,4})\/(\d{1,4}) tarkistetusta\b/.exec(ev);
+      return m ? `${m[1]}/${m[2]} tarkistetusta sisäisestä linkistä ei toiminut` : null;
+    }
+    default:
+      return null;
+  }
 }
 
-/** One line per sales finding for the rk9 user turn: owner-language label + evidence. */
+/** One line per sales finding for the rk9 user turn: fixed owner-language sentence + parsed detail. */
 export function formatFindingsForPrompt(findings: readonly StoredAuditFinding[]): string[] {
   return salesFindings(findings).map((f) => {
     const label = SALES_FINDING_LABELS[f.id as keyof typeof SALES_FINDING_LABELS];
-    return `- ${label}. Havainto: ${evidenceForPrompt(f.evidence)}`;
+    const detail = findingDetail(f);
+    return detail ? `- ${label} (${detail}).` : `- ${label}.`;
   });
 }
 
@@ -191,10 +277,10 @@ export function buildStoredAudit(input: SaveOutreachProspectAudit, now: Date = n
 
 /**
  * Stores the audit as `enrichment.audit` with a single jsonb merge, so this
- * write does not drop a concurrent enrichment write to another key. (The
- * reverse is not guaranteed: enrich.ts writes back the whole object it read,
- * so a racing enrich run can drop `audit`, which reads as `audit_missing`.) Company
- * scoped; returns null when the prospect does not exist in this company.
+ * write does not drop a concurrent enrichment write to another key. RK9-1184:
+ * the reverse holds too: enrich.ts merges only its own key, and a PATCH keeps
+ * the stored audit. Company scoped; returns null when the prospect does not
+ * exist in this company.
  */
 export async function saveProspectAudit(
   db: Db,

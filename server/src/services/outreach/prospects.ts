@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachProspects } from "@paperclipai/db";
 import type {
@@ -8,6 +8,27 @@ import type {
 } from "@paperclipai/shared";
 import { PROSPECT_TERMINAL_STATUSES, classifyImport, type ImportRejection } from "./logic.js";
 import { findOutreachSuppressed } from "./suppressions.js";
+
+/**
+ * RK9-1184: `enrichment.audit` is written only by the board-only audit route
+ * (`saveProspectAudit`). Every other enrichment write (import, PATCH,
+ * enrich.ts) drops an incoming `audit` key, so an agent key cannot forge
+ * findings that would pass the karsinta and reach the prompt.
+ */
+export function withoutAuditKey(enrichment: Record<string, unknown>): Record<string, unknown> {
+  if (!Object.prototype.hasOwnProperty.call(enrichment, "audit")) return enrichment;
+  const { audit: _dropped, ...rest } = enrichment;
+  return rest;
+}
+
+/**
+ * The stored audit as a one-key jsonb object, or `{}` when there is none.
+ * Built per call, not at module load: tests that mock `@paperclipai/db`
+ * without `outreachProspects` still import this module.
+ */
+function storedAuditJsonb() {
+  return sql`(CASE WHEN ${outreachProspects.enrichment} ? 'audit' THEN jsonb_build_object('audit', ${outreachProspects.enrichment}->'audit') ELSE '{}'::jsonb END)`;
+}
 
 export async function listProspects(
   db: Db,
@@ -100,7 +121,7 @@ export async function importProspects(
         source: row.source,
         sourceUrl: row.sourceUrl ?? null,
         legalBasis: row.legalBasis,
-        enrichment: row.enrichment ?? {},
+        enrichment: withoutAuditKey(row.enrichment ?? {}),
       })),
     )
     .onConflictDoNothing({ target: [outreachProspects.companyId, outreachProspects.email] })
@@ -150,11 +171,20 @@ export async function updateProspect(
 > {
   const conditions = [eq(outreachProspects.companyId, companyId), eq(outreachProspects.id, id)];
   if (patch.status) conditions.push(inArray(outreachProspects.status, ["new", "approved"]));
+  const { enrichment, ...fields } = patch;
   let row: typeof outreachProspects.$inferSelect | undefined;
   try {
     [row] = await db
       .update(outreachProspects)
-      .set({ ...patch, updatedAt: new Date() })
+      .set({
+        ...fields,
+        // RK9-1184: a PATCH replaces the enrichment object, but the stored
+        // audit always survives it (and an incoming `audit` key is dropped).
+        ...(enrichment !== undefined
+          ? { enrichment: sql`${JSON.stringify(withoutAuditKey(enrichment))}::jsonb || ${storedAuditJsonb()}` }
+          : {}),
+        updatedAt: new Date(),
+      })
       .where(and(...conditions))
       .returning();
   } catch (error) {
@@ -167,6 +197,45 @@ export async function updateProspect(
   if (row) return { ok: true, prospect: row };
   const existing = await getProspect(db, companyId, id);
   return { ok: false, reason: existing ? "invalid_transition" : "not_found" };
+}
+
+/**
+ * RK9-1184: merges top-level enrichment keys with one jsonb `||`, so a write
+ * to `website` cannot drop a concurrent write to another key (`audit` above
+ * all). An incoming `audit` key is dropped. `email` is set in the same
+ * UPDATE; `onlyIf` adds a guard to the WHERE clause (no row updated when it
+ * is false, reported as `skipped`).
+ */
+export async function mergeProspectEnrichment(
+  db: Db,
+  companyId: string,
+  id: string,
+  keys: Record<string, unknown>,
+  opts: { email?: string; onlyIf?: SQL } = {},
+): Promise<
+  | { ok: true; prospect: typeof outreachProspects.$inferSelect }
+  | { ok: false; reason: "not_found" | "skipped" | "duplicate_email" }
+> {
+  const conditions = [eq(outreachProspects.companyId, companyId), eq(outreachProspects.id, id)];
+  if (opts.onlyIf) conditions.push(opts.onlyIf);
+  let row: typeof outreachProspects.$inferSelect | undefined;
+  try {
+    [row] = await db
+      .update(outreachProspects)
+      .set({
+        enrichment: sql`coalesce(${outreachProspects.enrichment}, '{}'::jsonb) || ${JSON.stringify(withoutAuditKey(keys))}::jsonb`,
+        ...(opts.email ? { email: opts.email } : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(...conditions))
+      .returning();
+  } catch (error) {
+    if (isUniqueViolation(error)) return { ok: false, reason: "duplicate_email" };
+    throw error;
+  }
+  if (row) return { ok: true, prospect: row };
+  const existing = await getProspect(db, companyId, id);
+  return { ok: false, reason: existing ? "skipped" : "not_found" };
 }
 
 /**
