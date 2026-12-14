@@ -57,14 +57,14 @@ const EURO_AMOUNT_RE =
 // ("Acme.Fi") still count. Not a domain: "Tervehdys.Se on" (the Finnish
 // word "Se" after a lost space) and a few abbreviations ("jne.se", "esim.fi").
 const BARE_DOMAIN_RE =
-  /(?<![\p{L}\d-])([\p{L}\d][\p{L}\d-]*)((?:\.[\p{L}\d-]+)*)\.(fi|ax|se|ee|dk|de|uk|eu|com|net|org|io|info|biz|app|site|online|shop|store|nu)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])([\p{L}\d][\p{L}\d-]*)((?:\.[\p{L}\d-]+)*)\.(fi|ax|se|ee|dk|de|uk|eu|com|net|org|io|info|biz|app|site|online|shop|store|nu)(?![\p{L}\d])/giu;
 const NOT_A_DOMAIN_LABEL = new Set(["jne", "esim", "yms", "tms", "vrt"]);
 
 export function containsBareDomain(text: string): boolean {
   for (const m of text.matchAll(BARE_DOMAIN_RE)) {
     const [, first, middle, tld] = m;
     // "Tervehdys.Se on": a capitalised "Se" is the start of a sentence. ".SE" and ".se" count.
-    if (tld === "Se") continue;
+    if (!middle && tld === "Se") continue;
     if (!middle && NOT_A_DOMAIN_LABEL.has(first)) continue;
     return true;
   }

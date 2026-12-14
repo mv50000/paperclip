@@ -153,6 +153,10 @@ describe("outreach quality gate (RK9-196)", () => {
       "ym.fi",
       "kpl.fi",
       "acme.SE",
+      // verifier round 2: a domain after a lone hyphen, a multi-label ".Se"
+      "-acme.fi:n etusivu",
+      "(-acme.fi)",
+      "acme.co.Se",
     ]) {
       expect(containsBareDomain(text)).toBe(true);
     }
