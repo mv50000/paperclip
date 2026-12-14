@@ -210,9 +210,16 @@ export function riskMonitorService(db: Db) {
         ))
         .then((rows) => {
           const byAgent = new Map<string, number>();
+          const periodCache = new Map<string, number>();
           for (const r of rows) {
             if (!r.agentId) continue;
-            const period = r.kind === "schedule" ? longestCronPeriodSec(r.cronExpression) ?? 0 : 0;
+            let period = 0;
+            if (r.kind === "schedule" && r.cronExpression) {
+              if (!periodCache.has(r.cronExpression)) {
+                periodCache.set(r.cronExpression, longestCronPeriodSec(r.cronExpression) ?? 0);
+              }
+              period = periodCache.get(r.cronExpression)!;
+            }
             byAgent.set(r.agentId, Math.max(byAgent.get(r.agentId) ?? 0, period));
           }
           return byAgent;
