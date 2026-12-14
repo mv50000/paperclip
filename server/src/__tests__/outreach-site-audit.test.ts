@@ -127,6 +127,10 @@ describe("site audit karsinta (RK9-1181)", () => {
     expect(findingDetail(f("find_title_short", 'Sivun otsikko on vain "Soita 0400 nyt! Hinta 99e" (25 merkkiä)'))).toBe(
       "sivun otsikossa on vain 25 merkkiä",
     );
+    // verifier round 1: a phone number in the title is not quoted
+    expect(findingDetail(f("find_title_short", 'Sivun otsikko on vain "Acme 0401234567" (15 merkkiä)'))).toBe(
+      "sivun otsikossa on vain 15 merkkiä",
+    );
     expect(findingDetail(f("trust_stale_copyright", "no year here"))).toBeNull();
     expect(findingDetail(f("contact_no_tel_link", "Puhelinnumero 040 123 4567 näkyy etusivulla pelkkänä tekstinä"))).toBeNull();
   });

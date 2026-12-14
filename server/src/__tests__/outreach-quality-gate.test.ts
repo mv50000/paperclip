@@ -113,13 +113,47 @@ describe("outreach quality gate (RK9-196)", () => {
     for (const text of ["1 e-lomake riittää", "2 e-kirjettä", "Avoinna ma–pe 9–17, ke 9–19.", "Soita 9–17, ke ja to myös."]) {
       expect(containsEuroAmount(text)).toBe(false);
     }
-    for (const text of ["Hinta 1490,-", "Sivu 990,- alv 0", "Parin tonnin sivu.", "Tonnilla saa sivun.", "39 e/kk", "1490e", "Hinta 1 490 e."]) {
+    for (const text of [
+      "Hinta 1490,-",
+      "Sivu 990,- alv 0",
+      "Parin tonnin sivu.",
+      "Tonnilla saa sivun.",
+      "39 e/kk",
+      "1490e",
+      "Hinta 1 490 e.",
+      // verifier round 1: forms origin/master caught
+      "1490  e",
+      "1490-e",
+      "1490 -e",
+      "1490e-paketti",
+      "990 e-hintaan",
+      "1490.- e",
+    ]) {
       expect(containsEuroAmount(text)).toBe(true);
     }
   });
 
   it("rk9 bare domain check (RK9-1184): wider TLDs and non-ASCII labels, not a sentence that lost its space", () => {
-    for (const text of ["Katso acme.ax", "acme.de", "acme.co.uk", "köökki.fi", "ACME.FI", "info@acme.fi"]) {
+    for (const text of [
+      "Katso acme.ax",
+      "acme.de",
+      "acme.co.uk",
+      "köökki.fi",
+      "ACME.FI",
+      "info@acme.fi",
+      // verifier round 1: forms origin/master caught
+      "kävin läpi acme-oy.fi-sivustonne",
+      "acme.com-osoite",
+      "Acme-Oy.Fi näyttää vanhalta",
+      "Acme.Com",
+      "acme.Net",
+      "acme.Online",
+      "ks.fi",
+      "ts.fi",
+      "ym.fi",
+      "kpl.fi",
+      "acme.SE",
+    ]) {
       expect(containsBareDomain(text)).toBe(true);
     }
     for (const text of ["Tervehdys.Se on hyvä.", "Kahvi, tee jne.se riittää", "esim.fi-päätteinen", "PHP 7.4 ja klo 9.00", "© 2019. Teen sivuja."]) {

@@ -206,8 +206,10 @@ export function readStoredAudit(
 }
 
 // RK9-1184: a page title may be quoted only when it is short and plain
-// words: no dots (so no domain), no digits beyond a few, no quotes or links.
+// words: no dots (so no domain), no quotes or links, and at most 4 digits
+// (no phone number or price).
 const QUOTABLE_TITLE_RE = /^[\p{L}][\p{L}\p{N} &|–-]{0,29}$/u;
+const MAX_TITLE_DIGITS = 4;
 
 /**
  * The detail shown after a finding's fixed sentence: only values parsed from
@@ -233,7 +235,7 @@ export function findingDetail(f: StoredAuditFinding): string | null {
     }
     case "find_title_short": {
       const title = /otsikko on vain "([^"]{1,60})"/.exec(ev)?.[1]?.trim();
-      if (title && QUOTABLE_TITLE_RE.test(title)) return `sivun otsikko on vain "${title}"`;
+      if (title && QUOTABLE_TITLE_RE.test(title) && (title.match(/\p{N}/gu) ?? []).length <= MAX_TITLE_DIGITS) return `sivun otsikko on vain "${title}"`;
       const length = /\((\d{1,3}) merkkiä\)/.exec(ev)?.[1];
       return length ? `sivun otsikossa on vain ${length} merkkiä` : null;
     }
