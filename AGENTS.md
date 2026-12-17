@@ -229,7 +229,7 @@ A change is done when all are true:
 
 This instance runs on the `mv50000/paperclip` fork. GitHub webhooks for auto-closing board issues are configured **only on the fork**, not on upstream `paperclipai/paperclip`.
 
-- **RK9-internal issues** (identifiers like `SEC-*`, `RK-*`, or changes to `9000`-series migrations, `rk9/` branches, `skills/paperclip/`): create PRs **within the fork** using `gh pr create --repo mv50000/paperclip`.
+- **RK9-internal issues** (identifiers like `RK9-*`, or changes to `9000`-series migrations, `rk9/` branches, `skills/paperclip/`): create PRs **within the fork** using `gh pr create --repo mv50000/paperclip`.
 - **Upstream-worthy changes** (generic features, bug fixes applicable to all Paperclip users): create PRs against `paperclipai/paperclip` as usual, then cherry-pick to the fork after merge.
 - **Rule of thumb:** if the issue exists on the Paperclip board, the PR must merge on `mv50000/paperclip` for the webhook auto-close to fire.
 
