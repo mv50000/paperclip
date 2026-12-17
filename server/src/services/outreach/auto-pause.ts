@@ -24,6 +24,7 @@ import {
   type OutreachAutoPauseDecision,
   type OutreachAutoPauseWindowCounts,
 } from "./auto-pause-logic.js";
+import type { OutreachDnsblListing } from "./dnsbl.js";
 import { getActivePause, pauseSender } from "./sender-pauses.js";
 
 async function distinctSenderIdentities(db: Db): Promise<string[]> {
@@ -241,6 +242,37 @@ export async function runOutreachAutoPauseCheck(db: Db, now: Date = new Date()):
       outcomes.push({ senderIdentity, decision, newlyPaused });
     } catch (err) {
       logger.error({ err, senderIdentity }, "outreach auto-pause check failed for one sender identity");
+    }
+  }
+  return outcomes;
+}
+
+/**
+ * RK9-1226: a DNSBL listing of the sending IP pauses every sender identity at
+ * once. All identities leave through the same rk9-prod IP, so a listing is a
+ * reputation problem for each of them; the rate rules above cannot see it.
+ * Called by the daily DNSBL check (`dnsbl.ts`, `onListed`), only for lists
+ * whose canary self-test passed. Idempotent like `pauseSender`: an identity
+ * that is already paused keeps its original pause. Resume stays a human
+ * action; if the IP is still listed, the next daily check pauses again.
+ * One identity's failure does not stop the others.
+ */
+export async function pauseAllSendersForDnsblListing(
+  db: Db,
+  listing: OutreachDnsblListing,
+): Promise<Array<{ senderIdentity: string; newlyPaused: boolean }>> {
+  const identities = await distinctSenderIdentities(db);
+  const detail = { productionIp: listing.productionIp, listedOn: listing.listedOn };
+  const outcomes: Array<{ senderIdentity: string; newlyPaused: boolean }> = [];
+  for (const senderIdentity of identities) {
+    try {
+      const result = await pauseSender(db, { senderIdentity, reason: "dnsbl_listed", detail });
+      if (result.created) {
+        logger.warn({ senderIdentity, detail }, "outreach sender paused: sending IP is listed on a DNSBL");
+      }
+      outcomes.push({ senderIdentity, newlyPaused: result.created });
+    } catch (err) {
+      logger.error({ err, senderIdentity }, "outreach DNSBL pause failed for one sender identity");
     }
   }
   return outcomes;

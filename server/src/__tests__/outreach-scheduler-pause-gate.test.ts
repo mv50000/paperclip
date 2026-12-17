@@ -23,7 +23,7 @@ import {
 import { okResolver } from "./helpers/recipient-domain-resolver.js";
 import { queueDueMessages, listSendQueue } from "../services/outreach/scheduler.js";
 import { pauseSender, resumeSender } from "../services/outreach/sender-pauses.js";
-import { runOutreachAutoPauseCheck } from "../services/outreach/auto-pause.js";
+import { pauseAllSendersForDnsblListing, runOutreachAutoPauseCheck } from "../services/outreach/auto-pause.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -131,15 +131,17 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(result.queued).toBe(1);
   });
 
-  // RK9-1116: 10 sent + 1 hard bounce, all inside the rolling window.
-  async function seedSentWithOneBounce(sequenceId: string, tag: string, at: Date) {
-    for (let i = 0; i < 10; i++) {
+  // RK9-1116: `sent` sent messages, the first `bounces` of them hard-bounced,
+  // all inside the rolling window. RK9-1226: two bounces is the least that
+  // can pause an identity, so that is the default.
+  async function seedSentWithBounces(sequenceId: string, tag: string, at: Date, bounces = 2, sent = 10) {
+    for (let i = 0; i < sent; i++) {
       const prospect = await seedProspect(`${tag}-${i}@acme-oy.fi`);
       const [m] = await db
         .insert(outreachMessages)
         .values({ companyId, prospectId: prospect.id, sequenceId, subject: "hi", bodyText: "hi", status: "sent", sentAt: at })
         .returning();
-      if (i === 0) {
+      if (i < bounces) {
         await db
           .insert(outreachEvents)
           .values({ companyId, prospectId: prospect.id, messageId: m.id, type: "bounce_hard", occurredAt: at });
@@ -155,7 +157,7 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     const identity = "ack@acme-oy.fi";
     const seq = await seedSequence(identity);
     const bouncedAt = new Date(Date.now() - 60 * 60 * 1000);
-    await seedSentWithOneBounce(seq.id, "ack", bouncedAt);
+    await seedSentWithBounces(seq.id, "ack", bouncedAt);
 
     const first = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
     expect(first?.newlyPaused).toBe(true);
@@ -178,23 +180,46 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
 
   async function pausedThenResumed(identity: string) {
     const seq = await seedSequence(identity);
-    await seedSentWithOneBounce(seq.id, identity.split("@")[0], new Date(Date.now() - 60 * 60 * 1000));
+    await seedSentWithBounces(seq.id, identity.split("@")[0], new Date(Date.now() - 60 * 60 * 1000));
     expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.newlyPaused).toBe(true);
     return seq;
   }
 
-  it("one synchronous 5xx after the resume pauses again: the sent count keeps the full window (RK9-1116)", async () => {
+  it("two synchronous 5xx after the resume pause again: the sent count keeps the full window (RK9-1116, RK9-1226)", async () => {
     companyId = await seedCompany();
     const identity = "again@acme-oy.fi";
     const seq = await pausedThenResumed(identity);
     await resumeSender(db, identity, "user-1");
 
+    // RK9-1226: one dead address after the resume is not enough.
+    await addEvent(seq.id, "dead-after-1", "bounce_hard", new Date(Date.now() + 60 * 1000), "failed");
+    const one = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
+    expect(one?.decision.shouldPause).toBe(false);
+
     // A 5xx never becomes a `sent` row; with a denominator restarted at the
-    // resume this bounce would be invisible until 10 more deliveries.
-    await addEvent(seq.id, "dead-after", "bounce_hard", new Date(Date.now() + 60 * 1000), "failed");
+    // resume these bounces would be invisible until 10 more deliveries.
+    await addEvent(seq.id, "dead-after-2", "bounce_hard", new Date(Date.now() + 60 * 1000), "failed");
     const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 2 * 60 * 1000)), identity);
     expect(outcome?.newlyPaused).toBe(true);
-    expect(outcome?.decision.detail).toMatchObject({ sentCount: 10, hardBounceCount: 1 });
+    expect(outcome?.decision.detail).toMatchObject({ sentCount: 10, hardBounceCount: 2 });
+  });
+
+  // RK9-1226: the 14.12.2026 case. Ten sends a day, one `550 user unknown`
+  // in a week of ~40 sends (2.5 %) paused the identity until a human resumed.
+  it("one hard bounce at ten sends a day does not pause; a second one does (RK9-1226)", async () => {
+    companyId = await seedCompany();
+    const identity = "lowvolume@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    await seedSentWithBounces(seq.id, "lowvol", new Date(Date.now() - 24 * 60 * 60 * 1000), 1, 40);
+
+    const one = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(one?.decision.shouldPause).toBe(false);
+    expect(await db.select().from(outreachSenderPauses).where(eq(outreachSenderPauses.senderIdentity, identity))).toHaveLength(0);
+
+    await addEvent(seq.id, "lowvol-second", "bounce_hard", new Date(), "failed");
+    const two = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(two?.newlyPaused).toBe(true);
+    expect(two?.decision.detail).toMatchObject({ sentCount: 40, hardBounceCount: 2, minHardBounceCount: 2 });
   });
 
   it("a complaint that arrived while paused pauses the identity again after the resume (RK9-1116)", async () => {
@@ -224,12 +249,14 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     companyId = await seedCompany();
     const identity = "late-dsn@acme-oy.fi";
     const seq = await pausedThenResumed(identity);
-    await addEvent(seq.id, "late-arrival", "bounce_hard", new Date(), "sent");
+    // RK9-1226: two, because one bounce alone never pauses.
+    await addEvent(seq.id, "late-arrival-1", "bounce_hard", new Date(), "sent");
+    await addEvent(seq.id, "late-arrival-2", "bounce_hard", new Date(), "sent");
     await resumeSender(db, identity, "user-1");
 
     const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(Date.now() + 60 * 1000)), identity);
     expect(outcome?.newlyPaused).toBe(true);
-    expect(outcome?.decision.detail).toMatchObject({ hardBounceCount: 1 });
+    expect(outcome?.decision.detail).toMatchObject({ hardBounceCount: 2 });
   });
 
   it("resuming a complaint pause does not forgive earlier bounces, and a backdated complaint still counts (RK9-1116)", async () => {
@@ -372,12 +399,42 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     const identity = "cutover@acme-oy.fi";
     const seq = await seedSequence(identity);
     await pauseSender(db, { senderIdentity: identity, reason: "manual" });
-    await seedSentWithOneBounce(seq.id, "cut", new Date(Date.now() - 60 * 60 * 1000));
+    await seedSentWithBounces(seq.id, "cut", new Date(Date.now() - 60 * 60 * 1000));
     await resumeSender(db, identity, "user-1");
 
     const outcome = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
     expect(outcome?.newlyPaused).toBe(true);
     expect(outcome?.decision.reason).toBe("hard_bounce_rate");
+  });
+
+  // RK9-1226: a DNSBL listing pauses every identity, not only alerts.
+  it("a DNSBL listing pauses every sender identity and keeps an existing pause as it is (RK9-1226)", async () => {
+    companyId = await seedCompany();
+    const listedSeq = await seedSequence("listed@acme-oy.fi");
+    await seedSequence("already@acme-oy.fi");
+    const prospect = await seedProspect("dnsbl-q1@acme-oy.fi");
+    await seedMessage(listedSeq.id, prospect.id, "queued");
+    await pauseSender(db, { senderIdentity: "already@acme-oy.fi", reason: "hard_bounce_rate" });
+    const listing = { productionIp: "203.0.113.5", listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }] };
+
+    const outcomes = await pauseAllSendersForDnsblListing(db, listing);
+    expect(outcomes.find((o) => o.senderIdentity === "listed@acme-oy.fi")?.newlyPaused).toBe(true);
+    expect(outcomes.find((o) => o.senderIdentity === "already@acme-oy.fi")?.newlyPaused).toBe(false);
+
+    const [listedPause] = await db.select().from(outreachSenderPauses).where(eq(outreachSenderPauses.senderIdentity, "listed@acme-oy.fi"));
+    expect(listedPause.reason).toBe("dnsbl_listed");
+    expect(listedPause.detail).toMatchObject(listing);
+    const [alreadyPause] = await db.select().from(outreachSenderPauses).where(eq(outreachSenderPauses.senderIdentity, "already@acme-oy.fi"));
+    expect(alreadyPause.reason).toBe("hard_bounce_rate");
+    expect(await listSendQueue(db, { unsubscribeBaseUrl: "https://acme-oy.fi" })).toHaveLength(0);
+
+    // The auto-pause tick keeps a DNSBL pause; only a human resumes it, and
+    // a listing still in place at the next daily check pauses again.
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), "listed@acme-oy.fi")?.decision.reason).toBe("dnsbl_listed");
+    await resumeSender(db, "listed@acme-oy.fi", "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), "listed@acme-oy.fi")?.decision.shouldPause).toBe(false);
+    const again = await pauseAllSendersForDnsblListing(db, listing);
+    expect(again.find((o) => o.senderIdentity === "listed@acme-oy.fi")?.newlyPaused).toBe(true);
   });
 
   it("listSendQueue excludes already-queued messages for a paused sender identity", async () => {

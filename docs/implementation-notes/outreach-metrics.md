@@ -76,8 +76,9 @@ one from these queries is an operator follow-up, not blocked on this PR.
 Rules (`services/outreach/auto-pause-logic.ts`, pure, unit-tested):
 
 1. **≥1 spam complaint** in a rolling 7 days → pause (`spam_complaint`).
-2. **Hard bounce rate >2%** in a rolling 7 days, once ≥10 sent → pause
-   (`hard_bounce_rate`).
+2. **≥2 hard bounces AND hard bounce rate >2%** in a rolling 7 days, once
+   ≥10 sent → pause (`hard_bounce_rate`). The bounce floor is RK9-1226, see
+   below.
 3. **SMTP 4xx delivery-error rate >20%** in the last 24h, once ≥10 attempts →
    pause (`delivery_error_rate`).
 
@@ -269,6 +270,26 @@ non-functional since it shipped, invisible until now because
 `OUTREACH_SENDER_ENABLED` defaults off and no prior test exercised it
 against a real database.
 
+**One hard bounce never pauses (RK9-1226).** At ten sends a day the 7-day
+window holds at most ~49 sends, so one bounce was always above 2 % (1/40 =
+2.5 %). `rk9@outreach.rk9.fi` paused on 9.12.2026 and twice on 14.12.2026,
+each time for a single `550 user unknown`, and each pause waited for a human
+resume. `OUTREACH_HARD_BOUNCE_MIN_COUNT = 2` now has to be met as well as the
+rate, so one dead mailbox is a list-quality signal and two in a week are a
+reputation signal. Operator decision 15.12.2026 (the rule lowers a send gate,
+valtakirja level 3). The floor stacks with the resume acknowledgement above:
+after a resumed `hard_bounce_rate` pause, two NEW bounces are needed. A spam
+complaint still pauses at once, and so does a DNSBL listing (next section).
+The pause `detail` records `minHardBounceCount`.
+
+**Option 2 of RK9-1226 (a per-address check before drafting) is not built
+here.** The MX check above already rejects dead domains; the three
+bounces of 9.–14.12. were live domains with a dead mailbox, which only an
+SMTP `RCPT TO` probe can see. That probe needs a host and IP decision first:
+from paperclip-01 it tests the wrong host (see the RK9-1125 note in
+`outreach-sender.md`), and from rk9-prod it probes Microsoft 365 and Google
+from the sending IP whose reputation this rule protects. Follow-up ticket.
+
 ## DNSBL check
 
 `services/outreach/dnsbl.ts`. Pure `node:dns/promises` — no dependency.
@@ -286,6 +307,20 @@ the check mechanism itself is broken (DNS egress, wrong query construction),
 surfaced as `outreach_dnsbl_selftest_ok`. The real reputation check
 (`outreach_ip_listed`) only runs when `OUTREACH_DNSBL_CHECK_IP` (rk9-prod's
 outbound address) is configured.
+
+**A listing pauses every sender identity (RK9-1226).** Before this, a
+listing only set `outreach_ip_listed` and fired the `OutreachIpListed`
+alert; sending went on. Now `startOutreachDnsblCron` gets an `onListed`
+handler (`server/src/index.ts`), and a listing on a trustworthy list (canary
+ok, lookup not refused) calls `auto-pause.ts#pauseAllSendersForDnsblListing`.
+It pauses every identity in `outreach_sequences` with reason `dnsbl_listed`
+and `detail = { productionIp, listedOn }`. All identities leave through the
+same rk9-prod IP, so the listing hurts each of them. An identity that is
+already paused keeps its original pause. Resume is a human action like the
+other reasons; if the IP is still listed, the next daily check (or the run
+~60 s after a restart) pauses again. A handler failure is logged and does
+not drop the listing from the gauge. `dnsbl_listed` is a new value in
+`OUTREACH_PAUSE_REASONS`; the column is free text, so there is no migration.
 
 ### Error codes are not listings (RK9-225)
 

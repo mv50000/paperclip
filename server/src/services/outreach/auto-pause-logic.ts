@@ -5,16 +5,30 @@
 //
 // The three rules from the issue text, in the order they're checked:
 //   1. >=1 spam complaint (rolling 7d)              -> pause, reason "spam_complaint"
-//   2. hard bounce rate >2% (rolling 7d)             -> pause, reason "hard_bounce_rate"
+//   2. >=2 hard bounces AND hard bounce rate >2% (rolling 7d) -> pause, reason "hard_bounce_rate"
 //   3. SMTP 4xx delivery-error rate >20% (last 24h)  -> pause, reason "delivery_error_rate"
 // A single spam complaint is checked first and unconditionally — one
 // complaint is a compliance signal regardless of volume, unlike the two
 // rate-based rules which need a minimum sample so a single early bounce out
 // of one send doesn't read as a 100% rate.
+//
+// RK9-1226: the hard-bounce rule also needs at least two hard bounces. At
+// ten sends a day the 7-day window holds at most ~49 sends, so one bounce is
+// always above 2 % (1/40 = 2.5 %): every dead mailbox paused the identity
+// until a human resumed it (9.12. and twice on 14.12.2026, each time one
+// `550 user unknown`). One dead address is a list-quality signal, not a
+// reputation signal; two in a week is. Operator decision 15.12.2026. A spam
+// complaint still pauses at once, and so does a DNSBL listing (`dnsbl.ts`,
+// not this module).
 import type { OutreachPauseReason } from "@paperclipai/shared";
 
 /** >2% hard bounce rate over the rolling window pauses the identity. */
 export const OUTREACH_HARD_BOUNCE_RATE_THRESHOLD = 0.02;
+/**
+ * RK9-1226: the hard-bounce rule needs at least this many hard bounces in the
+ * rolling window, on top of the rate. One bounce alone never pauses.
+ */
+export const OUTREACH_HARD_BOUNCE_MIN_COUNT = 2;
 /** >20% SMTP 4xx rate over the delivery-error window pauses the identity. */
 export const OUTREACH_DELIVERY_ERROR_RATE_THRESHOLD = 0.2;
 /** Rolling window for the hard-bounce and spam-complaint rules. */
@@ -60,7 +74,7 @@ export function evaluateAutoPause(counts: OutreachAutoPauseWindowCounts): Outrea
     };
   }
 
-  if (counts.sentCount >= OUTREACH_AUTO_PAUSE_MIN_SAMPLE) {
+  if (counts.sentCount >= OUTREACH_AUTO_PAUSE_MIN_SAMPLE && counts.hardBounceCount >= OUTREACH_HARD_BOUNCE_MIN_COUNT) {
     const hardBounceRate = counts.hardBounceCount / counts.sentCount;
     if (hardBounceRate > OUTREACH_HARD_BOUNCE_RATE_THRESHOLD) {
       return {
@@ -71,6 +85,7 @@ export function evaluateAutoPause(counts: OutreachAutoPauseWindowCounts): Outrea
           hardBounceCount: counts.hardBounceCount,
           sentCount: counts.sentCount,
           thresholdRate: OUTREACH_HARD_BOUNCE_RATE_THRESHOLD,
+          minHardBounceCount: OUTREACH_HARD_BOUNCE_MIN_COUNT,
           windowDays: OUTREACH_AUTO_PAUSE_ROLLING_DAYS,
         },
       };

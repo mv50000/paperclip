@@ -196,7 +196,22 @@ export function isDnsblListTrustworthy(dnsbl: OutreachDnsblState, list: string):
   return result === undefined || result.error === null;
 }
 
+/** What `onListed` receives: the checked IP and every trustworthy list that reported it as listed. */
+export interface OutreachDnsblListing {
+  productionIp: string;
+  listedOn: Array<{ list: string; codes: string[] }>;
+}
+
+/**
+ * RK9-1226: called once per check when the sending IP is listed on at least
+ * one trustworthy list (canary ok, lookup not refused). The server wires it to
+ * pause every sender identity (`auto-pause.ts#pauseAllSendersForDnsblListing`),
+ * so a DNSBL listing stops sending instead of only raising an alert.
+ */
+export type OutreachDnsblListedHandler = (listing: OutreachDnsblListing) => Promise<unknown>;
+
 export interface RunDnsblCheckOpts {
+  onListed?: OutreachDnsblListedHandler;
   lists?: readonly string[];
   /** The outreach sending IP (rk9-prod's outbound address) to check for real reputation listings. `undefined` skips the reputation check but still runs the canary self-test. */
   productionIp: string | undefined;
@@ -227,6 +242,18 @@ export async function runOutreachDnsblCheck(opts: RunDnsblCheckOpts): Promise<Ou
         { productionIp: opts.productionIp, listedOn: listedOn.map((r) => ({ list: r.list, codes: r.codes })) },
         "outreach sending IP is listed on a DNSBL",
       );
+      if (opts.onListed) {
+        // A failing handler must not lose the state update below: the gauge
+        // and the `OutreachIpListed` alert still have to see the listing.
+        try {
+          await opts.onListed({
+            productionIp: opts.productionIp,
+            listedOn: listedOn.map((r) => ({ list: r.list, codes: r.codes })),
+          });
+        } catch (err) {
+          logger.error({ err, productionIp: opts.productionIp }, "outreach DNSBL listing handler failed");
+        }
+      }
     }
     if (lookupErrors.length > 0) {
       logger.warn(
@@ -256,12 +283,13 @@ export interface OutreachDnsblCronHandle {
 export function startOutreachDnsblCron(opts: {
   lists?: readonly string[];
   productionIp: string | undefined;
+  onListed?: OutreachDnsblListedHandler;
   intervalMs?: number;
   initialDelayMs?: number;
 }): OutreachDnsblCronHandle {
   const intervalMs = opts.intervalMs ?? 24 * 60 * 60 * 1000;
   async function tick(): Promise<OutreachDnsblState> {
-    return runOutreachDnsblCheck({ lists: opts.lists, productionIp: opts.productionIp });
+    return runOutreachDnsblCheck({ lists: opts.lists, productionIp: opts.productionIp, onListed: opts.onListed });
   }
   const initial = setTimeout(() => {
     void tick().catch((err) => logger.error({ err }, "outreach DNSBL initial check failed"));
