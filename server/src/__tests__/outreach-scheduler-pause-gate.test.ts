@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   createDb,
   companies,
   outreachProspects,
@@ -49,6 +50,7 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
   }, 60_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(outreachSenderPauses);
     await db.delete(outreachEvents);
     await db.delete(outreachMessages);
@@ -435,6 +437,56 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(outcomeFor(await runOutreachAutoPauseCheck(db), "listed@acme-oy.fi")?.decision.shouldPause).toBe(false);
     const again = await pauseAllSendersForDnsblListing(db, listing);
     expect(again.find((o) => o.senderIdentity === "listed@acme-oy.fi")?.newlyPaused).toBe(true);
+  });
+
+  // RK9-1289: a resume must not let a listed IP send until the next daily check.
+  it("the tick pauses a resumed identity again while the DNSBL listing stands (RK9-1289)", async () => {
+    companyId = await seedCompany();
+    const identity = "relisted@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const prospect = await seedProspect("relisted-q1@acme-oy.fi");
+    await seedMessage(seq.id, prospect.id, "queued");
+    const listing = { productionIp: "203.0.113.5", listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }] };
+
+    // Paused for another reason first: the listing found it already paused.
+    await pauseSender(db, { senderIdentity: identity, reason: "hard_bounce_rate" });
+    expect((await pauseAllSendersForDnsblListing(db, listing))[0]?.newlyPaused).toBe(false);
+    await resumeSender(db, identity, "user-1");
+
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(), { dnsblListing: listing }), identity);
+    expect(outcome?.newlyPaused).toBe(true);
+    expect(outcome?.decision.reason).toBe("dnsbl_listed");
+    expect(await listSendQueue(db, { unsubscribeBaseUrl: "https://acme-oy.fi" })).toHaveLength(0);
+
+    // Resumed after the IP is delisted: the tick leaves it running.
+    await resumeSender(db, identity, "user-1");
+    const delisted = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(), { dnsblListing: null }), identity);
+    expect(delisted?.decision.shouldPause).toBe(false);
+  });
+
+  // RK9-1289: automatic pauses leave an activity_log row, like the manual route.
+  it("automatic pauses write an outreach.sender.paused activity row per company (RK9-1289)", async () => {
+    companyId = await seedCompany();
+    const firstCompany = companyId;
+    await seedSequence("logged@acme-oy.fi");
+    companyId = await seedCompany();
+    await seedSequence("logged@acme-oy.fi"); // same identity used by a second company
+    const listing = { productionIp: "203.0.113.5", listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }] };
+
+    await pauseAllSendersForDnsblListing(db, listing);
+    const dnsblRows = await db.select().from(activityLog).where(eq(activityLog.action, "outreach.sender.paused"));
+    expect(dnsblRows.map((r) => r.companyId).sort()).toEqual([firstCompany, companyId].sort());
+    expect(dnsblRows[0]).toMatchObject({ actorType: "system", actorId: "outreach-dnsbl-check", entityType: "outreach_sender_pause" });
+    expect(dnsblRows[0]?.details).toMatchObject({ senderIdentity: "logged@acme-oy.fi", reason: "dnsbl_listed", automatic: true });
+
+    // An already-paused identity writes nothing new.
+    await pauseAllSendersForDnsblListing(db, listing);
+    expect(await db.select().from(activityLog)).toHaveLength(2);
+
+    await resumeSender(db, "logged@acme-oy.fi", "user-1");
+    await runOutreachAutoPauseCheck(db, new Date(), { dnsblListing: listing });
+    const tickRows = await db.select().from(activityLog).where(eq(activityLog.actorId, "outreach-auto-pause"));
+    expect(tickRows).toHaveLength(2);
   });
 
   it("listSendQueue excludes already-queued messages for a paused sender identity", async () => {

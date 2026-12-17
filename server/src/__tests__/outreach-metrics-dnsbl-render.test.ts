@@ -60,6 +60,7 @@ describe("renderOutreachPrometheusText — DNSBL gauges", () => {
   it("publishes a real listing when the list answers normally", async () => {
     resolve4Mock.mockImplementation(async (query: string) => {
       if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.startsWith("1.0.0.127")) throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
       if (query.includes("bl.spamcop.net")) return ["127.0.0.2"];
       throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
     });
@@ -70,5 +71,22 @@ describe("renderOutreachPrometheusText — DNSBL gauges", () => {
     expect(text).toContain('outreach_ip_listed{list="bl.spamcop.net"} 1');
     expect(text).toContain('outreach_ip_listed{list="zen.spamhaus.org"} 0');
     expect(text).toContain("outreach_dnsbl_selftest_ok 1");
+  });
+
+  // RK9-1289: a list that also lists 127.0.0.1 lists everything — no verdict.
+  it("publishes no verdict for a list that fails the RFC 5782 negative test", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.includes("bl.spamcop.net")) return ["127.0.0.2"]; // every query "listed"
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+    });
+
+    await runOutreachDnsblCheck({ lists: LISTS, productionIp: "203.0.113.5" });
+    const text = renderOutreachPrometheusText(EMPTY_METRICS);
+
+    expect(text).not.toContain('outreach_ip_listed{list="bl.spamcop.net"}');
+    expect(text).toContain('outreach_ip_listed{list="zen.spamhaus.org"} 0');
+    expect(text).toContain('outreach_dnsbl_list_ok{list="bl.spamcop.net"} 0');
+    expect(text).toContain("outreach_dnsbl_selftest_ok 0");
   });
 });

@@ -232,7 +232,7 @@ export function renderOutreachPrometheusText(metrics: OutreachPrometheusMetrics)
 
   if (dnsbl.selfTest.ok !== null) {
     lines.push(
-      "# HELP outreach_dnsbl_selftest_ok Whether the daily DNSBL canary self-test (127.0.0.2) succeeded (1=ok, 0=the check mechanism itself is broken).",
+      "# HELP outreach_dnsbl_selftest_ok Whether the daily DNSBL canary self-tests succeeded: 127.0.0.2 listed and 127.0.0.1 not listed on every list (1=ok, 0=the check mechanism itself is broken).",
     );
     lines.push("# TYPE outreach_dnsbl_selftest_ok gauge");
     lines.push(`outreach_dnsbl_selftest_ok ${dnsbl.selfTest.ok ? 1 : 0}`);
@@ -309,6 +309,19 @@ async function countTodayByIdentity(
   return Number(rows[0]?.count ?? 0);
 }
 
+/** Why `isDnsblListTrustworthy` said no, in the digest's words. */
+function blindReason(dnsbl: OutreachDnsblState, list: string): string {
+  const canary = dnsbl.selfTests.find((x) => x.list === list);
+  if (canary?.error) return canary.error;
+  if (!canary?.listed) return "canary ei listattu";
+  const negative = dnsbl.negativeSelfTests.find((x) => x.list === list);
+  // RK9-1289: RFC 5782 negative test — the list answers "listed" for everything.
+  if (negative?.listed) return "listaa myös 127.0.0.1";
+  if (negative?.error) return negative.error;
+  if (!negative) return "127.0.0.1-testi puuttuu";
+  return dnsbl.results.find((x) => x.list === list)?.error ?? "tuntematon";
+}
+
 /**
  * RK9-225: listings and blind lists are reported separately — "emme tiedä" is
  * not "puhdas". Returns `null` when every list is clean and trustworthy, so a
@@ -322,10 +335,7 @@ function formatDnsblDigestLine(dnsbl: OutreachDnsblState): string | null {
     parts.push(`LISTATTU ${listed.map((r) => `${r.list} (${r.codes.join(",")})`).join(", ")}`);
   }
   if (blind.length > 0) {
-    const detail = blind.map((r) => {
-      const result = dnsbl.results.find((x) => x.list === r.list);
-      return `${r.list} (${r.error ?? result?.error ?? "canary ei listattu"})`;
-    });
+    const detail = blind.map((r) => `${r.list} (${blindReason(dnsbl, r.list)})`);
     parts.push(`kysely ei onnistunut: ${detail.join(", ")}`);
   }
   if (parts.length === 0) return null;

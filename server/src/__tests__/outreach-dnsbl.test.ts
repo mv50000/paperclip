@@ -17,6 +17,7 @@ vi.mock("node:dns/promises", () => ({
 
 import {
   checkDnsbl,
+  currentDnsblListing,
   getOutreachDnsblState,
   isDnsblListTrustworthy,
   OUTREACH_DNSBL_CANARY_IP,
@@ -131,14 +132,81 @@ describe("checkDnsbl", () => {
   });
 });
 
+function notFound(): Error {
+  return Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+}
+
 describe("runOutreachDnsblCheck", () => {
   afterEach(resetAll);
 
-  it("runs the canary self-test and reports ok when the canary is listed", async () => {
+  // RK9-1289: RFC 5782 negative test. A list (or a sinkhole resolver) that
+  // answers "listed" for every query must not pause sending.
+  it("does not trust or act on a list that also lists 127.0.0.1", async () => {
     resolve4Mock.mockResolvedValue(["127.0.0.2"]); // every query "listed"
+    const onListed = vi.fn(async () => undefined);
+    const state = await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5", onListed });
+    expect(state.selfTest.ok).toBe(false);
+    expect(state.negativeSelfTests[0]).toMatchObject({ list: "zen.spamhaus.org", listed: true });
+    expect(isDnsblListTrustworthy(state, "zen.spamhaus.org")).toBe(false);
+    expect(currentDnsblListing(state)).toBeNull();
+    expect(onListed).not.toHaveBeenCalled();
+  });
+
+  it("does not trust a list whose negative lookup failed", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.startsWith("1.0.0.127")) throw Object.assign(new Error("timeout"), { code: "ETIMEOUT" });
+      return ["127.0.0.4"];
+    });
+    const onListed = vi.fn(async () => undefined);
+    const state = await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5", onListed });
+    expect(state.selfTest.ok).toBe(false);
+    expect(isDnsblListTrustworthy(state, "zen.spamhaus.org")).toBe(false);
+    expect(onListed).not.toHaveBeenCalled();
+  });
+
+  it("exposes the trustworthy listing for the auto-pause tick and the resume route", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.includes("zen.spamhaus.org") && !query.startsWith("1.0.0.127")) return ["127.0.0.4"];
+      throw notFound();
+    });
+    await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org", "bl.spamcop.net"], productionIp: "203.0.113.5" });
+    expect(currentDnsblListing()).toEqual({
+      productionIp: "203.0.113.5",
+      listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.4"] }],
+    });
+  });
+
+  // RK9-1289: a hanging DB call in the handler must not stall the check.
+  it("stops waiting for a hanging onListed handler and keeps the fresh state", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.startsWith("1.0.0.127")) throw notFound();
+      return ["127.0.0.4"];
+    });
+    const onListed = vi.fn(() => new Promise<never>(() => {}));
+    const before = Date.now();
+    const state = await runOutreachDnsblCheck({
+      lists: ["zen.spamhaus.org"],
+      productionIp: "203.0.113.5",
+      onListed,
+      onListedTimeoutMs: 20,
+    });
+    expect(onListed).toHaveBeenCalledTimes(1);
+    expect(state.checkedAt?.getTime()).toBeGreaterThanOrEqual(before - 1000);
+    expect(state.results[0]).toMatchObject({ listed: true });
+  });
+
+  it("runs the canary self-test and reports ok when the canary is listed", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      throw notFound();
+    });
     const state = await runOutreachDnsblCheck({ productionIp: undefined });
     expect(state.selfTest.ok).toBe(true);
     expect(state.selfTests).toHaveLength(3); // one canary lookup per default list
+    expect(state.negativeSelfTests).toHaveLength(3); // one 127.0.0.1 lookup per default list
     expect(state.results).toEqual([]);
     expect(state.productionIp).toBeNull();
   });
@@ -152,6 +220,7 @@ describe("runOutreachDnsblCheck", () => {
   it("checks every configured list against the production IP when one is set", async () => {
     resolve4Mock.mockImplementation(async (query: string) => {
       if (query.startsWith("2.0.0.127")) return ["127.0.0.2"]; // canary always listed
+      if (query.startsWith("1.0.0.127")) throw notFound(); // negative canary never listed
       if (query.includes("zen.spamhaus.org")) return ["127.0.0.2"]; // production IP listed on this one
       throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
     });
@@ -173,6 +242,7 @@ describe("runOutreachDnsblCheck", () => {
   it("calls onListed with the trustworthy listings only", async () => {
     resolve4Mock.mockImplementation(async (query: string) => {
       if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.startsWith("1.0.0.127")) throw notFound();
       if (query.includes("zen.spamhaus.org")) return ["127.0.0.4"];
       throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
     });
@@ -208,6 +278,7 @@ describe("runOutreachDnsblCheck", () => {
   it("still records the listing when onListed throws", async () => {
     resolve4Mock.mockImplementation(async (query: string) => {
       if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.startsWith("1.0.0.127")) throw notFound();
       return ["127.0.0.4"];
     });
     const onListed = vi.fn(async () => {
