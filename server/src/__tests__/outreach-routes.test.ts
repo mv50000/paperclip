@@ -653,6 +653,7 @@ describe("outreach routes", { sequential: true }, () => {
     expect(mockOutreach.listActivePauses).not.toHaveBeenCalled();
     expect(mockOutreach.pauseSender).not.toHaveBeenCalled();
     expect(mockOutreach.resumeSender).not.toHaveBeenCalled();
+    expect(mockOutreach.recheckOutreachDnsbl).not.toHaveBeenCalled();
   });
 
   it("board actors can list active pauses", async () => {
@@ -708,10 +709,11 @@ describe("outreach routes", { sequential: true }, () => {
   });
 
   it("resume re-runs the DNSBL check once and goes ahead when the IP is now delisted", async () => {
-    mockOutreach.currentDnsblListing
-      .mockReturnValueOnce({ productionIp: "203.0.113.5", listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }] } as never)
-      .mockReturnValueOnce(null);
-    mockOutreach.recheckOutreachDnsbl.mockReturnValueOnce(Promise.resolve({}) as never);
+    mockOutreach.currentDnsblListing.mockReturnValueOnce({
+      productionIp: "203.0.113.5",
+      listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }],
+    } as never);
+    mockOutreach.recheckOutreachDnsbl.mockReturnValueOnce(Promise.resolve(null) as never);
     mockOutreach.resumeSender.mockResolvedValueOnce({
       ok: true,
       pause: { id: "p1", senderIdentity: "a@b.fi", resumedAt: new Date().toISOString() },
@@ -727,8 +729,8 @@ describe("outreach routes", { sequential: true }, () => {
 
   it("resume stays refused when the re-run check still finds the listing", async () => {
     const listing = { productionIp: "203.0.113.5", listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }] };
-    mockOutreach.currentDnsblListing.mockReturnValueOnce(listing as never).mockReturnValueOnce(listing as never);
-    mockOutreach.recheckOutreachDnsbl.mockReturnValueOnce(Promise.resolve({}) as never);
+    mockOutreach.currentDnsblListing.mockReturnValueOnce(listing as never);
+    mockOutreach.recheckOutreachDnsbl.mockReturnValueOnce(Promise.resolve(listing) as never);
     const app = await createApp();
     const res = await requestApp(app, (base) =>
       request(base).post("/api/companies/company-1/outreach/senders/a%40b.fi/resume").send({}),

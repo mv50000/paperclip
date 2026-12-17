@@ -344,22 +344,44 @@ export async function runOutreachDnsblCheck(opts: RunDnsblCheckOpts): Promise<Ou
 // RK9-1289: the running cron's options, so the resume route can re-run the
 // check on demand (`recheckOutreachDnsbl`). `null` while no cron runs.
 let cronCheckOpts: RunDnsblCheckOpts | null = null;
-let recheckInFlight: Promise<OutreachDnsblState> | null = null;
+let checkInFlight: Promise<OutreachDnsblState> | null = null;
 
-/**
- * RK9-1289: re-runs the DNSBL check now with the cron's options, or returns
- * `null` when the check is not enabled. Concurrent callers share one run. The
- * resume route calls it while a listing stands, so an operator can resume as
- * soon as the IP is delisted instead of waiting up to a day for the cron.
- */
-export function recheckOutreachDnsbl(): Promise<OutreachDnsblState> | null {
-  if (!cronCheckOpts) return null;
-  if (!recheckInFlight) {
-    recheckInFlight = runOutreachDnsblCheck(cronCheckOpts).finally(() => {
-      recheckInFlight = null;
+/** One check at a time: the daily tick and a resume recheck share a run, so neither overwrites the other's newer result. */
+function runSharedCheck(opts: RunDnsblCheckOpts): Promise<OutreachDnsblState> {
+  if (!checkInFlight) {
+    checkInFlight = runOutreachDnsblCheck(opts).finally(() => {
+      checkInFlight = null;
     });
   }
-  return recheckInFlight;
+  return checkInFlight;
+}
+
+/** True only when `dnsbl` proves every list of `previous` clean: trustworthy, and the same IP answered "not listed" without error. */
+function isListingCleared(dnsbl: OutreachDnsblState, previous: OutreachDnsblListing): boolean {
+  if (dnsbl.productionIp !== previous.productionIp) return false;
+  return previous.listedOn.every(({ list }) => {
+    if (!isDnsblListTrustworthy(dnsbl, list)) return false;
+    const result = dnsbl.results.find((r) => r.list === list);
+    return result !== undefined && !result.listed && result.error === null;
+  });
+}
+
+/**
+ * RK9-1289: re-runs the DNSBL check now with the cron's options and resolves
+ * to the listing that still blocks a resume, or `null` when the recheck
+ * proved every list of `previous` clean. Fails closed: a lookup that failed
+ * or a list that became untrustworthy keeps `previous`. Returns `null`
+ * without a promise when the check is not enabled. The resume route calls it
+ * while a listing stands, so an operator can resume as soon as the IP is
+ * delisted instead of waiting up to a day for the cron.
+ */
+export function recheckOutreachDnsbl(previous: OutreachDnsblListing): Promise<OutreachDnsblListing | null> | null {
+  if (!cronCheckOpts) return null;
+  return runSharedCheck(cronCheckOpts).then((dnsbl) => {
+    const listing = currentDnsblListing(dnsbl);
+    if (listing) return listing;
+    return isListingCleared(dnsbl, previous) ? null : previous;
+  });
 }
 
 /** Test seam: makes `recheckOutreachDnsbl` use these options (or none). */
@@ -389,7 +411,7 @@ export function startOutreachDnsblCron(opts: {
   const checkOpts: RunDnsblCheckOpts = { lists: opts.lists, productionIp: opts.productionIp, onListed: opts.onListed };
   cronCheckOpts = checkOpts;
   async function tick(): Promise<OutreachDnsblState> {
-    return runOutreachDnsblCheck(checkOpts);
+    return runSharedCheck(checkOpts);
   }
   const initial = setTimeout(() => {
     void tick().catch((err) => logger.error({ err }, "outreach DNSBL initial check failed"));

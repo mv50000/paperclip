@@ -618,7 +618,8 @@ export function outreachRoutes(db: Db) {
   // trustworthy list, resume is refused with 409 `dnsbl_listed`: every
   // identity sends from that IP, and the 60 s auto-pause tick would pause it
   // again anyway. Before refusing, the route re-runs the check once, so a
-  // resume works as soon as the IP is delisted.
+  // resume works as soon as the IP is delisted. The recheck fails closed: only
+  // a clean, trustworthy answer for every listed list lets the resume through.
   router.post(
     "/companies/:companyId/outreach/senders/:senderIdentity/resume",
     validate(resumeOutreachSenderSchema),
@@ -629,11 +630,8 @@ export function outreachRoutes(db: Db) {
       const senderIdentity = decodeURIComponent(req.params.senderIdentity as string);
       let listing = currentDnsblListing();
       if (listing) {
-        const recheck = recheckOutreachDnsbl();
-        if (recheck) {
-          await recheck;
-          listing = currentDnsblListing();
-        }
+        const recheck = recheckOutreachDnsbl(listing);
+        if (recheck) listing = await recheck;
       }
       if (listing) {
         res.status(409).json({ error: "dnsbl_listed", productionIp: listing.productionIp, listedOn: listing.listedOn });

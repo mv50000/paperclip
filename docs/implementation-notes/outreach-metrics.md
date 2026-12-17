@@ -338,10 +338,12 @@ the column is free text, so there is no migration.
   `dnsbl_listed` while it is non-null: one resumed from a bounce pause the
   listing found already in place, one resumed from a `dnsbl_listed` pause, and
   one added after the check. While the listing stands, the resume route
-  first re-runs the check (`dnsbl.ts#recheckOutreachDnsbl`, one shared run
-  for concurrent callers). If the IP is still listed it refuses with
-  `409 { error: "dnsbl_listed", productionIp, listedOn }`; if it was
-  delisted, the resume goes ahead at once. A check writes its whole state in
+  first re-runs the check (`dnsbl.ts#recheckOutreachDnsbl`). The daily tick
+  and every recheck share one run at a time. The recheck fails closed: the
+  resume goes ahead only when every list of the earlier listing is
+  trustworthy again and answers "not listed" without error for the same IP.
+  Otherwise (still listed, a lookup failed, a list turned blind) it refuses
+  with `409 { error: "dnsbl_listed", productionIp, listedOn }`. A check writes its whole state in
   one synchronous step after all lookups, so the tick never sees today's
   canary results mixed with yesterday's reputation results.
 - **Known gaps** (Low, left as they are): for ~60 s after a restart the
