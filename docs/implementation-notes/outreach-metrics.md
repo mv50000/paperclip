@@ -150,7 +150,7 @@ the identity is resumed.
 no expiry column and nothing in this codebase ever sets `resumedAt` except
 `POST /api/companies/:companyId/outreach/senders/:senderIdentity/resume`,
 which is `assertBoard`-gated (agent keys cannot call it). This holds for
-*all three* auto-pause reasons, including `delivery_error_rate` — the issue
+every auto-pause reason (since RK9-1226 also `dnsbl_listed`), including `delivery_error_rate` — the issue
 text's "pause 24h" for that rule is read as "evaluate the rate over a 24h
 window" (see `OUTREACH_DELIVERY_ERROR_WINDOW_HOURS`), not "auto-resume after
 24h": a later, more specific instruction from the operator confirmed "resume
@@ -170,15 +170,16 @@ identity again, and the operator had to wait for the bounce to age out (the
   resumed complaint pause does not acknowledge bounces: the other count was
   not in that pause's `detail`.
 - The bound is `pausedAt`, not `resumedAt`. A bounce or complaint recorded
-  while the identity is paused pauses it again after the resume, and a
-  second resume acknowledges it.
+  while the identity is paused counts after the resume, and a second resume
+  acknowledges it. A complaint pauses again at once; since RK9-1226 a bounce
+  pauses again only together with a second unacknowledged bounce.
 - The comparison uses the event's `created_at`, not `occurredAt`, which a
   board user can backdate through the events route.
 - The sent count keeps the full 7 days, so a synchronous 5xx (never a `sent`
   row) is not hidden. After a resume a new bounce is counted without the
   acknowledged ones, against a week of sends. Each resume therefore grants a
-  fresh 2 % allowance; this is acceptable only because a resume is a human
-  action.
+  fresh 2 % allowance, and since RK9-1226 one bounce on top of it (the floor
+  of two); this is acceptable only because a resume is a human action.
 - A resumed `delivery_error_rate` pause acknowledges the 4xx rows whose
   last attempt was before that pause started (RK9-1124; the bound is on
   `updatedAt`, which every retry bumps). Before this the queued rows that

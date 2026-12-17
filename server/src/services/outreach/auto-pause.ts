@@ -141,7 +141,8 @@ async function countDeliveryErrors(
  *    4xx rows last tried before it started (RK9-1124). `manual` (the deploy
  *    cutover) acknowledges nothing;
  *  - the bound is `pausedAt`, not `resumedAt`: an event recorded WHILE the
- *    identity was paused pauses it again after the resume;
+ *    identity was paused counts again after the resume (a bounce pauses
+ *    only with a second one, RK9-1226 `OUTREACH_HARD_BOUNCE_MIN_COUNT`);
  *  - the comparison is on the event's `created_at` (DB clock, like
  *    `pausedAt`), not on `occurredAt`, which a board user can backdate;
  *  - the sent count keeps the full window, so one new bounce is still
