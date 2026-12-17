@@ -272,18 +272,20 @@ export async function runOutreachDnsblCheck(opts: RunDnsblCheckOpts): Promise<Ou
   const lists = opts.lists ?? OUTREACH_DNSBL_DEFAULT_LISTS;
   const now = new Date();
 
-  const [selfTests, negativeSelfTests] = await Promise.all([
+  // RK9-1289: every lookup finishes before `state` changes. The 60 s
+  // auto-pause tick and the resume route read `state` at any moment, and a
+  // mix of today's canary results with yesterday's reputation results could
+  // turn a listing that was untrustworthy yesterday into a pause today.
+  const [selfTests, negativeSelfTests, results] = await Promise.all([
     checkAllDnsbl(lists, OUTREACH_DNSBL_CANARY_IP),
     checkAllDnsbl(lists, OUTREACH_DNSBL_NEGATIVE_CANARY_IP),
+    opts.productionIp ? checkAllDnsbl(lists, opts.productionIp) : Promise.resolve([] as DnsblLookupResult[]),
   ]);
-  state.selfTests = selfTests;
-  state.negativeSelfTests = negativeSelfTests;
   const blind = selfTests.filter((r) => !r.listed || r.error !== null);
   // RK9-1289: a list that lists 127.0.0.1 (or whose negative lookup failed) is
   // as useless as a blind one, so the self-test as a whole fails.
   const listsEverything = negativeSelfTests.filter((r) => r.listed || r.error !== null);
   const selfTestOk = selfTests.length > 0 && blind.length === 0 && listsEverything.length === 0;
-  state.selfTest = { checkedAt: now, ok: selfTestOk };
   if (blind.length > 0) {
     logger.error(
       { blind: blind.map((r) => ({ list: r.list, error: r.error, codes: r.codes })) },
@@ -297,22 +299,22 @@ export async function runOutreachDnsblCheck(opts: RunDnsblCheckOpts): Promise<Ou
     );
   }
 
-  if (opts.productionIp) {
-    state.results = await checkAllDnsbl(lists, opts.productionIp);
-    state.productionIp = opts.productionIp;
-    const lookupErrors = state.results.filter((r) => r.error !== null);
-    if (lookupErrors.length > 0) {
-      logger.warn(
-        { productionIp: opts.productionIp, lookupErrors: lookupErrors.map((r) => ({ list: r.list, error: r.error })) },
-        "outreach DNSBL lookup could not be completed for some lists — their reputation is unknown, not clean",
-      );
-    }
-  } else {
-    state.results = [];
-    state.productionIp = null;
+  const lookupErrors = results.filter((r) => r.error !== null);
+  if (opts.productionIp && lookupErrors.length > 0) {
+    logger.warn(
+      { productionIp: opts.productionIp, lookupErrors: lookupErrors.map((r) => ({ list: r.list, error: r.error })) },
+      "outreach DNSBL lookup could not be completed for some lists — their reputation is unknown, not clean",
+    );
   }
-  // RK9-1289: the state is complete before the handler runs, so a hanging
-  // handler cannot leave `checkedAt` (and the gauges) on the previous day.
+
+  // One synchronous block: no reader sees a half-updated state. It is also
+  // complete before the handler runs, so a hanging handler cannot leave
+  // `checkedAt` (and the gauges) on the previous day.
+  state.selfTests = selfTests;
+  state.negativeSelfTests = negativeSelfTests;
+  state.selfTest = { checkedAt: now, ok: selfTestOk };
+  state.results = results;
+  state.productionIp = opts.productionIp ?? null;
   state.checkedAt = now;
 
   const listing = currentDnsblListing(state);
@@ -339,6 +341,32 @@ export async function runOutreachDnsblCheck(opts: RunDnsblCheckOpts): Promise<Ou
   return state;
 }
 
+// RK9-1289: the running cron's options, so the resume route can re-run the
+// check on demand (`recheckOutreachDnsbl`). `null` while no cron runs.
+let cronCheckOpts: RunDnsblCheckOpts | null = null;
+let recheckInFlight: Promise<OutreachDnsblState> | null = null;
+
+/**
+ * RK9-1289: re-runs the DNSBL check now with the cron's options, or returns
+ * `null` when the check is not enabled. Concurrent callers share one run. The
+ * resume route calls it while a listing stands, so an operator can resume as
+ * soon as the IP is delisted instead of waiting up to a day for the cron.
+ */
+export function recheckOutreachDnsbl(): Promise<OutreachDnsblState> | null {
+  if (!cronCheckOpts) return null;
+  if (!recheckInFlight) {
+    recheckInFlight = runOutreachDnsblCheck(cronCheckOpts).finally(() => {
+      recheckInFlight = null;
+    });
+  }
+  return recheckInFlight;
+}
+
+/** Test seam: makes `recheckOutreachDnsbl` use these options (or none). */
+export function setOutreachDnsblRecheckOpts(opts: RunDnsblCheckOpts | null): void {
+  cronCheckOpts = opts;
+}
+
 export interface OutreachDnsblCronHandle {
   stop(): void;
   runNow(): Promise<OutreachDnsblState>;
@@ -358,8 +386,10 @@ export function startOutreachDnsblCron(opts: {
   initialDelayMs?: number;
 }): OutreachDnsblCronHandle {
   const intervalMs = opts.intervalMs ?? 24 * 60 * 60 * 1000;
+  const checkOpts: RunDnsblCheckOpts = { lists: opts.lists, productionIp: opts.productionIp, onListed: opts.onListed };
+  cronCheckOpts = checkOpts;
   async function tick(): Promise<OutreachDnsblState> {
-    return runOutreachDnsblCheck({ lists: opts.lists, productionIp: opts.productionIp, onListed: opts.onListed });
+    return runOutreachDnsblCheck(checkOpts);
   }
   const initial = setTimeout(() => {
     void tick().catch((err) => logger.error({ err }, "outreach DNSBL initial check failed"));
@@ -374,6 +404,7 @@ export function startOutreachDnsblCron(opts: {
     stop: () => {
       clearTimeout(initial);
       clearInterval(interval);
+      if (cronCheckOpts === checkOpts) cronCheckOpts = null;
     },
     runNow: tick,
   };

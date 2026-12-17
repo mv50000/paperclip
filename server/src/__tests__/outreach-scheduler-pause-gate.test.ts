@@ -25,6 +25,7 @@ import { okResolver } from "./helpers/recipient-domain-resolver.js";
 import { queueDueMessages, listSendQueue } from "../services/outreach/scheduler.js";
 import { pauseSender, resumeSender } from "../services/outreach/sender-pauses.js";
 import { pauseAllSendersForDnsblListing, runOutreachAutoPauseCheck } from "../services/outreach/auto-pause.js";
+import { getOutreachDnsblState } from "../services/outreach/dnsbl.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -462,6 +463,30 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     await resumeSender(db, identity, "user-1");
     const delisted = outcomeFor(await runOutreachAutoPauseCheck(db, new Date(), { dnsblListing: null }), identity);
     expect(delisted?.decision.shouldPause).toBe(false);
+  });
+
+  // RK9-1289 (verifier L3): without the test seam the tick reads the last
+  // daily check's in-process state.
+  it("the tick reads the daily DNSBL check's listing by default (RK9-1289)", async () => {
+    companyId = await seedCompany();
+    const identity = "default-path@acme-oy.fi";
+    await seedSequence(identity);
+    const state = getOutreachDnsblState();
+    const saved = { ...state };
+    const ok = (list: string, ip: string, listed: boolean) => ({ list, ip, listed, codes: listed ? ["127.0.0.2"] : [], error: null, viaAuthoritative: false });
+    Object.assign(state, {
+      productionIp: "203.0.113.5",
+      selfTests: [ok("zen.spamhaus.org", "127.0.0.2", true)],
+      negativeSelfTests: [ok("zen.spamhaus.org", "127.0.0.1", false)],
+      results: [ok("zen.spamhaus.org", "203.0.113.5", true)],
+    });
+    try {
+      const outcome = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+      expect(outcome?.newlyPaused).toBe(true);
+      expect(outcome?.decision.reason).toBe("dnsbl_listed");
+    } finally {
+      Object.assign(state, saved);
+    }
   });
 
   // RK9-1289: automatic pauses leave an activity_log row, like the manual route.

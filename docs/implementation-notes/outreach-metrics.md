@@ -337,10 +337,18 @@ the column is free text, so there is no migration.
   (`runOutreachAutoPauseCheck`) pauses any running identity with
   `dnsbl_listed` while it is non-null: one resumed from a bounce pause the
   listing found already in place, one resumed from a `dnsbl_listed` pause, and
-  one added after the check. The resume route refuses with
-  `409 { error: "dnsbl_listed", productionIp, listedOn }` while the listing
-  stands. The pause therefore lasts until a check finds the IP delisted: the
-  next daily run, or the run ~60 s after a restart (the state is in-process).
+  one added after the check. While the listing stands, the resume route
+  first re-runs the check (`dnsbl.ts#recheckOutreachDnsbl`, one shared run
+  for concurrent callers). If the IP is still listed it refuses with
+  `409 { error: "dnsbl_listed", productionIp, listedOn }`; if it was
+  delisted, the resume goes ahead at once. A check writes its whole state in
+  one synchronous step after all lookups, so the tick never sees today's
+  canary results mixed with yesterday's reputation results.
+- **Known gaps** (Low, left as they are): for ~60 s after a restart the
+  state is empty, so a resume goes through and a listed IP can send until
+  the initial check pauses again; an identity added while the listing stands
+  can send until the next 60 s tick; a transient 127.0.0.1 lookup failure
+  makes that list untrustworthy for the day.
 - **Activity log.** Every automatic pause (rate rules, DNSBL tick, daily
   DNSBL mass pause) writes `outreach.sender.paused` with `actorType: system`,
   `actorId` `outreach-auto-pause` or `outreach-dnsbl-check`, and

@@ -222,7 +222,7 @@ export function renderOutreachPrometheusText(metrics: OutreachPrometheusMetrics)
 
   if (dnsbl.selfTests.length > 0) {
     lines.push(
-      "# HELP outreach_dnsbl_list_ok Whether this DNSBL can be trusted right now (1=canary self-test and reputation lookup both succeeded, 0=we are blind to this list).",
+      "# HELP outreach_dnsbl_list_ok Whether this DNSBL can be trusted right now (1=127.0.0.2 listed, 127.0.0.1 not listed and the reputation lookup succeeded, 0=we are blind to this list).",
     );
     lines.push("# TYPE outreach_dnsbl_list_ok gauge");
     for (const r of dnsbl.selfTests) {

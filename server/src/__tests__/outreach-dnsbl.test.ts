@@ -21,8 +21,10 @@ import {
   getOutreachDnsblState,
   isDnsblListTrustworthy,
   OUTREACH_DNSBL_CANARY_IP,
+  recheckOutreachDnsbl,
   resetDnsblAuthoritativeCache,
   runOutreachDnsblCheck,
+  setOutreachDnsblRecheckOpts,
 } from "../services/outreach/dnsbl.js";
 
 function resetAll(): void {
@@ -176,6 +178,52 @@ describe("runOutreachDnsblCheck", () => {
       productionIp: "203.0.113.5",
       listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.4"] }],
     });
+  });
+
+  // RK9-1289 (verifier M1): a reader during a check sees the old state whole,
+  // never today's canaries mixed with yesterday's reputation results.
+  it("does not expose a half-updated state while a check is in progress", async () => {
+    resolve4Mock.mockResolvedValue(["127.0.0.2"]); // day N: the list lists everything
+    await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5" });
+    expect(currentDnsblListing()).toBeNull();
+
+    let release!: () => void;
+    const productionLookup = new Promise<never>((_, reject) => {
+      release = () => reject(notFound());
+    });
+    resolve4Mock.mockReset();
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.startsWith("1.0.0.127")) throw notFound();
+      return productionLookup; // day N+1: fixed, the IP is not listed
+    });
+    const running = runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(currentDnsblListing()).toBeNull();
+    release();
+    await running;
+    expect(currentDnsblListing()).toBeNull();
+  });
+
+  it("recheckOutreachDnsbl is off without a cron and shares one run between callers", async () => {
+    setOutreachDnsblRecheckOpts(null);
+    expect(recheckOutreachDnsbl()).toBeNull();
+
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      throw notFound();
+    });
+    setOutreachDnsblRecheckOpts({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5" });
+    try {
+      const first = recheckOutreachDnsbl();
+      const second = recheckOutreachDnsbl();
+      expect(first).toBe(second);
+      const state = await first;
+      expect(state?.productionIp).toBe("203.0.113.5");
+      expect(resolve4Mock).toHaveBeenCalledTimes(3); // canary, negative canary, production IP: once each
+    } finally {
+      setOutreachDnsblRecheckOpts(null);
+    }
   });
 
   // RK9-1289: a hanging DB call in the handler must not stall the check.
