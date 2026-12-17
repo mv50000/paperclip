@@ -82,8 +82,14 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
         if (agentId) {
           // Activation applies the payload's config, so the approver must
           // have seen it. Without it the agent would run its stored config,
-          // which the approval view never showed (RK9-1296).
-          if (approval) assertHirePayloadCarriesAppliedConfig(payload);
+          // which the approval view never showed. The view redacts the
+          // payload, so a value that redaction changes was not seen either;
+          // built-in provisioning stores the caller's config unredacted
+          // (RK9-1296, same rule as RK9-1263 below).
+          if (approval) {
+            assertHirePayloadCarriesAppliedConfig(payload);
+            assertHirePayloadVisibleInApprovalView(payload);
+          }
           const activated = await records.activatePendingApproval(agentId, approval ? payload : null, approval ? approval.requestedByUserId : userId);
           if (!approval) applied = activated?.activated ?? false;
         } else {
