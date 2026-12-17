@@ -2,6 +2,7 @@ import { agentAppearanceSchema } from "@paperclipai/shared";
 import { approvals, type Db } from "@paperclipai/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../../../errors.js";
+import { assertHirePayloadVisibleInApprovalView } from "../../../lib/hire-approval-visibility.js";
 import { approvalResolutionRecords, resolvableApprovalStatuses } from "../../../lib/approval-records.js";
 import { agentRecords } from "./records.js";
 import { createLifecycleStore } from "./postgres.js";
@@ -51,6 +52,10 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
           const activated = await records.activatePendingApproval(agentId, approval ? payload : null, approval ? approval.requestedByUserId : userId);
           if (!approval) applied = activated?.activated ?? false;
         } else {
+          // The agent is built from the stored payload. Refuse when the
+          // approval view showed anything else, including approvals stored
+          // before creation-time validation existed (RK9-1263).
+          assertHirePayloadVisibleInApprovalView(payload);
           const created = await records.create(companyId, {
             name: String(payload.name ?? "New Agent"),
             appearance: payload.appearance == null ? undefined : agentAppearanceSchema.parse(payload.appearance),

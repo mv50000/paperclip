@@ -145,7 +145,9 @@ describe("approvalService resolution idempotency", () => {
           env: {
             API_KEY: {
               type: "secret_ref",
-              secretId: "secret-1",
+              // Real secret ids are UUIDs; the approval view only shows a
+              // UUID reference unchanged, and a hire must be fully visible.
+              secretId: "44444444-4444-4444-8444-444444444444",
               version: "latest",
             },
           },
