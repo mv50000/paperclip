@@ -743,44 +743,144 @@ function sanitizeValue(value: unknown): unknown {
       : redactSensitiveText(value);
   }
   if (Array.isArray(value)) return value.map(sanitizeValue);
+  const binding = sanitizeBinding(value, false);
+  if (binding !== undefined) return binding;
+  if (!isPlainObject(value)) return value;
+  return sanitizeRecord(value);
+}
+
+const PLAIN_BINDING_KEYS = new Set(["type", "value"]);
+const SECRET_REF_BINDING_KEYS = new Set([
+  "type",
+  "secretId",
+  "version",
+  "projectionClass",
+  "projectionAllowlistKey",
+]);
+const USER_SECRET_REF_BINDING_KEYS = new Set([
+  "type",
+  "key",
+  "version",
+  "required",
+  "allowMissingOverride",
+]);
+
+/**
+ * Keys of a binding-shaped object that the binding projection does not know.
+ *
+ * Callers such as the approval view show the redacted payload while the
+ * approval later acts on the stored payload. Dropping these keys would let a
+ * binding-shaped object hide fields that still run, for example a
+ * `hire_agent` adapterConfig `{type: "plain", value, command}` (RK9-1263).
+ * Every unknown key therefore stays in the projection. Outside a secret
+ * context its value goes through the normal record sanitizer, the same as
+ * any other payload object. Inside a secret context (a secret-named key or an
+ * agent env binding) only the key name stays and the value is redacted.
+ */
+function bindingSiblings(
+  value: Record<string, unknown>,
+  knownKeys: ReadonlySet<string>,
+  secretContext: boolean,
+): Record<string, unknown> {
+  const siblings: Record<string, unknown> = {};
+  for (const [key, sibling] of Object.entries(value)) {
+    if (!knownKeys.has(key)) siblings[key] = sibling;
+  }
+  if (Object.keys(siblings).length === 0) return siblings;
+  if (secretContext) {
+    return Object.fromEntries(
+      Object.keys(siblings).map((key) => [key, REDACTED_EVENT_VALUE]),
+    );
+  }
+  return sanitizeRecord(siblings);
+}
+
+/**
+ * A known binding field that is present but not safe to show is marked
+ * instead of dropped, so the reader still sees that the stored binding
+ * carries it.
+ */
+function markedBindingField(
+  value: Record<string, unknown>,
+  key: string,
+  safe: Record<string, unknown> | null,
+): Record<string, unknown> {
+  if (safe) return safe;
+  return value[key] === undefined ? {} : { [key]: REDACTED_EVENT_VALUE };
+}
+
+function sanitizeBinding(
+  value: unknown,
+  secretContext: boolean,
+): Record<string, unknown> | undefined {
   if (isSecretRefBinding(value)) {
     const version = safeSecretVersion(value.version);
     return {
+      ...bindingSiblings(value, SECRET_REF_BINDING_KEYS, secretContext),
       type: "secret_ref",
       secretId: value.secretId,
-      ...(version === undefined ? {} : { version }),
-      ...(value.projectionClass === "unclassified" ||
-      value.projectionClass === "class_3_static_lease"
-        ? { projectionClass: value.projectionClass }
-        : {}),
-      ...(value.projectionAllowlistKey === null
-        ? { projectionAllowlistKey: null }
-        : typeof value.projectionAllowlistKey === "string" &&
-            PROJECTION_ALLOWLIST_KEY_RE.test(value.projectionAllowlistKey) &&
-            redactSensitiveText(value.projectionAllowlistKey) ===
-              value.projectionAllowlistKey
-          ? { projectionAllowlistKey: value.projectionAllowlistKey }
-          : {}),
+      ...markedBindingField(
+        value,
+        "version",
+        version === undefined ? null : { version },
+      ),
+      ...markedBindingField(
+        value,
+        "projectionClass",
+        value.projectionClass === "unclassified" ||
+          value.projectionClass === "class_3_static_lease"
+          ? { projectionClass: value.projectionClass }
+          : null,
+      ),
+      ...markedBindingField(
+        value,
+        "projectionAllowlistKey",
+        value.projectionAllowlistKey === null
+          ? { projectionAllowlistKey: null }
+          : typeof value.projectionAllowlistKey === "string" &&
+              PROJECTION_ALLOWLIST_KEY_RE.test(value.projectionAllowlistKey) &&
+              redactSensitiveText(value.projectionAllowlistKey) ===
+                value.projectionAllowlistKey
+            ? { projectionAllowlistKey: value.projectionAllowlistKey }
+            : null,
+      ),
     };
   }
   if (isUserSecretRefBinding(value)) {
     const version = safeSecretVersion(value.version);
     return {
+      ...bindingSiblings(value, USER_SECRET_REF_BINDING_KEYS, secretContext),
       type: "user_secret_ref",
       key: value.key,
-      ...(version === undefined ? {} : { version }),
-      ...(typeof value.required === "boolean"
-        ? { required: value.required }
-        : {}),
-      ...(typeof value.allowMissingOverride === "boolean"
-        ? { allowMissingOverride: value.allowMissingOverride }
-        : {}),
+      ...markedBindingField(
+        value,
+        "version",
+        version === undefined ? null : { version },
+      ),
+      ...markedBindingField(
+        value,
+        "required",
+        typeof value.required === "boolean"
+          ? { required: value.required }
+          : null,
+      ),
+      ...markedBindingField(
+        value,
+        "allowMissingOverride",
+        typeof value.allowMissingOverride === "boolean"
+          ? { allowMissingOverride: value.allowMissingOverride }
+          : null,
+      ),
     };
   }
-  if (isPlainBinding(value))
-    return { type: "plain", value: sanitizeValue(value.value) };
-  if (!isPlainObject(value)) return value;
-  return sanitizeRecord(value);
+  if (isPlainBinding(value)) {
+    return {
+      ...bindingSiblings(value, PLAIN_BINDING_KEYS, secretContext),
+      type: "plain",
+      value: secretContext ? REDACTED_EVENT_VALUE : sanitizeValue(value.value),
+    };
+  }
+  return undefined;
 }
 
 const SECRET_REFERENCE_ID_RE =
@@ -896,19 +996,8 @@ export function sanitizeRecord(
       !AUDIT_REASON_PAYLOAD_KEY_RE.test(key) &&
       !isAuditCountField(key, value)
     ) {
-      if (isSecretRefBinding(value)) {
-        redacted[key] = sanitizeValue(value);
-        continue;
-      }
-      if (isUserSecretRefBinding(value)) {
-        redacted[key] = sanitizeValue(value);
-        continue;
-      }
-      if (isPlainBinding(value)) {
-        redacted[key] = { type: "plain", value: REDACTED_EVENT_VALUE };
-        continue;
-      }
-      redacted[key] = REDACTED_EVENT_VALUE;
+      const binding = sanitizeBinding(value, true);
+      redacted[key] = binding === undefined ? REDACTED_EVENT_VALUE : binding;
       continue;
     }
     // Preserve public protocol identities before scanning diagnostic values.
@@ -961,10 +1050,9 @@ export function redactEventPayload(
 }
 
 function redactAgentEnvBinding(value: unknown): unknown {
-  if (isSecretRefBinding(value) || isUserSecretRefBinding(value)) {
-    return sanitizeValue(value);
-  }
-  if (typeof value === "string" || isPlainBinding(value)) {
+  const binding = sanitizeBinding(value, true);
+  if (binding !== undefined) return binding;
+  if (typeof value === "string") {
     return { type: "plain", value: REDACTED_EVENT_VALUE };
   }
   if (value === null || value === undefined) return value;

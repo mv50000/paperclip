@@ -22,6 +22,7 @@ import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, 
 import { forbidden } from "../errors.js";
 import { HUMAN_PROXY_ADAPTER_TYPE } from "../services/human-proxy.js";
 import { redactEventPayload } from "../redaction.js";
+import { assertHirePayloadVisibleInApprovalView } from "../lib/hire-approval-visibility.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createEmailService } from "../services/email/index.js";
 import type { EmailSendApprovalPayload } from "./rk9-email.js";
@@ -347,6 +348,7 @@ export function approvalRoutes(
             { strictMode: strictSecretsMode },
           )
         : inputPayload;
+    if (approvalInput.type === "hire_agent") assertHirePayloadVisibleInApprovalView(normalizedPayload);
 
     const actor = getActorInfo(req);
     const approval = await svc.create(companyId, {
@@ -667,6 +669,9 @@ export function approvalRoutes(
           )
         : inputPayload
       : undefined;
+    if (existing.type === "hire_agent" && normalizedPayload) {
+      assertHirePayloadVisibleInApprovalView(normalizedPayload);
+    }
     const approval = await svc.resubmit(id, normalizedPayload);
     const actor = getActorInfo(req);
     await logActivity(db, {

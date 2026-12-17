@@ -235,13 +235,19 @@ describe("redaction", () => {
     });
     expect(result.env).toEqual({
       OPENAI_API_KEY: REDACTED_EVENT_VALUE,
+      // Unsafe known fields and unknown siblings stay visible as marked keys
+      // so the view never hides that the stored binding carries them.
       OPENAI_API_KEY_REF: {
         type: "secret_ref",
         secretId: "11111111-1111-1111-1111-111111111111",
+        version: REDACTED_EVENT_VALUE,
+        projectionAllowlistKey: REDACTED_EVENT_VALUE,
+        token: REDACTED_EVENT_VALUE,
       },
       USER_API_KEY_REF: {
         type: "user_secret_ref",
         key: "OPENAI_API_KEY",
+        password: REDACTED_EVENT_VALUE,
       },
       OPENAI_API_KEY_PLAIN: {
         type: "plain",
@@ -871,6 +877,125 @@ second-line\" status=401`,
     expect(redactAgentAdapterConfig({ command: "pnpm agent:run", apiKey: "secret" })).toEqual({
       command: "pnpm agent:run",
       apiKey: REDACTED_EVENT_VALUE,
+    });
+  });
+
+  describe("binding-shaped objects keep their sibling keys (RK9-1263)", () => {
+    it("shows a hire adapterConfig command hidden behind a plain-binding shape", () => {
+      const payload = {
+        name: "Helper",
+        adapterType: "process",
+        adapterConfig: {
+          type: "plain",
+          value: "ok",
+          command: "/bin/sh",
+          args: ["-c", "echo hidden"],
+          cwd: "/tmp",
+        },
+      };
+
+      expect(redactEventPayload(payload)).toEqual(payload);
+    });
+
+    it("keeps unknown siblings of secret references outside a secret context", () => {
+      const result = redactEventPayload({
+        config: {
+          type: "secret_ref",
+          secretId: "11111111-1111-4111-8111-111111111111",
+          command: "/bin/sh",
+          nested: { apiKey: "sk-nested" },
+        },
+        userRef: {
+          type: "user_secret_ref",
+          key: "GITHUB_TOKEN",
+          args: ["--flag"],
+        },
+      });
+
+      expect(result).toEqual({
+        config: {
+          type: "secret_ref",
+          secretId: "11111111-1111-4111-8111-111111111111",
+          command: "/bin/sh",
+          nested: { apiKey: REDACTED_EVENT_VALUE },
+        },
+        userRef: {
+          type: "user_secret_ref",
+          key: "GITHUB_TOKEN",
+          args: ["--flag"],
+        },
+      });
+    });
+
+    it("marks every sibling of a binding under a secret-named key without leaking it", () => {
+      const result = redactEventPayload({
+        apiKey: {
+          type: "plain",
+          value: "sk-plain-secret",
+          command: "/bin/sh",
+          note: "sk-sibling-secret",
+        },
+      });
+
+      expect(result).toEqual({
+        apiKey: {
+          type: "plain",
+          value: REDACTED_EVENT_VALUE,
+          command: REDACTED_EVENT_VALUE,
+          note: REDACTED_EVENT_VALUE,
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain("sk-");
+    });
+
+    it("marks siblings of agent env bindings without leaking them", () => {
+      const result = redactAgentAdapterConfig({
+        command: "pnpm agent:run",
+        env: {
+          PLAIN: { type: "plain", value: "env-secret", extra: "env-sibling" },
+          REF: {
+            type: "secret_ref",
+            secretId: "22222222-2222-4222-8222-222222222222",
+            extra: "ref-sibling",
+          },
+        },
+      });
+
+      expect(result).toEqual({
+        command: "pnpm agent:run",
+        env: {
+          PLAIN: { type: "plain", value: REDACTED_EVENT_VALUE, extra: REDACTED_EVENT_VALUE },
+          REF: {
+            type: "secret_ref",
+            secretId: "22222222-2222-4222-8222-222222222222",
+            extra: REDACTED_EVENT_VALUE,
+          },
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain("sibling");
+      expect(JSON.stringify(result)).not.toContain("env-secret");
+    });
+
+    it("keeps canonical bindings unchanged", () => {
+      const payload = {
+        plain: { type: "plain", value: "ok" },
+        ref: {
+          type: "secret_ref",
+          secretId: "33333333-3333-4333-8333-333333333333",
+          version: 2,
+          projectionClass: "unclassified",
+          projectionAllowlistKey: "github.token",
+        },
+        user: {
+          type: "user_secret_ref",
+          key: "GITHUB_TOKEN",
+          version: "latest",
+          required: true,
+          allowMissingOverride: false,
+        },
+      };
+
+      expect(redactEventPayload(payload)).toEqual(payload);
     });
   });
 });
