@@ -17,6 +17,23 @@ type HireDecisionResult = {
   hireApprovedAgentId: string | null;
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A hire approval bound to a pending agent replaces the agent's config with
+ * the payload's config. The server's hire paths always store both fields; an
+ * approval without them would activate a config the approver never saw.
+ */
+function assertHirePayloadCarriesAppliedConfig(payload: Record<string, unknown>) {
+  if (typeof payload.adapterType === "string" && isPlainObject(payload.adapterConfig)) return;
+  throw unprocessable(
+    "The hire approval does not show the adapterType and adapterConfig that the agent would run with",
+    { code: "hire_payload_missing_applied_config" },
+  );
+}
+
 export function hireApprovalService(db: Db, effects: LifecycleEffects) {
   const { getExistingApproval, resolveApproval } = approvalResolutionRecords(db);
   async function decide(target: HireDecisionTarget, status: "approved" | "rejected", userId: string, note?: string | null): Promise<HireDecisionResult | null> {
@@ -47,8 +64,32 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
       }
       const payload = approval?.payload ?? {};
       let agentId = typeof target === "string" ? target : typeof payload.agentId === "string" ? payload.agentId : null;
+      // RK9-1296: an approval may only decide a pending agent of its own
+      // company. A foreign agent is never activated or rejected; approving
+      // fails, and rejecting only closes the approval.
+      let foreignAgent = false;
+      if (approval && agentId) {
+        const bound = await records.getById(agentId);
+        foreignAgent = bound !== null && bound.companyId !== companyId;
+      }
+      if (foreignAgent && applied && status === "approved") {
+        throw unprocessable("The hire approval names an agent of another company", {
+          code: "hire_approval_agent_company_mismatch",
+        });
+      }
+      if (foreignAgent) agentId = null;
       if (applied && status === "approved") {
         if (agentId) {
+          // Activation applies the payload's config, so the approver must
+          // have seen it. Without it the agent would run its stored config,
+          // which the approval view never showed. The view redacts the
+          // payload, so a value that redaction changes was not seen either;
+          // built-in provisioning stores the caller's config unredacted
+          // (RK9-1296, same rule as RK9-1263 below).
+          if (approval) {
+            assertHirePayloadCarriesAppliedConfig(payload);
+            assertHirePayloadVisibleInApprovalView(payload);
+          }
           const activated = await records.activatePendingApproval(agentId, approval ? payload : null, approval ? approval.requestedByUserId : userId);
           if (!approval) applied = activated?.activated ?? false;
         } else {

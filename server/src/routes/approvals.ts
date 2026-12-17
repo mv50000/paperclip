@@ -19,7 +19,7 @@ import {
   secretService,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { forbidden } from "../errors.js";
+import { forbidden, unprocessable } from "../errors.js";
 import { HUMAN_PROXY_ADAPTER_TYPE } from "../services/human-proxy.js";
 import { redactEventPayload } from "../redaction.js";
 import { assertHirePayloadVisibleInApprovalView } from "../lib/hire-approval-visibility.js";
@@ -50,6 +50,43 @@ function assertAgentHireApprovalNotHumanProxy(req: Request, type: string, payloa
   throw forbidden("Only a board user can put an agent on the human_proxy adapter", {
     code: "human_proxy_switch_board_only",
   });
+}
+// --- end RK9 Custom ---
+
+// --- RK9 Custom (RK9-1296): a hire approval with `agentId` activates an
+// existing pending agent. Only the server's own hire paths (agent-hires,
+// built-in agents, plugin-managed agents, invitations) may bind an approval
+// to an agent; they store the agent's config in the same payload. A raw
+// approval may not name an agent, and a resubmit may not rebind one. ---
+function readHireApprovalAgentId(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object") return undefined;
+  return (payload as Record<string, unknown>).agentId;
+}
+
+function assertRawHireApprovalHasNoAgentId(type: string, payload: unknown) {
+  if (type !== "hire_agent") return;
+  const agentId = readHireApprovalAgentId(payload);
+  if (agentId === undefined || agentId === null) return;
+  throw unprocessable(
+    "A hire approval cannot name an existing agent. Use POST /companies/:companyId/agent-hires to request a hire.",
+    { code: "hire_payload_agent_id_reserved" },
+  );
+}
+
+function bindResubmittedHirePayloadToExistingAgent(
+  existingPayload: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  const existingAgentId = readHireApprovalAgentId(existingPayload);
+  const nextAgentId = readHireApprovalAgentId(payload);
+  const bound = typeof existingAgentId === "string" ? existingAgentId : null;
+  if (nextAgentId !== undefined && nextAgentId !== null && nextAgentId !== bound) {
+    throw unprocessable("A resubmitted hire approval cannot change its agentId", {
+      code: "hire_payload_agent_id_reserved",
+    });
+  }
+  if (bound === null) return payload;
+  return { ...payload, agentId: bound };
 }
 // --- end RK9 Custom ---
 
@@ -338,6 +375,7 @@ export function approvalRoutes(
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
     assertAgentHireApprovalNotHumanProxy(req, approvalInput.type, approvalInput.payload);
+    assertRawHireApprovalHasNoAgentId(approvalInput.type, approvalInput.payload);
     const inputPayload = await voiceActionPayloadToStore(req, res, companyId, approvalInput.type, approvalInput.payload);
     if (!inputPayload) return;
     const normalizedPayload =
@@ -664,7 +702,7 @@ export function approvalRoutes(
       ? existing.type === "hire_agent"
         ? await secretsSvc.normalizeHireApprovalPayloadForPersistence(
             existing.companyId,
-            inputPayload,
+            bindResubmittedHirePayloadToExistingAgent(existing.payload, inputPayload),
             { strictMode: strictSecretsMode },
           )
         : inputPayload
