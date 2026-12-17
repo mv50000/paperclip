@@ -21,10 +21,8 @@ import {
   getOutreachDnsblState,
   isDnsblListTrustworthy,
   OUTREACH_DNSBL_CANARY_IP,
-  recheckOutreachDnsbl,
   resetDnsblAuthoritativeCache,
   runOutreachDnsblCheck,
-  setOutreachDnsblRecheckOpts,
 } from "../services/outreach/dnsbl.js";
 
 function resetAll(): void {
@@ -203,51 +201,6 @@ describe("runOutreachDnsblCheck", () => {
     release();
     await running;
     expect(currentDnsblListing()).toBeNull();
-  });
-
-  const PREVIOUS = { productionIp: "203.0.113.5", listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }] };
-
-  it("recheckOutreachDnsbl is off without a cron, shares one run between callers, and clears a delisted IP", async () => {
-    setOutreachDnsblRecheckOpts(null);
-    expect(recheckOutreachDnsbl(PREVIOUS)).toBeNull();
-
-    resolve4Mock.mockImplementation(async (query: string) => {
-      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
-      throw notFound();
-    });
-    setOutreachDnsblRecheckOpts({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5" });
-    try {
-      const [first, second] = await Promise.all([recheckOutreachDnsbl(PREVIOUS), recheckOutreachDnsbl(PREVIOUS)]);
-      expect(first).toBeNull();
-      expect(second).toBeNull();
-      expect(resolve4Mock).toHaveBeenCalledTimes(3); // canary, negative canary, production IP: one shared run
-      // The shared run is over: the next call starts a new one.
-      await recheckOutreachDnsbl(PREVIOUS);
-      expect(resolve4Mock).toHaveBeenCalledTimes(6);
-    } finally {
-      setOutreachDnsblRecheckOpts(null);
-    }
-  });
-
-  // RK9-1289 (verifier round 2): a recheck that cannot prove the IP clean keeps the listing.
-  it("recheckOutreachDnsbl fails closed when the recheck lookup fails or the list turns untrustworthy", async () => {
-    setOutreachDnsblRecheckOpts({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5" });
-    try {
-      resolve4Mock.mockImplementation(async (query: string) => {
-        if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
-        if (query.startsWith("1.0.0.127")) throw notFound();
-        throw Object.assign(new Error("timeout"), { code: "ETIMEOUT" }); // production lookup fails
-      });
-      expect(await recheckOutreachDnsbl(PREVIOUS)).toEqual(PREVIOUS);
-
-      resolve4Mock.mockReset();
-      resolve4Mock.mockImplementation(async () => {
-        throw notFound(); // canary not listed: the list is blind
-      });
-      expect(await recheckOutreachDnsbl(PREVIOUS)).toEqual(PREVIOUS);
-    } finally {
-      setOutreachDnsblRecheckOpts(null);
-    }
   });
 
   // RK9-1289: a hanging DB call in the handler must not stall the check.
