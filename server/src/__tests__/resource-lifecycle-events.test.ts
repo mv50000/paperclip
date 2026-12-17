@@ -60,7 +60,7 @@ describePostgres("Resource lifecycle events", () => {
   it("records pending hires only after approval and ignores repeated approval", async () => {
     const agent = await createAgent("pending_approval");
     expect(await events()).toEqual([]);
-    const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", payload: { agentId: agent.id } });
+    const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", payload: { agentId: agent.id, adapterType: "process", adapterConfig: {} } });
     await approvalService(db).approve(approval.id, "fixture-board");
     await approvalService(db).approve(approval.id, "fixture-board");
     await createAgentLifecycle(db).approveHire(agent.id);
@@ -201,12 +201,12 @@ describePostgres("Resource lifecycle events", () => {
 
   it("fails creation and activation atomically if the intent cannot be persisted", async () => {
     const pending = await createAgent("pending_approval");
-    const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", payload: { agentId: pending.id } });
+    const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", payload: { agentId: pending.id, adapterType: "process", adapterConfig: {} } });
     await db.execute(sql`ALTER TABLE resource_lifecycle_events ADD CONSTRAINT fixture_reject_intent CHECK (false) NOT VALID`);
     try {
       await expect(createAgent()).rejects.toThrow();
       await expect(projectService(db).create(companyId, { name: "Rejected project" })).rejects.toThrow();
-      await expect(approvalService(db).approve(approval.id, "fixture-board")).rejects.toThrow();
+      await expect(approvalService(db).approve(approval.id, "fixture-board")).rejects.toThrow("resource_lifecycle_events");
       expect(await approvalService(db).getById(approval.id)).toMatchObject({ status: "pending" });
       expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toEqual([expect.objectContaining({ id: pending.id, status: "pending_approval" })]);
       expect(await db.select().from(projects).where(eq(projects.companyId, companyId))).toEqual([]);

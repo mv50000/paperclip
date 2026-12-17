@@ -10,7 +10,7 @@ vi.mock("../services/budgets.js", async importOriginal => ({
 
 const mockAgentService = vi.hoisted(() => ({
   activatePendingApproval: vi.fn(),
-  getById: vi.fn(async () => ({ id: "agent-1" })),
+  getById: vi.fn(async () => ({ id: "agent-1", companyId: "company-1" })),
   create: vi.fn(),
   terminate: vi.fn(),
 }));
@@ -41,7 +41,7 @@ function createApproval(status: string): ApprovalRecord {
     companyId: "company-1",
     type: "hire_agent",
     status,
-    payload: { agentId: "agent-1" },
+    payload: { agentId: "agent-1", adapterType: "process", adapterConfig: {} },
     requestedByAgentId: "requester-1",
   };
 }

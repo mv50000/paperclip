@@ -44,6 +44,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const value = configureAgentLifecycle(db, { requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost });
     workers.push(value); return value;
   }
+  // The server's hire paths store the config that approval applies (RK9-1296).
+  const shownHireConfig = { adapterType: "process", adapterConfig: {} };
   async function hire(status = "idle") { return createAgentLifecycle(db).requestHire(companyId, { name: "Agent", status, adapterType: "process" }); }
   async function current(id: string) { return (await db.select().from(agents).where(eq(agents.id, id)))[0]!; }
 
@@ -295,7 +297,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const agent = await hire("pending_approval");
     await work.process(agent.id);
     expect(observed).toEqual([]);
-    const approval = await approvalService(db).create(companyId, { type: "hire_agent", payload: { agentId: agent.id }, status: "pending" });
+    const approval = await approvalService(db).create(companyId, { type: "hire_agent", payload: { agentId: agent.id, ...shownHireConfig }, status: "pending" });
     await approvalService(db).approve(approval.id, "board");
     await vi.waitFor(async () => expect((await current(agent.id)).lifecycleState).toBe("ready"));
     expect(observed).toEqual(["preparing", "verifying"]);
@@ -304,7 +306,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it.each(["approved", "rejected"] as const)("uses the same %s hire decision for an agent and its approval", async decision => {
     const agent = await hire("pending_approval");
     const approval = await approvalService(db).create(companyId, { type: "hire_agent",
-      requestedByUserId: "requester", payload: { agentId: agent.id }, status: "pending" });
+      requestedByUserId: "requester", payload: { agentId: agent.id, ...shownHireConfig }, status: "pending" });
     const lifecycle = createAgentLifecycle(db);
     const decide = decision === "approved" ? lifecycle.approveHire : lifecycle.rejectHire;
     const first = await decide(agent.id, "board");
@@ -318,7 +320,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it("rolls back the approval and agent together when activation fails", async () => {
     const agent = await hire("pending_approval");
     const approval = await approvalService(db).create(companyId, { type: "hire_agent",
-      payload: { agentId: agent.id }, status: "pending" });
+      payload: { agentId: agent.id, ...shownHireConfig }, status: "pending" });
     const lifecycle = createLifecycleCommands(db, { ...createAgentLifecycleEffects(),
       recordCreation: async () => { throw new Error("Creation event failed"); } });
     await expect(lifecycle.approveHire(agent.id, "board")).rejects.toThrow("Creation event failed");
@@ -333,7 +335,7 @@ const support = await getEmbeddedPostgresTestSupport();
           id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, responsibleUserId: savedOwner,
         } : null }).returning();
       const approval = await approvalService(db).create(companyId, { type: "hire_agent",
-        requestedByUserId: "requesting-member", payload: { agentId: agent.id }, status: "pending" });
+        requestedByUserId: "requesting-member", payload: { agentId: agent.id, ...shownHireConfig }, status: "pending" });
       await approvalService(db).approve(approval.id, "approving-member");
       expect((await current(agent.id)).lifecycleOperation?.responsibleUserId).toBe(savedOwner ?? "requesting-member");
     }
@@ -372,7 +374,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const budgets = budgetService(db);
     await budgets.upsertPolicy(companyId, { scopeType: "agent", scopeId: agent.id, amount: 1000, isActive: false }, null);
     const approval = await approvalService(db).create(companyId, { type: "hire_agent",
-      payload: { agentId: agent.id, budgetMonthlyCents: 1000 }, status: "pending" });
+      payload: { agentId: agent.id, ...shownHireConfig, budgetMonthlyCents: 1000 }, status: "pending" });
     const policy = async () => (await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id)))[0]!;
     await approvalService(db).approve(approval.id, "board");
     expect(await policy()).toMatchObject({ amount: 1000, isActive: false });
