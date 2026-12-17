@@ -17,6 +17,7 @@ import { and, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachEvents, outreachMessages, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
+import { logActivity } from "../activity-log.js";
 import {
   evaluateAutoPause,
   OUTREACH_AUTO_PAUSE_ROLLING_DAYS,
@@ -24,8 +25,40 @@ import {
   type OutreachAutoPauseDecision,
   type OutreachAutoPauseWindowCounts,
 } from "./auto-pause-logic.js";
-import type { OutreachDnsblListing } from "./dnsbl.js";
-import { getActivePause, pauseSender } from "./sender-pauses.js";
+import { currentDnsblListing, type OutreachDnsblListing } from "./dnsbl.js";
+import { getActivePause, pauseSender, type OutreachSenderPause } from "./sender-pauses.js";
+
+/** RK9-1289: `actorId` of the system jobs that pause a sender identity on their own. */
+export const OUTREACH_AUTO_PAUSE_ACTOR_ID = "outreach-auto-pause";
+export const OUTREACH_DNSBL_CHECK_ACTOR_ID = "outreach-dnsbl-check";
+
+/**
+ * RK9-1289: an automatic pause writes an `outreach.sender.paused` activity
+ * row, like the manual pause route does. A pause is GLOBAL (no company), and
+ * `activity_log` needs one, so the row goes to every company whose sequences
+ * use the identity. A failed write is logged and does not undo the pause.
+ */
+async function logAutomaticPause(db: Db, pause: OutreachSenderPause, actorId: string): Promise<void> {
+  try {
+    const rows = await db
+      .selectDistinct({ companyId: outreachSequences.companyId })
+      .from(outreachSequences)
+      .where(eq(outreachSequences.senderIdentity, pause.senderIdentity));
+    for (const { companyId } of rows) {
+      await logActivity(db, {
+        companyId,
+        actorType: "system",
+        actorId,
+        action: "outreach.sender.paused",
+        entityType: "outreach_sender_pause",
+        entityId: pause.id,
+        details: { senderIdentity: pause.senderIdentity, reason: pause.reason, detail: pause.detail, automatic: true },
+      });
+    }
+  } catch (err) {
+    logger.error({ err, senderIdentity: pause.senderIdentity }, "outreach auto-pause activity log write failed");
+  }
+}
 
 async function distinctSenderIdentities(db: Db): Promise<string[]> {
   const rows = await db.selectDistinct({ senderIdentity: outreachSequences.senderIdentity }).from(outreachSequences);
@@ -207,8 +240,22 @@ export interface OutreachAutoPauseOutcome {
   newlyPaused: boolean;
 }
 
-export async function runOutreachAutoPauseCheck(db: Db, now: Date = new Date()): Promise<OutreachAutoPauseOutcome[]> {
+export interface RunOutreachAutoPauseOpts {
+  /** Test seam; defaults to the last daily DNSBL check's trustworthy listing (`currentDnsblListing()`). */
+  dnsblListing?: OutreachDnsblListing | null;
+}
+
+export async function runOutreachAutoPauseCheck(
+  db: Db,
+  now: Date = new Date(),
+  opts: RunOutreachAutoPauseOpts = {},
+): Promise<OutreachAutoPauseOutcome[]> {
   const identities = await distinctSenderIdentities(db);
+  // RK9-1289: the daily DNSBL check pauses every identity once. This tick
+  // pauses again any identity that is running while the listing stands: one
+  // resumed from an earlier pause (bounce or DNSBL), or one added after the
+  // check. Without it a listed IP sent for up to a day after a resume.
+  const dnsblListing = opts.dnsblListing === undefined ? currentDnsblListing() : opts.dnsblListing;
   const outcomes: OutreachAutoPauseOutcome[] = [];
 
   for (const senderIdentity of identities) {
@@ -227,8 +274,9 @@ export async function runOutreachAutoPauseCheck(db: Db, now: Date = new Date()):
         continue;
       }
 
-      const counts = await windowCounts(db, senderIdentity, now);
-      const decision = evaluateAutoPause(counts);
+      const decision: OutreachAutoPauseDecision = dnsblListing
+        ? { shouldPause: true, reason: "dnsbl_listed", detail: dnsblPauseDetail(dnsblListing) }
+        : evaluateAutoPause(await windowCounts(db, senderIdentity, now));
       let newlyPaused = false;
       if (decision.shouldPause && decision.reason) {
         const result = await pauseSender(db, { senderIdentity, reason: decision.reason, detail: decision.detail });
@@ -238,6 +286,7 @@ export async function runOutreachAutoPauseCheck(db: Db, now: Date = new Date()):
             { senderIdentity, reason: decision.reason, detail: decision.detail },
             "outreach auto-pause triggered",
           );
+          await logAutomaticPause(db, result.pause, OUTREACH_AUTO_PAUSE_ACTOR_ID);
         }
       }
       outcomes.push({ senderIdentity, decision, newlyPaused });
@@ -248,14 +297,19 @@ export async function runOutreachAutoPauseCheck(db: Db, now: Date = new Date()):
   return outcomes;
 }
 
+function dnsblPauseDetail(listing: OutreachDnsblListing): Record<string, unknown> {
+  return { productionIp: listing.productionIp, listedOn: listing.listedOn };
+}
+
 /**
  * RK9-1226: a DNSBL listing of the sending IP pauses every sender identity at
  * once. All identities leave through the same rk9-prod IP, so a listing is a
  * reputation problem for each of them; the rate rules above cannot see it.
  * Called by the daily DNSBL check (`dnsbl.ts`, `onListed`), only for lists
- * whose canary self-test passed. Idempotent like `pauseSender`: an identity
+ * whose canary self-tests passed. Idempotent like `pauseSender`: an identity
  * that is already paused keeps its original pause. Resume stays a human
- * action; if the IP is still listed, the next daily check pauses again.
+ * action, and the resume route refuses while the listing stands; an identity
+ * resumed anyway is paused again by the next 60 s tick (RK9-1289).
  * One identity's failure does not stop the others.
  */
 export async function pauseAllSendersForDnsblListing(
@@ -263,13 +317,14 @@ export async function pauseAllSendersForDnsblListing(
   listing: OutreachDnsblListing,
 ): Promise<Array<{ senderIdentity: string; newlyPaused: boolean }>> {
   const identities = await distinctSenderIdentities(db);
-  const detail = { productionIp: listing.productionIp, listedOn: listing.listedOn };
+  const detail = dnsblPauseDetail(listing);
   const outcomes: Array<{ senderIdentity: string; newlyPaused: boolean }> = [];
   for (const senderIdentity of identities) {
     try {
       const result = await pauseSender(db, { senderIdentity, reason: "dnsbl_listed", detail });
       if (result.created) {
         logger.warn({ senderIdentity, detail }, "outreach sender paused: sending IP is listed on a DNSBL");
+        await logAutomaticPause(db, result.pause, OUTREACH_DNSBL_CHECK_ACTOR_ID);
       }
       outcomes.push({ senderIdentity, newlyPaused: result.created });
     } catch (err) {

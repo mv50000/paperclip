@@ -38,8 +38,8 @@ Gauges/counters exposed:
 | `outreach_inbound_unrouted` | gauge | — | RK9-234: inbound mail stored with no `route_key` and no issue — the body is safe, but nobody owns it. Read it in `email_messages`; a nonzero value means an `email_routes` row is missing for that recipient. Note: the gauge counts all inbound mail, not only outreach replies. Before RK9-1203 a forged `To:` header (spam where `To` equals `From`) also produced unrouted rows, because routing ignored the SES envelope recipient; routing now falls back to `envelope_to`. |
 | `outreach_inbound_reply_unmatched` | counter | — | RK9-235: replies that could not be threaded back to a message we sent, so they were dropped. Counted from `activity_log` (action `outreach.reply_unmatched`), never from process memory — a restart must not be able to report a clean zero. Metadata only; the body is not kept in phase 1. Deliberately **not** alerted on yet: this is measurement, and the daily digest carries the same number for the day. |
 | `outreach_ip_listed` | gauge | `list` | 1 if the configured sending IP is listed on that DNSBL. **Only exported for a list we can currently query** (RK9-225) — a blind list exports nothing here. |
-| `outreach_dnsbl_list_ok` | gauge | `list` | 1 if that list answered both the canary self-test and the reputation lookup; 0 = we are blind to it, so its `outreach_ip_listed` is absent by design. |
-| `outreach_dnsbl_selftest_ok` | gauge | — | 1 if the daily canary self-test (127.0.0.2) succeeded on **every** configured list; omitted entirely until the first check has run. |
+| `outreach_dnsbl_list_ok` | gauge | `list` | 1 if that list passed both canary self-tests (127.0.0.2 listed, 127.0.0.1 not listed) and answered the reputation lookup; 0 = we are blind to it, so its `outreach_ip_listed` is absent by design. |
+| `outreach_dnsbl_selftest_ok` | gauge | — | 1 if the daily canary self-tests (127.0.0.2 listed, 127.0.0.1 not listed, RK9-1289) succeeded on **every** configured list; omitted entirely until the first check has run. |
 
 ### PromQL examples (AC: "vähintään PromQL-esimerkit runbookissa")
 
@@ -318,10 +318,52 @@ It pauses every identity in `outreach_sequences` with reason `dnsbl_listed`
 and `detail = { productionIp, listedOn }`. All identities leave through the
 same rk9-prod IP, so the listing hurts each of them. An identity that is
 already paused keeps its original pause. Resume is a human action like the
-other reasons; if the IP is still listed, the next daily check (or the run
-~60 s after a restart) pauses again. A handler failure is logged and does
-not drop the listing from the gauge. `dnsbl_listed` is a new value in
-`OUTREACH_PAUSE_REASONS`; the column is free text, so there is no migration.
+other reasons. A handler failure is logged and does not drop the listing
+from the gauge. `dnsbl_listed` is a new value in `OUTREACH_PAUSE_REASONS`;
+the column is free text, so there is no migration.
+
+**RK9-1289 follow-ups** (Medium and Low findings of the RK9-1226 verifier):
+
+- **Negative canary.** The check also queries `127.0.0.1`
+  (`OUTREACH_DNSBL_NEGATIVE_CANARY_IP`), which RFC 5782 §5 says no list may
+  list. A list that answers "listed" there, or whose lookup fails, is not
+  trustworthy (`dnsbl.ts#isDnsblListTrustworthy`): it gets
+  `outreach_dnsbl_list_ok 0`, no `outreach_ip_listed`, a failed
+  `outreach_dnsbl_selftest_ok`, and it never pauses anyone. Before this, a list
+  or sinkhole resolver that "lists the whole world" paused every sender every
+  day. The digest names it as "listaa myös 127.0.0.1".
+- **A listed IP does not send after a resume.** `dnsbl.ts#currentDnsblListing`
+  returns the last check's trustworthy listing. The 60 s auto-pause tick
+  (`runOutreachAutoPauseCheck`) pauses any running identity with
+  `dnsbl_listed` while it is non-null: one resumed from a bounce pause the
+  listing found already in place, one resumed from a `dnsbl_listed` pause, and
+  one added after the check. The resume route refuses with
+  `409 { error: "dnsbl_listed", productionIp, listedOn }` while the listing
+  stands. The pause therefore lasts until a check finds the IP delisted: the
+  next daily run, or the run ~60 s after a restart (the state is in-process).
+  A check writes its whole state in one synchronous step after all lookups,
+  so the tick never sees today's canary results mixed with yesterday's
+  reputation results.
+- **Known gaps** (Low, left as they are): for ~60 s after a restart the
+  state is empty, so a resume goes through and a listed IP can send until
+  the initial check pauses again; an identity added while the listing stands
+  can send until the next 60 s tick; a transient 127.0.0.1 lookup failure
+  makes that list untrustworthy for the day. An on-demand recheck from the
+  resume route was tried and removed: a recheck with one failed lookup
+  replaced the trustworthy listing in the shared state, so the next resume
+  went through while the IP was still listed (RK9-1322 tracks a sticky
+  listing that only a clean recheck can clear).
+- **Activity log.** Every automatic pause (rate rules, DNSBL tick, daily
+  DNSBL mass pause) writes `outreach.sender.paused` with `actorType: system`,
+  `actorId` `outreach-auto-pause` or `outreach-dnsbl-check`, and
+  `details.automatic: true`. A pause has no company, so the row goes to every
+  company whose sequences use the identity. A failed write is logged and does
+  not undo the pause.
+- **Handler timeout.** The check sets `checkedAt` and the results before it
+  calls `onListed`, and waits for the handler at most 30 s
+  (`OUTREACH_DNSBL_ON_LISTED_TIMEOUT_MS`). A hanging DB call no longer leaves
+  the state on the previous day, and the tick pauses the senders from the
+  in-process listing either way.
 
 ### Error codes are not listings (RK9-225)
 

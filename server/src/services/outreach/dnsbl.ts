@@ -29,6 +29,17 @@ export const OUTREACH_DNSBL_DEFAULT_LISTS = [
 /** Every real DNSBL is required to list this address — used only for the self-test, never a real reputation check. */
 export const OUTREACH_DNSBL_CANARY_IP = "127.0.0.2";
 
+/**
+ * RK9-1289: RFC 5782 §5 negative test — no DNSBL may list this address. A
+ * list (or a sinkhole/wildcard resolver in front of it) that answers "listed"
+ * here lists the whole world, so its verdict on our sending IP means nothing.
+ * Without this check such a list paused every sender identity every day.
+ */
+export const OUTREACH_DNSBL_NEGATIVE_CANARY_IP = "127.0.0.1";
+
+/** RK9-1289: how long the daily check waits for `onListed` before it stops waiting (the handler keeps running). */
+export const OUTREACH_DNSBL_ON_LISTED_TIMEOUT_MS = 30_000;
+
 /** Prefix of the reserved range DNSBLs use for query errors (open resolver, rate limit, missing key, malformed query). */
 const DNSBL_ERROR_CODE_PREFIX = "127.255.255.";
 
@@ -169,6 +180,8 @@ export interface OutreachDnsblState {
   results: DnsblLookupResult[];
   /** One canary lookup per configured list: a list whose canary isn't reported as listed is blind, and its reputation result means nothing. */
   selfTests: DnsblLookupResult[];
+  /** RK9-1289: one negative-canary (127.0.0.1) lookup per configured list: a list that reports it as listed lists everything, and its reputation result means nothing. */
+  negativeSelfTests: DnsblLookupResult[];
   selfTest: { checkedAt: Date | null; ok: boolean | null };
 }
 
@@ -181,6 +194,7 @@ const state: OutreachDnsblState = {
   productionIp: null,
   results: [],
   selfTests: [],
+  negativeSelfTests: [],
   selfTest: { checkedAt: null, ok: null },
 };
 
@@ -188,10 +202,17 @@ export function getOutreachDnsblState(): OutreachDnsblState {
   return state;
 }
 
-/** A list is only trustworthy when its canary came back listed AND its reputation lookup wasn't refused. */
+/**
+ * A list is only trustworthy when its canary came back listed, its negative
+ * canary came back NOT listed (RK9-1289), and its reputation lookup wasn't
+ * refused. A missing or failed negative lookup is not trustworthy either: we
+ * could not prove the list doesn't list everything.
+ */
 export function isDnsblListTrustworthy(dnsbl: OutreachDnsblState, list: string): boolean {
   const canary = dnsbl.selfTests.find((r) => r.list === list);
   if (!canary || !canary.listed || canary.error !== null) return false;
+  const negative = dnsbl.negativeSelfTests.find((r) => r.list === list);
+  if (!negative || negative.listed || negative.error !== null) return false;
   const result = dnsbl.results.find((r) => r.list === list);
   return result === undefined || result.error === null;
 }
@@ -200,6 +221,20 @@ export function isDnsblListTrustworthy(dnsbl: OutreachDnsblState, list: string):
 export interface OutreachDnsblListing {
   productionIp: string;
   listedOn: Array<{ list: string; codes: string[] }>;
+}
+
+/**
+ * RK9-1289: the trustworthy listing of the last check, or `null` when the IP
+ * is not listed on any trustworthy list (or no IP was checked). The daily
+ * check passes it to `onListed`; the 60 s auto-pause tick and the resume
+ * route read it so a resumed identity cannot send from a listed IP.
+ */
+export function currentDnsblListing(dnsbl: OutreachDnsblState = state): OutreachDnsblListing | null {
+  if (!dnsbl.productionIp) return null;
+  const listedOn = dnsbl.results
+    .filter((r) => r.listed && isDnsblListTrustworthy(dnsbl, r.list))
+    .map((r) => ({ list: r.list, codes: r.codes }));
+  return listedOn.length > 0 ? { productionIp: dnsbl.productionIp, listedOn } : null;
 }
 
 /**
@@ -215,57 +250,94 @@ export interface RunDnsblCheckOpts {
   lists?: readonly string[];
   /** The outreach sending IP (rk9-prod's outbound address) to check for real reputation listings. `undefined` skips the reputation check but still runs the canary self-test. */
   productionIp: string | undefined;
+  /** Test seam; defaults to `OUTREACH_DNSBL_ON_LISTED_TIMEOUT_MS`. */
+  onListedTimeoutMs?: number;
+}
+
+/** Resolves (never rejects) once `promise` settles or `ms` passes; `true` means it timed out. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<true>((resolve) => {
+    timer = setTimeout(() => resolve(true), ms);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  try {
+    return await Promise.race([promise.then(() => false as const), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function runOutreachDnsblCheck(opts: RunDnsblCheckOpts): Promise<OutreachDnsblState> {
   const lists = opts.lists ?? OUTREACH_DNSBL_DEFAULT_LISTS;
   const now = new Date();
 
-  state.selfTests = await checkAllDnsbl(lists, OUTREACH_DNSBL_CANARY_IP);
-  const blind = state.selfTests.filter((r) => !r.listed || r.error !== null);
-  const selfTestOk = state.selfTests.length > 0 && blind.length === 0;
-  state.selfTest = { checkedAt: now, ok: selfTestOk };
-  if (!selfTestOk) {
+  // RK9-1289: every lookup finishes before `state` changes. The 60 s
+  // auto-pause tick and the resume route read `state` at any moment, and a
+  // mix of today's canary results with yesterday's reputation results could
+  // turn a listing that was untrustworthy yesterday into a pause today.
+  const [selfTests, negativeSelfTests, results] = await Promise.all([
+    checkAllDnsbl(lists, OUTREACH_DNSBL_CANARY_IP),
+    checkAllDnsbl(lists, OUTREACH_DNSBL_NEGATIVE_CANARY_IP),
+    opts.productionIp ? checkAllDnsbl(lists, opts.productionIp) : Promise.resolve([] as DnsblLookupResult[]),
+  ]);
+  const blind = selfTests.filter((r) => !r.listed || r.error !== null);
+  // RK9-1289: a list that lists 127.0.0.1 (or whose negative lookup failed) is
+  // as useless as a blind one, so the self-test as a whole fails.
+  const listsEverything = negativeSelfTests.filter((r) => r.listed || r.error !== null);
+  const selfTestOk = selfTests.length > 0 && blind.length === 0 && listsEverything.length === 0;
+  if (blind.length > 0) {
     logger.error(
       { blind: blind.map((r) => ({ list: r.list, error: r.error, codes: r.codes })) },
       "outreach DNSBL self-test failed: canary address not reported as listed — these lists are blind, not clean",
     );
   }
+  if (listsEverything.length > 0) {
+    logger.error(
+      { listsEverything: listsEverything.map((r) => ({ list: r.list, error: r.error, codes: r.codes })) },
+      "outreach DNSBL self-test failed: negative canary 127.0.0.1 reported as listed or not answered — these lists cannot pause sending",
+    );
+  }
 
-  if (opts.productionIp) {
-    state.results = await checkAllDnsbl(lists, opts.productionIp);
-    state.productionIp = opts.productionIp;
-    const listedOn = state.results.filter((r) => r.listed && isDnsblListTrustworthy(state, r.list));
-    const lookupErrors = state.results.filter((r) => r.error !== null);
-    if (listedOn.length > 0) {
-      logger.error(
-        { productionIp: opts.productionIp, listedOn: listedOn.map((r) => ({ list: r.list, codes: r.codes })) },
-        "outreach sending IP is listed on a DNSBL",
-      );
-      if (opts.onListed) {
-        // A failing handler must not lose the state update below: the gauge
-        // and the `OutreachIpListed` alert still have to see the listing.
-        try {
-          await opts.onListed({
-            productionIp: opts.productionIp,
-            listedOn: listedOn.map((r) => ({ list: r.list, codes: r.codes })),
-          });
-        } catch (err) {
-          logger.error({ err, productionIp: opts.productionIp }, "outreach DNSBL listing handler failed");
-        }
+  const lookupErrors = results.filter((r) => r.error !== null);
+  if (opts.productionIp && lookupErrors.length > 0) {
+    logger.warn(
+      { productionIp: opts.productionIp, lookupErrors: lookupErrors.map((r) => ({ list: r.list, error: r.error })) },
+      "outreach DNSBL lookup could not be completed for some lists — their reputation is unknown, not clean",
+    );
+  }
+
+  // One synchronous block: no reader sees a half-updated state. It is also
+  // complete before the handler runs, so a hanging handler cannot leave
+  // `checkedAt` (and the gauges) on the previous day.
+  state.selfTests = selfTests;
+  state.negativeSelfTests = negativeSelfTests;
+  state.selfTest = { checkedAt: now, ok: selfTestOk };
+  state.results = results;
+  state.productionIp = opts.productionIp ?? null;
+  state.checkedAt = now;
+
+  const listing = currentDnsblListing(state);
+  if (listing) {
+    logger.error({ productionIp: listing.productionIp, listedOn: listing.listedOn }, "outreach sending IP is listed on a DNSBL");
+    if (opts.onListed) {
+      // A failing or hanging handler must not break the check: the gauge and
+      // the `OutreachIpListed` alert still see the listing, and the 60 s
+      // auto-pause tick pauses from `currentDnsblListing()` on its own.
+      const timeoutMs = opts.onListedTimeoutMs ?? OUTREACH_DNSBL_ON_LISTED_TIMEOUT_MS;
+      const handled = Promise.resolve()
+        .then(() => opts.onListed!(listing))
+        .catch((err) => {
+          logger.error({ err, productionIp: listing.productionIp }, "outreach DNSBL listing handler failed");
+        });
+      if (await settledWithin(handled, timeoutMs)) {
+        logger.error(
+          { productionIp: listing.productionIp, timeoutMs },
+          "outreach DNSBL listing handler timed out — the auto-pause tick pauses the senders instead",
+        );
       }
     }
-    if (lookupErrors.length > 0) {
-      logger.warn(
-        { productionIp: opts.productionIp, lookupErrors: lookupErrors.map((r) => ({ list: r.list, error: r.error })) },
-        "outreach DNSBL lookup could not be completed for some lists — their reputation is unknown, not clean",
-      );
-    }
-  } else {
-    state.results = [];
-    state.productionIp = null;
   }
-  state.checkedAt = now;
   return state;
 }
 

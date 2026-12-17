@@ -32,6 +32,7 @@ const mockOutreach = vi.hoisted(() => ({
   listPauseHistory: vi.fn(),
   pauseSender: vi.fn(),
   resumeSender: vi.fn(),
+  currentDnsblListing: vi.fn(() => null),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
@@ -688,6 +689,21 @@ describe("outreach routes", { sequential: true }, () => {
     );
     expect(res.status).toBe(409);
     expect(res.body.error).toBe("not_paused");
+  });
+
+  // RK9-1289: a listed sending IP must not send again after a resume.
+  it("resume is refused with 409 while the sending IP is on a trustworthy DNSBL", async () => {
+    mockOutreach.currentDnsblListing.mockReturnValueOnce({
+      productionIp: "203.0.113.5",
+      listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.2"] }],
+    } as never);
+    const app = await createApp();
+    const res = await requestApp(app, (base) =>
+      request(base).post("/api/companies/company-1/outreach/senders/a%40b.fi/resume").send({}),
+    );
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: "dnsbl_listed", productionIp: "203.0.113.5" });
+    expect(mockOutreach.resumeSender).not.toHaveBeenCalled();
   });
 
   it("resume succeeds and audits the resuming actor", async () => {
