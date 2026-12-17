@@ -60,7 +60,7 @@ describePostgres("Resource lifecycle events", () => {
   it("records pending hires only after approval and ignores repeated approval", async () => {
     const agent = await createAgent("pending_approval");
     expect(await events()).toEqual([]);
-    const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", payload: { agentId: agent.id } });
+    const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", payload: { agentId: agent.id, adapterType: "process", adapterConfig: {} } });
     await approvalService(db).approve(approval.id, "fixture-board");
     await approvalService(db).approve(approval.id, "fixture-board");
     await createAgentLifecycle(db).approveHire(agent.id);
