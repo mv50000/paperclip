@@ -168,6 +168,57 @@ describe("runOutreachDnsblCheck", () => {
     expect(getOutreachDnsblState()).toBe(state);
   });
 
+  // RK9-1226: a trustworthy listing calls `onListed` (the server pauses every
+  // sender identity there); no listing, or a listing on a blind list, does not.
+  it("calls onListed with the trustworthy listings only", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      if (query.includes("zen.spamhaus.org")) return ["127.0.0.4"];
+      throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+    });
+    const onListed = vi.fn(async () => undefined);
+    await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org", "bl.spamcop.net"], productionIp: "203.0.113.5", onListed });
+    expect(onListed).toHaveBeenCalledTimes(1);
+    expect(onListed).toHaveBeenCalledWith({
+      productionIp: "203.0.113.5",
+      listedOn: [{ list: "zen.spamhaus.org", codes: ["127.0.0.4"] }],
+    });
+  });
+
+  it("does not call onListed when the IP is not listed", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+    });
+    const onListed = vi.fn(async () => undefined);
+    await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5", onListed });
+    expect(onListed).not.toHaveBeenCalled();
+  });
+
+  it("does not call onListed for a listing on a list whose canary failed", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) throw Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+      return ["127.0.0.4"];
+    });
+    const onListed = vi.fn(async () => undefined);
+    await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5", onListed });
+    expect(onListed).not.toHaveBeenCalled();
+  });
+
+  it("still records the listing when onListed throws", async () => {
+    resolve4Mock.mockImplementation(async (query: string) => {
+      if (query.startsWith("2.0.0.127")) return ["127.0.0.2"];
+      return ["127.0.0.4"];
+    });
+    const onListed = vi.fn(async () => {
+      throw new Error("db down");
+    });
+    const state = await runOutreachDnsblCheck({ lists: ["zen.spamhaus.org"], productionIp: "203.0.113.5", onListed });
+    expect(onListed).toHaveBeenCalledTimes(1);
+    expect(state.results[0]).toMatchObject({ list: "zen.spamhaus.org", listed: true });
+    expect(state.checkedAt).not.toBeNull();
+  });
+
   // The production situation on 16.9.2026: zen refuses us through the public
   // resolver while the other two lists answer normally.
   it("marks only the refusing list as untrustworthy, leaving the others usable", async () => {

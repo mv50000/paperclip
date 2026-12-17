@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   OUTREACH_AUTO_PAUSE_MIN_SAMPLE,
   OUTREACH_DELIVERY_ERROR_RATE_THRESHOLD,
+  OUTREACH_HARD_BOUNCE_MIN_COUNT,
   OUTREACH_HARD_BOUNCE_RATE_THRESHOLD,
   evaluateAutoPause,
   type OutreachAutoPauseWindowCounts,
@@ -34,6 +35,32 @@ describe("evaluateAutoPause", () => {
 
   it("does not pause on a high hard-bounce rate below the minimum sample size", () => {
     const decision = evaluateAutoPause({ ...CLEAN, sentCount: OUTREACH_AUTO_PAUSE_MIN_SAMPLE - 1, hardBounceCount: 5 });
+    expect(decision.shouldPause).toBe(false);
+  });
+
+  // RK9-1226: at ten sends a day the 7-day window holds ~40 sends, so one
+  // bounce is 2.5 % and used to pause the identity every time (9.12. and
+  // twice on 14.12.2026).
+  it("does not pause on a single hard bounce, even above the rate (RK9-1226)", () => {
+    expect(evaluateAutoPause({ ...CLEAN, sentCount: 40, hardBounceCount: 1 }).shouldPause).toBe(false);
+    expect(evaluateAutoPause({ ...CLEAN, sentCount: 37, hardBounceCount: 1 }).shouldPause).toBe(false);
+    expect(evaluateAutoPause({ ...CLEAN, sentCount: OUTREACH_AUTO_PAUSE_MIN_SAMPLE, hardBounceCount: 1 }).shouldPause).toBe(false);
+  });
+
+  it("pauses on two hard bounces when the rate is above the threshold (RK9-1226)", () => {
+    const decision = evaluateAutoPause({ ...CLEAN, sentCount: 40, hardBounceCount: 2 });
+    expect(decision.shouldPause).toBe(true);
+    expect(decision.reason).toBe("hard_bounce_rate");
+    expect(decision.detail).toMatchObject({ hardBounceCount: 2, sentCount: 40, minHardBounceCount: 2 });
+  });
+
+  it("does not pause on two hard bounces when the rate is at or below the threshold (RK9-1226)", () => {
+    expect(evaluateAutoPause({ ...CLEAN, sentCount: 100, hardBounceCount: 2 }).shouldPause).toBe(false);
+    expect(evaluateAutoPause({ ...CLEAN, sentCount: 250, hardBounceCount: 3 }).shouldPause).toBe(false);
+  });
+
+  it("still needs the minimum sample on top of two hard bounces", () => {
+    const decision = evaluateAutoPause({ ...CLEAN, sentCount: OUTREACH_AUTO_PAUSE_MIN_SAMPLE - 1, hardBounceCount: 2 });
     expect(decision.shouldPause).toBe(false);
   });
 
@@ -83,5 +110,6 @@ describe("evaluateAutoPause", () => {
   it("exposes its thresholds as named constants matching the AC", () => {
     expect(OUTREACH_HARD_BOUNCE_RATE_THRESHOLD).toBe(0.02);
     expect(OUTREACH_DELIVERY_ERROR_RATE_THRESHOLD).toBe(0.2);
+    expect(OUTREACH_HARD_BOUNCE_MIN_COUNT).toBe(2);
   });
 });

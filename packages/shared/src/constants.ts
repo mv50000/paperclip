@@ -1867,8 +1867,10 @@ export const OUTREACH_PROSPECT_RETENTION_DAYS = 180;
 // --- RK9 outreach metrics / auto-pause (RK9-197) ---
 /**
  * Why an identity gets auto-paused. `hard_bounce_rate`/`spam_complaint`/
- * `delivery_error_rate` are the three automatic rules; `manual` covers a
- * board-triggered pause outside those rules. Kept as a plain string column
+ * `delivery_error_rate` are the three automatic rate rules; `dnsbl_listed`
+ * (RK9-1226) pauses every identity when the daily DNSBL check finds the
+ * sending IP on a trustworthy list; `manual` covers a board-triggered pause
+ * outside those rules. Kept as a plain string column
  * in the DB (see `outreachSenderPauses`), not a Postgres enum, so a future
  * rule doesn't need a migration — this list is the application-level source
  * of truth for the API/validators.
@@ -1877,6 +1879,7 @@ export const OUTREACH_PAUSE_REASONS = [
   "hard_bounce_rate",
   "spam_complaint",
   "delivery_error_rate",
+  "dnsbl_listed",
   "manual",
 ] as const;
 export type OutreachPauseReason = (typeof OUTREACH_PAUSE_REASONS)[number];

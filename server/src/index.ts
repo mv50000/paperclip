@@ -108,7 +108,7 @@ import { closeQmdMcpSession, startQmdHealthProbe, startQmdKeepwarm } from "./ser
 import { startEmailEscalationCron } from "./services/email/escalation.js";
 import { startDeliverabilityMonitor } from "./services/email/deliverability-monitor.js";
 import { startOutreachSendCron } from "./services/outreach/scheduler.js";
-import { startOutreachAutoPauseCron } from "./services/outreach/auto-pause.js";
+import { pauseAllSendersForDnsblListing, startOutreachAutoPauseCron } from "./services/outreach/auto-pause.js";
 import { startOutreachDnsblCron } from "./services/outreach/dnsbl.js";
 import { createEmailService } from "./services/email/index.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
@@ -1112,7 +1112,12 @@ async function startServerWithDatabaseTeardown(
     startOutreachAutoPauseCron(db as any, { intervalMs: config.outreachAutoPauseIntervalMs });
   }
   if (config.outreachDnsblEnabled) {
-    startOutreachDnsblCron({ lists: config.outreachDnsblLists, productionIp: config.outreachDnsblCheckIp });
+    startOutreachDnsblCron({
+      lists: config.outreachDnsblLists,
+      productionIp: config.outreachDnsblCheckIp,
+      // RK9-1226: a listing pauses every sender identity, not only alerts.
+      onListed: (listing) => pauseAllSendersForDnsblListing(db as any, listing),
+    });
   }
   setStartupRecoveryPhase("recovering");
   // Bind the shared HTTP/PRP listener before native startup recovery. A

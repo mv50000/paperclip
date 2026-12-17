@@ -189,7 +189,8 @@ guessing which one an approver meant would be worse than asking.
 
 On 1.10. a message to `info@8aisi.com` hard-bounced with `5.4.4 Host or domain
 name not found`. Hard bounces feed the auto-pause rule (>2 % over 7 d, min
-sample 10), so one dead address per ~50 sends pauses the sender identity.
+sample 10), so one dead address per ~50 sends paused the sender identity
+(RK9-1226 later added a floor of two bounces, see `outreach-metrics.md`).
 `server/src/services/outreach/recipient-domain.ts#checkRecipientDomain` now
 asks DNS before a send is promised: MX present is `ok` (an RFC 7505 null MX is
 not); NXDOMAIN, a null MX, no MX record at all (RK9-1125, below), or a
