@@ -2777,7 +2777,18 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      // Scope denials are expected control flow: a job without company context
+      // (rk9-ads lists every company) probes config.get for companies the plugin
+      // has no config for (RK9-1228). The plugin gets the refusal as an error
+      // response; logging each one at error level flooded the log (~10 600 lines).
+      const scopeDenied = (err as { code?: unknown } | null)?.code === PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED;
+      if (scopeDenied && method === "config.get") {
+        log.debug({ method, err: errorMessage }, "host handler denied: invocation scope");
+      } else if (scopeDenied) {
+        log.warn({ method, err: errorMessage }, "host handler denied: invocation scope");
+      } else {
+        log.error({ method, err: errorMessage }, "host handler error");
+      }
       try {
         sendMessage(
           createErrorResponse(
