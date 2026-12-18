@@ -20,8 +20,11 @@ const execFile = promisify(execFileCallback);
 const FIRECRAWL_TIMEOUT_MS = 25_000;
 const SNIPPET_MAX_CHARS = 600;
 
-/** Local-parts treated as a generic/role address rather than a named person's. */
-const ROLE_LOCAL_PARTS = [
+/**
+ * Local-parts treated as a generic/role address rather than a named person's.
+ * The first ten are the original list: all that is trusted on a foreign domain.
+ */
+const BASE_ROLE_LOCAL_PARTS = [
   "info",
   "myynti",
   "sales",
@@ -32,6 +35,9 @@ const ROLE_LOCAL_PARTS = [
   "office",
   "hello",
   "kontakti",
+];
+const ROLE_LOCAL_PARTS = [
+  ...BASE_ROLE_LOCAL_PARTS,
   // RK9-1332: role inboxes of trades firms (9 of 205 hits in the RK9-1329 probe sat outside the list).
   "huolto",
   "posti",
@@ -238,10 +244,18 @@ function normalizeForEmailScan(text: string): string {
  * quality gate, so they never get written to `prospect.email` in the first
  * place.
  */
-export function extractGenericEmail(markdown: string, preferHost?: string | null): string | null {
+export function extractGenericEmail(
+  markdown: string,
+  preferHost?: string | null,
+  opts: { foreign?: boolean } = {},
+): string | null {
   const seen = new Set<string>();
   let otherDomain: string | null = null;
-  for (const match of normalizeForEmailScan(markdown).matchAll(EMAIL_RE)) {
+  // `foreign`: what master accepted for an address on another domain: the original role list and
+  // only addresses written out as text (no decoded (at)/%40/entity forms).
+  const roles = opts.foreign ? BASE_ROLE_LOCAL_PARTS : ROLE_LOCAL_PARTS;
+  const scanned = opts.foreign ? scanWindow(markdown) : normalizeForEmailScan(markdown);
+  for (const match of scanned.matchAll(EMAIL_RE)) {
     const email = match[0].toLowerCase().replace(/\.+$/, "");
     if (seen.has(email)) continue;
     seen.add(email);
@@ -250,7 +264,7 @@ export function extractGenericEmail(markdown: string, preferHost?: string | null
     // RK9-1116: a site template's filler address (contact@mysite.com) is not the prospect's.
     if (isPlaceholderEmailDomain(email)) continue;
     const localPart = email.slice(0, email.indexOf("@"));
-    if (!ROLE_LOCAL_PARTS.includes(localPart)) continue;
+    if (!roles.includes(localPart)) continue;
     // RK9-1332: the page's own domain wins over an agency's or partner's role address.
     if (!preferHost || isOwnDomain(email.slice(email.indexOf("@") + 1), preferHost)) return email;
     const domain = email.slice(email.indexOf("@") + 1).replace(/^www\./, "");
@@ -342,7 +356,7 @@ export async function discoverRoleEmail(
   if (own) return { email: own, lookup: "found" };
   // Last resort (the earlier behaviour): any role address in the markdown, but never a
   // parent domain of the site (acme.wordpress.com + info@wordpress.com).
-  const fallback = extractGenericEmail(markdown, host);
+  const fallback = extractGenericEmail(markdown, host, { foreign: true });
 
   // Extra pages cost Firecrawl requests: stop on the batch cap, the batch
   // deadline or this prospect's own time budget (the sync route has a 300 s limit).

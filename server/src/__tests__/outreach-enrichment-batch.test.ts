@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const pages = new Map<string, string>();
+let callMs = 0; // how long one Firecrawl call takes (virtual time)
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
@@ -11,8 +12,12 @@ vi.mock("node:child_process", async (importOriginal) => {
     execFile: (cmd: string, args: string[], _o: unknown, cb: (e: Error | null, out?: unknown) => void) => {
       if (cmd !== "firecrawl") return (actual.execFile as any)(cmd, args, _o, cb);
       const body = pages.get(args[1]!) ?? "<p>ei osoitetta</p>";
-      if (body === "429") cb(Object.assign(new Error("Command failed: firecrawl"), { stderr: "429 Too Many Requests" }));
-      else cb(null, { stdout: body, stderr: "" });
+      const done = () =>
+        body === "429"
+          ? cb(Object.assign(new Error("Command failed: firecrawl"), { stderr: "429 Too Many Requests" }))
+          : cb(null, { stdout: body, stderr: "" });
+      if (callMs > 0) setTimeout(done, callMs);
+      else done();
       return undefined;
     },
   };
@@ -36,6 +41,7 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     pages.clear();
+    callMs = 0;
     merges.length = 0;
     configureFirecrawlPacing({ minIntervalMs: 6_500, backoffMs: [15_000, 30_000], maxExtraPerBatch: 60, batchBudgetMs: 240_000, extraBudgetMsPerProspect: 60_000 });
   });
@@ -50,14 +56,26 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     expect(out).toHaveLength(50);
     const deferred = out.filter((o) => o.reason === "deferred");
     expect(deferred.length).toBeGreaterThan(0);
-    expect(out.filter((o) => o.ok).length + deferred.length).toBe(50);
+    const done = out.filter((o) => o.ok);
+    expect(deferred.length).toBeGreaterThan(0);
+    expect(done.length + deferred.length).toBe(50); // nothing else: no failed attempt among them
     // deferred prospects are untouched: no write for them at all
     const written = new Set(merges.map((m) => m[2]));
     for (const d of deferred) expect(written.has(d.prospectId)).toBe(false);
     // the done ones say how the e-mail lookup went
     expect(out.find((o) => o.ok)?.emailLookup).toBe("none");
-    // a lookup cut short by the budget leaves the row unenriched: it is deferred, not recorded
-    expect(deferred.length).toBeGreaterThanOrEqual(50 - out.filter((o) => o.ok).length);
+  });
+
+  it("with 25 s per Firecrawl call a batch of 50 still returns under 290 s", async () => {
+    callMs = 25_000;
+    const t0 = Date.now();
+    const run = enrichProspects({} as never, "c", ids(50));
+    await vi.runAllTimersAsync();
+    const out = await run;
+    expect(Date.now() - t0).toBeLessThan(290_000);
+    const deferred = out.filter((o) => o.reason === "deferred");
+    expect(deferred.length).toBeGreaterThan(0);
+    expect(out.filter((o) => o.ok).length + deferred.length).toBe(50);
   });
 
   it("the main scrape is paced", async () => {

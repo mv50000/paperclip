@@ -100,6 +100,22 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
     expect((await discoverRoleEmail("https://acme.wordpress.com/", "info@wordpress.com")).email).toBeNull();
   });
 
+  it("on a foreign domain the markdown fallback is no looser than master", async () => {
+    scrapes.set("https://acme.fi/", "<p>x</p>");
+    scrapes.set("https://acme.fi/yhteystiedot", "");
+    const foreign = async (md: string) => (await discoverRoleEmail("https://acme.fi/", md)).email;
+    expect(await foreign("Webtoimisto info (at) webtoimisto.fi")).toBeNull();
+    expect(await foreign("info[at]toimisto.fi")).toBeNull();
+    expect(await foreign("posti@varausjarjestelma.fi")).toBeNull();
+    expect(await foreign("korjaamo@autoliike-partner.fi")).toBeNull();
+    expect(await foreign("huolto@kiinteistohuolto-x.fi")).toBeNull();
+    // what master accepted still comes back
+    expect(await foreign("Varaukset: myynti@kumppani.fi")).toBe("myynti@kumppani.fi");
+    // the extended list and the decoding still serve the site's own domain
+    expect(await foreign("huolto@acme.fi")).toBe("huolto@acme.fi");
+    expect(await foreign("info (at) acme.fi")).toBe("info@acme.fi");
+  });
+
   it("an own-domain address in the markdown skips every extra fetch", async () => {
     const r = await discoverRoleEmail("https://esimerkki.fi/", "Ota yhteyttä: info@esimerkki.fi");
     expect(r).toEqual({ email: "info@esimerkki.fi", lookup: "found" });
