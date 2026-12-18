@@ -149,3 +149,7 @@ Palvelimen puolella ei muutu mikään: `site-audit.ts` lukee edelleen tallennetu
 ### Firecrawl-kiintiö ja omistajaosoite (RK9-1332, katselmuksen jälkeen)
 
 Keyless Firecrawl sallii noin 10 pyyntöä minuutissa. Lisähaut (koko HTML, yhteystietosivut) kulkevat prosessin yhteisen tahdistimen läpi (`configureFirecrawlPacing`: 6,5 s väli). Rate limit (429) uusitaan 15 s ja 30 s viiveellä. Erällä on katto (60 lisähakua ja 240 s), prospektilla oma 60 s budjetti. Ylitys ei kaada erää: haku jatkuu ilman lisähakuja. Tulos kertoo `emailLookup`-kentällä, miksi osoitetta ei löytynyt: `none` on puhdas ohitus, `skipped_budget` ja `fetch_failed` ovat vajaita hakuja (lisäksi warn-loki). Raaka HTML hyväksyy vain osoitteen, jonka verkkotunnus on sivun host tai sen alidomain, ei yläverkkotunnusta (`info@wordpress.com`, `info@co.uk`). Skannattava teksti rajataan alkuun ja loppuun, ja regexien ajot on rajattu.
+
+### Erän aikabudjetti (RK9-1332, kolmas kierros)
+
+`enrichProspects` ajaa yhtä erää kerrallaan prosessissa (toinen kutsu saa `409`). Erän budjetti on 240 s. Kun se kuluu, erä lopettaa uusien prospektien aloittamisen ja palauttaa loput tilassa `deferred` (`reason: "deferred"`, vastauksessa myös `deferred`-määrä). Mitään ei kirjata, joten seuraava ajo poimii ne; CLI kehottaa ajamaan komennon uudelleen. Kaikki Firecrawl-kutsut, myös päähaku, ovat tahdistettuja eikä yksikään kutsu odota deadlinen yli. Päähaun 429 ei ole `scrape_failed` vaan `deferred`. Myös markdown-haun osoite hyväksytään vain prospektin omalta verkkotunnukselta.

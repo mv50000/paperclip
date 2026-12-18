@@ -55,15 +55,24 @@ const CONTACT_LINK_LIMIT = 2;
  * an exceptional one.
  */
 export async function runFirecrawlScrape(url: string, opts: { deadline?: number } = {}): Promise<{ markdown: string } | null> {
+  const r = await scrapeMarkdown(url, opts);
+  return r.ok ? { markdown: r.markdown } : null;
+}
+
+/** Like `runFirecrawlScrape`, but tells a rate limit from a real miss (a rate limit must not be recorded as a failed attempt). */
+export async function scrapeMarkdown(
+  url: string,
+  opts: { deadline?: number } = {},
+): Promise<{ ok: true; markdown: string } | { ok: false; reason: "rate_limited" | "failed" }> {
   const r = await firecrawlCall(["scrape", url, "-f", "markdown", "--only-main-content"], url, opts);
-  if (!r.ok) return null;
+  if (!r.ok) return r;
   const markdown = r.stdout.trim();
-  return markdown.length > 0 ? { markdown } : null;
+  return markdown.length > 0 ? { ok: true, markdown } : { ok: false, reason: "failed" };
 }
 
 // RK9-1332: keyless Firecrawl allows about 10 requests a minute (vault
 // firecrawl_keyless_web_scrape). One process-wide clock spaces every call.
-const pacing = { minIntervalMs: 6_500, backoffMs: [15_000, 30_000], maxExtraPerBatch: 60, extraBudgetMsPerBatch: 240_000, extraBudgetMsPerProspect: 60_000 };
+const pacing = { minIntervalMs: 6_500, backoffMs: [15_000, 30_000], maxExtraPerBatch: 60, batchBudgetMs: 240_000, extraBudgetMsPerProspect: 60_000 };
 let nextSlotAt = 0;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -73,11 +82,14 @@ export function configureFirecrawlPacing(over: Partial<typeof pacing>): void {
   nextSlotAt = 0;
 }
 
-async function waitForFirecrawlSlot(): Promise<void> {
+/** Takes the next request slot. `false` (no slot taken) when it would only start after `deadline`. */
+async function waitForFirecrawlSlot(deadline?: number): Promise<boolean> {
   const now = Date.now();
   const at = Math.max(now, nextSlotAt);
+  if (deadline !== undefined && at > deadline) return false;
   nextSlotAt = at + pacing.minIntervalMs;
   if (at > now) await sleep(at - now);
+  return true;
 }
 
 function isRateLimited(error: unknown): boolean {
@@ -99,8 +111,7 @@ export type RawHtmlResult =
 
 /**
  * One paced Firecrawl call. A 429 is retried after the backoff, but never past
- * `deadline` (so a batch cannot sleep through its route's time limit). Past
- * the deadline the call is neither paced nor retried. Never throws.
+ * `deadline` (so a batch cannot sleep through its route's time limit). Never throws.
  */
 async function firecrawlCall(
   args: string[],
@@ -109,8 +120,8 @@ async function firecrawlCall(
 ): Promise<{ ok: true; stdout: string } | { ok: false; reason: "rate_limited" | "failed" }> {
   const pastDeadline = () => opts.deadline !== undefined && Date.now() > opts.deadline;
   for (let attempt = 0; ; attempt++) {
-    if (!pastDeadline()) await waitForFirecrawlSlot();
-    else nextSlotAt = Math.max(nextSlotAt, Date.now() + pacing.minIntervalMs);
+    // Every call is paced, the page itself too. No slot before the deadline = give up without a request.
+    if (!(await waitForFirecrawlSlot(opts.deadline))) return { ok: false, reason: "rate_limited" };
     try {
       const { stdout } = await execFile("firecrawl", args, { timeout: FIRECRAWL_TIMEOUT_MS, maxBuffer: 5 * 1024 * 1024 });
       return { ok: true, stdout };
@@ -262,7 +273,7 @@ export function buildEnrichmentSnippet(markdown: string, maxLen = SNIPPET_MAX_CH
 
 export type EnrichResult =
   | { ok: true; prospect: typeof outreachProspects.$inferSelect; emailLookup?: EmailLookup }
-  | { ok: false; reason: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" };
+  | { ok: false; reason: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" | "deferred" };
 
 /**
  * RK9-368: records a failed attempt as `enrichment.website = { attemptedAt,
@@ -329,7 +340,8 @@ export async function discoverRoleEmail(
   const host = siteHost(sourceUrl);
   const own = ownDomainEmail(markdown, host);
   if (own) return { email: own, lookup: "found" };
-  const fallback = extractGenericEmail(markdown, host);
+  // RK9-1332: only the prospect's own domain; a platform or partner address is never taken.
+  const fallback: string | null = null;
 
   // Extra pages cost Firecrawl requests: stop on the batch cap, the batch
   // deadline or this prospect's own time budget (the sync route has a 300 s limit).
@@ -388,7 +400,10 @@ export async function enrichProspectFromWebsite(
   if (!prospect) return { ok: false, reason: "not_found" };
   if (!prospect.sourceUrl) return { ok: false, reason: "no_source_url" };
 
-  const scraped = await runFirecrawlScrape(prospect.sourceUrl, { deadline: budget?.deadline });
+  const scrapedResult = await scrapeMarkdown(prospect.sourceUrl, { deadline: budget?.deadline });
+  // A rate limit says nothing about the site: record nothing, so the next run picks the row up again.
+  if (!scrapedResult.ok && scrapedResult.reason === "rate_limited") return { ok: false, reason: "deferred" };
+  const scraped = scrapedResult.ok ? scrapedResult : null;
   if (!scraped) {
     await recordFailedAttempt(db, companyId, prospectId, "scrape_failed");
     return { ok: false, reason: "scrape_failed" };
@@ -428,30 +443,55 @@ export async function enrichProspectFromWebsite(
 export interface EnrichBatchOutcome {
   prospectId: string;
   ok: boolean;
-  reason?: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email";
+  /** "deferred": not attempted (rate limit or batch time budget); nothing was recorded, run again. */
+  reason?: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" | "deferred";
   /** RK9-1332: why no address was found: "none" is a clean miss, the others are incomplete lookups. */
   emailLookup?: EmailLookup;
 }
 
-/** Runs enrichment for each id in turn (Firecrawl has no documented concurrency budget — see the `/webscrape` skill). */
+export class EnrichmentBatchBusyError extends Error {
+  constructor() {
+    super("an enrichment batch is already running; wait for it to finish");
+    this.name = "EnrichmentBatchBusyError";
+  }
+}
+let batchRunning = false;
+
+/**
+ * Runs enrichment for each id in turn (Firecrawl has no documented concurrency
+ * budget, see the `/webscrape` skill). RK9-1332: one batch at a time per process
+ * (the 10 requests/min limit is shared), and a batch stops starting prospects
+ * once its time budget is spent: the rest come back `deferred`, with nothing
+ * recorded, so the response leaves well before the caller's 300 s limit and the
+ * next run picks them up.
+ */
 export async function enrichProspects(
   db: Db,
   companyId: string,
   prospectIds: string[],
 ): Promise<EnrichBatchOutcome[]> {
-  const outcomes: EnrichBatchOutcome[] = [];
-  // RK9-1332: one cap and one deadline per batch; past them the batch goes on without extra pages.
-  const budget: ExtraFetchBudget = {
-    fetchesLeft: pacing.maxExtraPerBatch,
-    deadline: Date.now() + pacing.extraBudgetMsPerBatch,
-  };
-  for (const prospectId of prospectIds) {
-    const result = await enrichProspectFromWebsite(db, companyId, prospectId, budget);
-    outcomes.push(
-      result.ok
-        ? { prospectId, ok: true, ...(result.emailLookup ? { emailLookup: result.emailLookup } : {}) }
-        : { prospectId, ok: false, reason: result.reason },
-    );
+  if (batchRunning) throw new EnrichmentBatchBusyError();
+  batchRunning = true;
+  try {
+    const outcomes: EnrichBatchOutcome[] = [];
+    const budget: ExtraFetchBudget = {
+      fetchesLeft: pacing.maxExtraPerBatch,
+      deadline: Date.now() + pacing.batchBudgetMs,
+    };
+    for (const prospectId of prospectIds) {
+      if (Date.now() > budget.deadline) {
+        outcomes.push({ prospectId, ok: false, reason: "deferred" });
+        continue;
+      }
+      const result = await enrichProspectFromWebsite(db, companyId, prospectId, budget);
+      outcomes.push(
+        result.ok
+          ? { prospectId, ok: true, ...(result.emailLookup ? { emailLookup: result.emailLookup } : {}) }
+          : { prospectId, ok: false, reason: result.reason },
+      );
+    }
+    return outcomes;
+  } finally {
+    batchRunning = false;
   }
-  return outcomes;
 }
