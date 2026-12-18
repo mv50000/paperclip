@@ -26,7 +26,7 @@ import {
   type OutreachProspectStatus,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity } from "../services/index.js";
 import {
   addOutreachSuppression,
@@ -39,6 +39,7 @@ import {
   deleteSequence,
   draftMessages,
   enrichProspects,
+  EnrichmentBatchBusyError,
   findOutreachSuppressed,
   getMessage,
   getProspect,
@@ -189,12 +190,20 @@ export function outreachRoutes(db: Db) {
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
-      const results = await enrichProspects(db, companyId, req.body.prospectIds);
+      let results;
+      try {
+        results = await enrichProspects(db, companyId, req.body.prospectIds);
+      } catch (err) {
+        if (err instanceof EnrichmentBatchBusyError) throw conflict(err.message);
+        throw err;
+      }
+      const deferred = results.filter((r) => r.reason === "deferred").length;
       await audit(req, companyId, "outreach.prospects.enriched", "outreach_prospect", companyId, {
         requested: req.body.prospectIds.length,
         succeeded: results.filter((r) => r.ok).length,
+        deferred,
       });
-      res.json({ results });
+      res.json({ results, deferred });
     },
   );
 

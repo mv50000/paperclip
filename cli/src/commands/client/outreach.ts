@@ -403,6 +403,8 @@ export function registerOutreachCommands(program: Command): void {
             prospectIds: candidateIds,
           });
           printOutput(result, { json: ctx.json });
+          const deferred = (result as { deferred?: number } | null)?.deferred ?? 0;
+          if (deferred > 0 && !ctx.json) console.error(`${deferred} prospect(s) deferred (rate limit or time budget): run the command again.`);
         } catch (err) {
           handleCommandError(err);
         }
