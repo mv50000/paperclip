@@ -54,22 +54,11 @@ const CONTACT_LINK_LIMIT = 2;
  * throws) on any failure — a scrape miss is a normal, expected outcome, not
  * an exceptional one.
  */
-export async function runFirecrawlScrape(url: string): Promise<{ markdown: string } | null> {
-  try {
-    // The page itself is not paced (the sync route has a 300 s limit and each scrape already
-    // takes seconds), but it uses a request: extra pages wait for the slot after it.
-    nextSlotAt = Math.max(nextSlotAt, Date.now() + pacing.minIntervalMs);
-    const { stdout } = await execFile(
-      "firecrawl",
-      ["scrape", url, "-f", "markdown", "--only-main-content"],
-      { timeout: FIRECRAWL_TIMEOUT_MS, maxBuffer: 5 * 1024 * 1024 },
-    );
-    const markdown = stdout.trim();
-    return markdown.length > 0 ? { markdown } : null;
-  } catch (error) {
-    logFetchError("warn", error, url, "outreach enrichment: firecrawl scrape failed");
-    return null;
-  }
+export async function runFirecrawlScrape(url: string, opts: { deadline?: number } = {}): Promise<{ markdown: string } | null> {
+  const r = await firecrawlCall(["scrape", url, "-f", "markdown", "--only-main-content"], url, opts);
+  if (!r.ok) return null;
+  const markdown = r.stdout.trim();
+  return markdown.length > 0 ? { markdown } : null;
 }
 
 // RK9-1332: keyless Firecrawl allows about 10 requests a minute (vault
@@ -92,8 +81,10 @@ async function waitForFirecrawlSlot(): Promise<void> {
 }
 
 function isRateLimited(error: unknown): boolean {
-  const e = error as { message?: string; stderr?: string; stdout?: string } | null;
-  return /\b429\b|rate.?limit|too many requests/i.test(`${e?.message ?? ""} ${String(e?.stderr ?? "").slice(0, 2000)}`);
+  // not `message`: for execFile it holds the command line, whose URL may contain "429"
+  const e = error as { message?: string; stderr?: string } | null;
+  const text = `${String(e?.stderr ?? "").slice(0, 2000)} ${String(e?.message ?? "").replace(/^Command failed:[^\n]*/, "").slice(0, 500)}`;
+  return /\b429\b|rate.?limit|too many requests/i.test(text);
 }
 
 /** Logs the error without its stdout (up to 5 MB of HTML). */
@@ -107,36 +98,53 @@ export type RawHtmlResult =
   | { ok: false; reason: "empty" | "rate_limited" | "failed" };
 
 /**
- * RK9-1332: the whole page as served, footer included. `--only-main-content`
- * (used for the snippet) drops the footer, which is where small-business
- * sites keep their address; the 18.12.2026 run found 0 addresses that way and
- * 57/205 from the full HTML. Never throws. Paced; a 429 is retried with backoff.
+ * One paced Firecrawl call. A 429 is retried after the backoff, but never past
+ * `deadline` (so a batch cannot sleep through its route's time limit). Past
+ * the deadline the call is neither paced nor retried. Never throws.
  */
-export async function fetchFirecrawlRawHtml(url: string, opts: { quiet?: boolean } = {}): Promise<RawHtmlResult> {
+async function firecrawlCall(
+  args: string[],
+  url: string,
+  opts: { quiet?: boolean; deadline?: number } = {},
+): Promise<{ ok: true; stdout: string } | { ok: false; reason: "rate_limited" | "failed" }> {
+  const pastDeadline = () => opts.deadline !== undefined && Date.now() > opts.deadline;
   for (let attempt = 0; ; attempt++) {
-    await waitForFirecrawlSlot();
+    if (!pastDeadline()) await waitForFirecrawlSlot();
+    else nextSlotAt = Math.max(nextSlotAt, Date.now() + pacing.minIntervalMs);
     try {
-      const { stdout } = await execFile("firecrawl", ["scrape", url, "-f", "rawHtml"], {
-        timeout: FIRECRAWL_TIMEOUT_MS,
-        maxBuffer: 5 * 1024 * 1024,
-      });
-      const html = stdout.trim();
-      return html ? { ok: true, html } : { ok: false, reason: "empty" };
+      const { stdout } = await execFile("firecrawl", args, { timeout: FIRECRAWL_TIMEOUT_MS, maxBuffer: 5 * 1024 * 1024 });
+      return { ok: true, stdout };
     } catch (error) {
+      const wait = pacing.backoffMs[attempt];
       if (isRateLimited(error)) {
-        const wait = pacing.backoffMs[attempt];
-        if (wait === undefined) {
-          logFetchError("warn", error, url, "outreach enrichment: firecrawl rate limit, giving up on extra page");
+        if (wait === undefined || pastDeadline() || (opts.deadline !== undefined && Date.now() + wait > opts.deadline)) {
+          logFetchError("warn", error, url, "outreach enrichment: firecrawl rate limit, giving up");
           return { ok: false, reason: "rate_limited" };
         }
         nextSlotAt = Math.max(nextSlotAt, Date.now() + wait);
         continue;
       }
       // a guessed contact path that does not exist is an expected miss
-      logFetchError(opts.quiet ? "debug" : "warn", error, url, "outreach enrichment: firecrawl rawHtml scrape failed");
+      logFetchError(opts.quiet ? "debug" : "warn", error, url, "outreach enrichment: firecrawl scrape failed");
       return { ok: false, reason: "failed" };
     }
   }
+}
+
+/**
+ * RK9-1332: the whole page as served, footer included. `--only-main-content`
+ * (used for the snippet) drops the footer, which is where small-business
+ * sites keep their address; the 18.12.2026 run found 0 addresses that way and
+ * 57/205 from the full HTML. Never throws.
+ */
+export async function fetchFirecrawlRawHtml(
+  url: string,
+  opts: { quiet?: boolean; deadline?: number } = {},
+): Promise<RawHtmlResult> {
+  const r = await firecrawlCall(["scrape", url, "-f", "rawHtml"], url, opts);
+  if (!r.ok) return r;
+  const html = r.stdout.trim();
+  return html ? { ok: true, html } : { ok: false, reason: "empty" };
 }
 
 /** Kept for callers that only want the page or nothing. */
@@ -153,12 +161,20 @@ function siteHost(url: string): string | null {
   }
 }
 
+/** The contact pages the front page really links to (no guessed fallback). */
+function linkedContactPages(html: string, baseUrl: string): string[] {
+  const urls = findContactPageUrls(html, baseUrl);
+  const guessed = (() => { try { return new URL("/yhteystiedot", baseUrl).href; } catch { return null; } })();
+  const hasLink = /href=["'][^"']*(?:yhteys|contact|kontakt|ota-yhte|otayhte)/i.test(html);
+  return hasLink ? urls : urls.filter((u) => u !== guessed);
+}
+
 /** Same-site contact-page links (at most two), http(s) only, else `/yhteystiedot`. */
 export function findContactPageUrls(html: string, baseUrl: string): string[] {
   const host = siteHost(baseUrl);
   if (!host) return [];
   const out: string[] = [];
-  for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
+  for (const m of html.matchAll(/href=["']([^"']+)["']/gi)) {
     const href = m[1]!.trim();
     if (/^(?:mailto|tel|javascript):/i.test(href)) continue;
     try {
@@ -335,18 +351,21 @@ export async function discoverRoleEmail(
   };
 
   if (!take()) return done(fallback);
-  const home = await fetchFirecrawlRawHtml(sourceUrl);
+  const deadline = Math.min(prospectDeadline, budget?.deadline ?? Infinity);
+  const home = await fetchFirecrawlRawHtml(sourceUrl, { deadline });
   note(home);
   if (home.ok) {
     const fromHome = ownDomainEmail(scanWindow(home.html), host);
     if (fromHome) return done(fromHome);
+    const linked = linkedContactPages(home.html, sourceUrl);
     for (const page of findContactPageUrls(home.html, sourceUrl)) {
       if (!take()) break;
-      const r = await fetchFirecrawlRawHtml(page, { quiet: page.endsWith("/yhteystiedot") });
+      const guessed = !linked.includes(page);
+      const r = await fetchFirecrawlRawHtml(page, { quiet: guessed, deadline });
       if (r.ok) {
         const found = ownDomainEmail(scanWindow(r.html), host);
         if (found) return done(found);
-      } else if (!page.endsWith("/yhteystiedot")) note(r);
+      } else if (!guessed || r.reason === "rate_limited") note(r);
     }
   }
   if (skipped || failed) logger.warn({ url: sourceUrl, skipped, failed }, "outreach enrichment: e-mail lookup incomplete");
@@ -369,7 +388,7 @@ export async function enrichProspectFromWebsite(
   if (!prospect) return { ok: false, reason: "not_found" };
   if (!prospect.sourceUrl) return { ok: false, reason: "no_source_url" };
 
-  const scraped = await runFirecrawlScrape(prospect.sourceUrl);
+  const scraped = await runFirecrawlScrape(prospect.sourceUrl, { deadline: budget?.deadline });
   if (!scraped) {
     await recordFailedAttempt(db, companyId, prospectId, "scrape_failed");
     return { ok: false, reason: "scrape_failed" };
