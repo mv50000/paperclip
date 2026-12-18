@@ -56,6 +56,8 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     for (const d of deferred) expect(written.has(d.prospectId)).toBe(false);
     // the done ones say how the e-mail lookup went
     expect(out.find((o) => o.ok)?.emailLookup).toBe("none");
+    // a lookup cut short by the budget leaves the row unenriched: it is deferred, not recorded
+    expect(deferred.length).toBeGreaterThanOrEqual(50 - out.filter((o) => o.ok).length);
   });
 
   it("the main scrape is paced", async () => {

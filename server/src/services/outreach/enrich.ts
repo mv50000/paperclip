@@ -172,18 +172,15 @@ function siteHost(url: string): string | null {
   }
 }
 
-/** The contact pages the front page really links to (no guessed fallback). */
-function linkedContactPages(html: string, baseUrl: string): string[] {
-  const urls = findContactPageUrls(html, baseUrl);
-  const guessed = (() => { try { return new URL("/yhteystiedot", baseUrl).href; } catch { return null; } })();
-  const hasLink = /href=["'][^"']*(?:yhteys|contact|kontakt|ota-yhte|otayhte)/i.test(html);
-  return hasLink ? urls : urls.filter((u) => u !== guessed);
-}
-
 /** Same-site contact-page links (at most two), http(s) only, else `/yhteystiedot`. */
 export function findContactPageUrls(html: string, baseUrl: string): string[] {
+  return contactPageCandidates(html, baseUrl).urls;
+}
+
+/** `guessed`: no same-site link was found, the single URL is the `/yhteystiedot` guess. */
+function contactPageCandidates(html: string, baseUrl: string): { urls: string[]; guessed: boolean } {
   const host = siteHost(baseUrl);
-  if (!host) return [];
+  if (!host) return { urls: [], guessed: false };
   const out: string[] = [];
   for (const m of html.matchAll(/href=["']([^"']+)["']/gi)) {
     const href = m[1]!.trim();
@@ -202,14 +199,15 @@ export function findContactPageUrls(html: string, baseUrl: string): string[] {
     }
     if (out.length >= CONTACT_LINK_LIMIT) break;
   }
-  if (out.length === 0) {
+  const guessed = out.length === 0;
+  if (guessed) {
     try {
       out.push(new URL("/yhteystiedot", baseUrl).href);
     } catch {
       /* baseUrl was parseable above */
     }
   }
-  return out;
+  return { urls: out, guessed };
 }
 
 /** `String.fromCodePoint` throws above 0x10FFFF; a hostile page must not abort enrichment. */
@@ -255,6 +253,8 @@ export function extractGenericEmail(markdown: string, preferHost?: string | null
     if (!ROLE_LOCAL_PARTS.includes(localPart)) continue;
     // RK9-1332: the page's own domain wins over an agency's or partner's role address.
     if (!preferHost || isOwnDomain(email.slice(email.indexOf("@") + 1), preferHost)) return email;
+    const domain = email.slice(email.indexOf("@") + 1).replace(/^www\./, "");
+    if (preferHost?.endsWith(`.${domain}`)) continue; // the platform's or registry's address, not the site's
     otherDomain ??= email;
   }
   return otherDomain;
@@ -323,7 +323,7 @@ export interface ExtraFetchBudget {
   deadline: number;
 }
 
-export type EmailLookup = "found" | "none" | "skipped_budget" | "fetch_failed";
+export type EmailLookup = "found" | "none" | "skipped_budget" | "rate_limited" | "fetch_failed";
 
 /**
  * RK9-1332: the cheap markdown first, then the front page's full HTML (footer
@@ -340,14 +340,16 @@ export async function discoverRoleEmail(
   const host = siteHost(sourceUrl);
   const own = ownDomainEmail(markdown, host);
   if (own) return { email: own, lookup: "found" };
-  // RK9-1332: only the prospect's own domain; a platform or partner address is never taken.
-  const fallback: string | null = null;
+  // Last resort (the earlier behaviour): any role address in the markdown, but never a
+  // parent domain of the site (acme.wordpress.com + info@wordpress.com).
+  const fallback = extractGenericEmail(markdown, host);
 
   // Extra pages cost Firecrawl requests: stop on the batch cap, the batch
   // deadline or this prospect's own time budget (the sync route has a 300 s limit).
   const prospectDeadline = Date.now() + pacing.extraBudgetMsPerProspect;
   let skipped = false;
   let failed = false;
+  let limited = false;
   const take = (): boolean => {
     if (budget && (budget.fetchesLeft <= 0 || Date.now() > budget.deadline)) return (skipped = true), false;
     if (Date.now() > prospectDeadline) return (skipped = true), false;
@@ -356,10 +358,12 @@ export async function discoverRoleEmail(
   };
   const done = (email: string | null): { email: string | null; lookup: EmailLookup } => ({
     email,
-    lookup: email ? "found" : skipped ? "skipped_budget" : failed ? "fetch_failed" : "none",
+    lookup: email ? "found" : skipped ? "skipped_budget" : limited ? "rate_limited" : failed ? "fetch_failed" : "none",
   });
   const note = (r: RawHtmlResult) => {
-    if (!r.ok && r.reason !== "empty") failed = true;
+    if (r.ok || r.reason === "empty") return;
+    if (r.reason === "rate_limited") limited = true;
+    else failed = true;
   };
 
   if (!take()) return done(fallback);
@@ -369,10 +373,10 @@ export async function discoverRoleEmail(
   if (home.ok) {
     const fromHome = ownDomainEmail(scanWindow(home.html), host);
     if (fromHome) return done(fromHome);
-    const linked = linkedContactPages(home.html, sourceUrl);
-    for (const page of findContactPageUrls(home.html, sourceUrl)) {
+    const { urls: contactUrls, guessed: contactGuessed } = contactPageCandidates(home.html, sourceUrl);
+    for (const page of contactUrls) {
       if (!take()) break;
-      const guessed = !linked.includes(page);
+      const guessed = contactGuessed;
       const r = await fetchFirecrawlRawHtml(page, { quiet: guessed, deadline });
       if (r.ok) {
         const found = ownDomainEmail(scanWindow(r.html), host);
@@ -380,7 +384,7 @@ export async function discoverRoleEmail(
       } else if (!guessed || r.reason === "rate_limited") note(r);
     }
   }
-  if (skipped || failed) logger.warn({ url: sourceUrl, skipped, failed }, "outreach enrichment: e-mail lookup incomplete");
+  if (skipped || failed || limited) logger.warn({ url: sourceUrl, skipped, failed, limited }, "outreach enrichment: e-mail lookup incomplete");
   return done(fallback);
 }
 
@@ -419,6 +423,11 @@ export async function enrichProspectFromWebsite(
   if (!prospect.email) {
     const found = await discoverRoleEmail(prospect.sourceUrl, scraped.markdown, budget);
     emailLookup = found.lookup;
+    // No address and the lookup was cut short (batch budget, rate limit): keep the row unenriched
+    // so the next run tries again. A plain failure or a clean miss is recorded as enriched.
+    if (!found.email && (found.lookup === "skipped_budget" || found.lookup === "rate_limited")) {
+      return { ok: false, reason: "deferred" };
+    }
     if (found.email && (await findOutreachSuppressed(db, [found.email])).size === 0) {
       discoveredEmail = found.email;
     }

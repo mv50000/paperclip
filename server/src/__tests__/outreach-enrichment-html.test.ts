@@ -91,6 +91,15 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
     expect(findContactPageUrls('<a href="/wp-json/contact-form-7/v1/">x</a><a href="/ota-yhteytta/">y</a>', "https://acme.fi/")).toEqual(["https://acme.fi/ota-yhteytta"]);
   });
 
+  it("markdown keeps any role address as a last resort, but not a parent domain's", async () => {
+    scrapes.set("https://facebook.com/acme", "<p>x</p>");
+    scrapes.set("https://facebook.com/yhteystiedot", "");
+    expect((await discoverRoleEmail("https://facebook.com/acme", "info@acme.fi")).email).toBe("info@acme.fi");
+    scrapes.set("https://acme.wordpress.com/", "<p>x</p>");
+    scrapes.set("https://acme.wordpress.com/yhteystiedot", "");
+    expect((await discoverRoleEmail("https://acme.wordpress.com/", "info@wordpress.com")).email).toBeNull();
+  });
+
   it("an own-domain address in the markdown skips every extra fetch", async () => {
     const r = await discoverRoleEmail("https://esimerkki.fi/", "Ota yhteyttä: info@esimerkki.fi");
     expect(r).toEqual({ email: "info@esimerkki.fi", lookup: "found" });
@@ -107,14 +116,14 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
   it("a 429 is retried after the backoff, then reported as an incomplete lookup, not as 'none'", async () => {
     scrapes.set("https://esimerkki.fi/", "429");
     const r = await discoverRoleEmail("https://esimerkki.fi/", "");
-    expect(r).toEqual({ email: null, lookup: "fetch_failed" });
+    expect(r).toEqual({ email: null, lookup: "rate_limited" });
     expect(calls.filter((c) => c[1] === "https://esimerkki.fi/")).toHaveLength(3); // first try + 2 retries
   });
 
   it("a rate-limited guessed contact page is an incomplete lookup, a plain 404 on it is not", async () => {
     scrapes.set("https://esimerkki.fi/", "<p>ei osoitetta</p>");
     scrapes.set("https://esimerkki.fi/yhteystiedot", "429");
-    expect((await discoverRoleEmail("https://esimerkki.fi/", "")).lookup).toBe("fetch_failed");
+    expect((await discoverRoleEmail("https://esimerkki.fi/", "")).lookup).toBe("rate_limited");
     scrapes.delete("https://esimerkki.fi/yhteystiedot");
     expect((await discoverRoleEmail("https://esimerkki.fi/", "")).lookup).toBe("none");
   });
@@ -131,7 +140,7 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
     scrapes.set("https://esimerkki.fi/", "429");
     const t0 = Date.now();
     const r = await discoverRoleEmail("https://esimerkki.fi/", "", { fetchesLeft: 5, deadline: Date.now() + 1_000 });
-    expect(r.lookup).toBe("fetch_failed");
+    expect(r.lookup).toBe("rate_limited");
     expect(Date.now() - t0).toBeLessThan(1_500);
   });
 
