@@ -14,14 +14,15 @@ vi.mock("node:child_process", async (importOriginal) => {
       if (cmd !== "firecrawl") return (actual.execFile as any)(cmd, args, _opts, cb);
       calls.push(args);
       const body = scrapes.get(args[1]!);
-      if (body === undefined) cb(new Error("404"));
+      if (body === "429") cb(Object.assign(new Error("429 Too Many Requests"), { stdout: "x".repeat(50_000) }));
+      else if (body === undefined) cb(new Error("404"));
       else cb(null, { stdout: body, stderr: "" });
       return undefined;
     },
   };
 });
 
-const { discoverRoleEmail, extractGenericEmail, findContactPageUrls, runFirecrawlRawHtml } = await import(
+const { configureFirecrawlPacing, discoverRoleEmail, extractGenericEmail, findContactPageUrls, runFirecrawlRawHtml } = await import(
   "../services/outreach/enrich.ts"
 );
 
@@ -29,6 +30,7 @@ const fixture = (name: string) => readFileSync(new URL(`./fixtures/outreach/${na
 
 describe("outreach enrichment reads the whole page (RK9-1332)", () => {
   beforeEach(() => {
+    configureFirecrawlPacing({ minIntervalMs: 0, backoffMs: [0, 0], maxExtraPerBatch: 60, extraBudgetMsPerBatch: 240_000, extraBudgetMsPerProspect: 60_000 });
     scrapes.clear();
     calls.length = 0;
   });
@@ -41,7 +43,7 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
 
   it("finds the footer's role address when the main-content markdown has none", async () => {
     scrapes.set("https://esimerkki.fi/", fixture("footer-email-home.html"));
-    expect(await discoverRoleEmail("https://esimerkki.fi/", "# Esimerkki Oy\n\nTeemme suunnittelua.")).toBe(
+    expect((await discoverRoleEmail("https://esimerkki.fi/", "# Esimerkki Oy\n\nTeemme suunnittelua.")).email).toBe(
       "info@esimerkki.fi",
     );
     // the named person's address in the same footer is never returned
@@ -51,7 +53,7 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
   it("follows the same-site contact link and reads obfuscated role addresses there", async () => {
     scrapes.set("https://esimerkki.fi/", fixture("contact-page-link.html"));
     scrapes.set("https://esimerkki.fi/yhteystiedot", fixture("contact-page-obfuscated.html"));
-    expect(await discoverRoleEmail("https://esimerkki.fi/", "")).toBe("huolto@esimerkki.fi");
+    expect((await discoverRoleEmail("https://esimerkki.fi/", "")).email).toBe("huolto@esimerkki.fi");
     expect(calls.map((c) => c[1])).toEqual(["https://esimerkki.fi/", "https://esimerkki.fi/yhteystiedot"]);
   });
 
@@ -68,17 +70,64 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
     scrapes.set("https://esimerkki.fi/", '<a href="/yhteys-1">y</a><a href="/yhteys-2">y</a>info@webagency.fi &#99999999999; &#xFFFFFFF;');
     scrapes.set("https://esimerkki.fi/yhteys-1", "myynti@toimittaja.fi");
     scrapes.set("https://esimerkki.fi/yhteys-2", "info@esimerkki.fi");
-    expect(await discoverRoleEmail("https://esimerkki.fi/", "")).toBe("info@esimerkki.fi");
+    expect((await discoverRoleEmail("https://esimerkki.fi/", "")).email).toBe("info@esimerkki.fi");
     // only an off-domain address in the HTML: not taken from the raw HTML
     scrapes.set("https://acme.fi/", "info@webagency.fi");
     scrapes.set("https://acme.fi/yhteystiedot", "");
-    expect(await discoverRoleEmail("https://acme.fi/", "")).toBeNull();
+    expect(await discoverRoleEmail("https://acme.fi/", "")).toEqual({ email: null, lookup: "none" });
   });
 
-  it("a subdomain site matches its parent domain's address; wp-json routes are no contact page", async () => {
-    scrapes.set("https://verkkokauppa.acme.fi/", "info@acme.fi");
-    expect(await discoverRoleEmail("https://verkkokauppa.acme.fi/", "")).toBe("info@acme.fi");
+  it("a parent or platform domain is not the site's own domain; a subdomain is", async () => {
+    scrapes.set("https://acme.wordpress.com/", "info@wordpress.com");
+    scrapes.set("https://acme.wordpress.com/yhteystiedot", "");
+    expect((await discoverRoleEmail("https://acme.wordpress.com/", "")).email).toBeNull();
+    scrapes.set("https://acme.co.uk/", "info@co.uk");
+    scrapes.set("https://acme.co.uk/yhteystiedot", "");
+    expect((await discoverRoleEmail("https://acme.co.uk/", "")).email).toBeNull();
+    scrapes.set("https://acme.fi/", "info@mail.acme.fi");
+    expect((await discoverRoleEmail("https://acme.fi/", "")).email).toBe("info@mail.acme.fi");
+    // a partner's address does not hide the page's own one (unified comparison)
+    expect(extractGenericEmail("myynti@toimittaja.fi info@shop.acme.fi", "shop.acme.fi")).toBe("info@shop.acme.fi");
     expect(findContactPageUrls('<a href="/wp-json/contact-form-7/v1/">x</a><a href="/ota-yhteytta/">y</a>', "https://acme.fi/")).toEqual(["https://acme.fi/ota-yhteytta"]);
+  });
+
+  it("an own-domain address in the markdown skips every extra fetch", async () => {
+    const r = await discoverRoleEmail("https://esimerkki.fi/", "Ota yhteyttä: info@esimerkki.fi");
+    expect(r).toEqual({ email: "info@esimerkki.fi", lookup: "found" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("pathological input returns fast", () => {
+    const t0 = Date.now();
+    extractGenericEmail(" ".repeat(100_000) + "a".repeat(100_000) + "(at)" + "a".repeat(100_000) + "info@acme.fi");
+    extractGenericEmail("x".repeat(5_000_000), "acme.fi");
+    expect(Date.now() - t0).toBeLessThan(1500);
+  });
+
+  it("a 429 is retried after the backoff, then reported as an incomplete lookup, not as 'none'", async () => {
+    scrapes.set("https://esimerkki.fi/", "429");
+    const r = await discoverRoleEmail("https://esimerkki.fi/", "");
+    expect(r).toEqual({ email: null, lookup: "fetch_failed" });
+    expect(calls.filter((c) => c[1] === "https://esimerkki.fi/")).toHaveLength(3); // first try + 2 retries
+  });
+
+  it("the batch cap skips extra pages and says so", async () => {
+    scrapes.set("https://esimerkki.fi/", "info@esimerkki.fi");
+    const budget = { fetchesLeft: 0, deadline: Date.now() + 60_000 };
+    expect(await discoverRoleEmail("https://esimerkki.fi/", "", budget)).toEqual({ email: null, lookup: "skipped_budget" });
+    expect(calls).toHaveLength(0);
+    const two = { fetchesLeft: 1, deadline: Date.now() - 1 };
+    expect((await discoverRoleEmail("https://esimerkki.fi/", "", two)).lookup).toBe("skipped_budget");
+  });
+
+  it("extra fetches are spaced by the pacing interval", async () => {
+    configureFirecrawlPacing({ minIntervalMs: 120 });
+    scrapes.set("https://a.fi/", "<html></html>");
+    const t0 = Date.now();
+    await runFirecrawlRawHtml("https://a.fi/");
+    await runFirecrawlRawHtml("https://a.fi/");
+    await runFirecrawlRawHtml("https://a.fi/");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(220);
   });
 
   it("prefers the site's own domain over a partner's role address", () => {

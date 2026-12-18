@@ -145,3 +145,7 @@ sinne. Plugin-siirto on erillinen suunnitelma (vault
 | `trust_broken_links` | piilotettu bottisuojan linkki `/imunify-bot-check` | piilotetut ankkurit (`aria-hidden`, `hidden`, `tabindex=-1`, `display:none`) ja `isBotTrapPath` suodatetaan pois |
 
 Palvelimen puolella ei muutu mikään: `site-audit.ts` lukee edelleen tallennetut löydökset. Vanhat tallennetut auditit (`enrichment.audit`) pitää ajaa uudelleen, jotta väärät löydökset katoavat.
+
+### Firecrawl-kiintiö ja omistajaosoite (RK9-1332, katselmuksen jälkeen)
+
+Keyless Firecrawl sallii noin 10 pyyntöä minuutissa. Lisähaut (koko HTML, yhteystietosivut) kulkevat prosessin yhteisen tahdistimen läpi (`configureFirecrawlPacing`: 6,5 s väli). Rate limit (429) uusitaan 15 s ja 30 s viiveellä. Erällä on katto (60 lisähakua ja 240 s), prospektilla oma 60 s budjetti. Ylitys ei kaada erää: haku jatkuu ilman lisähakuja. Tulos kertoo `emailLookup`-kentällä, miksi osoitetta ei löytynyt: `none` on puhdas ohitus, `skipped_budget` ja `fetch_failed` ovat vajaita hakuja (lisäksi warn-loki). Raaka HTML hyväksyy vain osoitteen, jonka verkkotunnus on sivun host tai sen alidomain, ei yläverkkotunnusta (`info@wordpress.com`, `info@co.uk`). Skannattava teksti rajataan alkuun ja loppuun, ja regexien ajot on rajattu.

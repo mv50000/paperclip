@@ -38,9 +38,13 @@ const ROLE_LOCAL_PARTS = [
   "korjaamo",
 ];
 
-const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+// Bounded runs keep the scan linear on hostile input (100k "a" or spaces in a row).
+const EMAIL_RE = /[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,255}\.[a-z]{2,24}/gi;
 // RK9-1332: footers often hide the address from bots as "info (at) acme.fi" or "info[ät]acme.fi".
-const OBFUSCATED_AT_RE = /\s*[([](?:at|ät|@)[)\]]\s*/gi;
+const OBFUSCATED_AT_RE = /\s{0,3}[([](?:at|ät|@)[)\]]\s{0,3}/gi;
+/** A raw page can be 5 MB: scan its head and tail (the footer sits at the end). */
+const MAX_SCAN_HEAD = 100_000;
+const MAX_SCAN_TAIL = 500_000;
 const ASSET_SUFFIX_RE = /\.(?:png|jpe?g|gif|webp|svg|css|js|ico|woff2?)$/i;
 const CONTACT_LINK_RE = /yhteys|contact|kontakt|ota-yhte|otayhte/i;
 const CONTACT_LINK_LIMIT = 2;
@@ -52,6 +56,9 @@ const CONTACT_LINK_LIMIT = 2;
  */
 export async function runFirecrawlScrape(url: string): Promise<{ markdown: string } | null> {
   try {
+    // The page itself is not paced (the sync route has a 300 s limit and each scrape already
+    // takes seconds), but it uses a request: extra pages wait for the slot after it.
+    nextSlotAt = Math.max(nextSlotAt, Date.now() + pacing.minIntervalMs);
     const { stdout } = await execFile(
       "firecrawl",
       ["scrape", url, "-f", "markdown", "--only-main-content"],
@@ -60,29 +67,82 @@ export async function runFirecrawlScrape(url: string): Promise<{ markdown: strin
     const markdown = stdout.trim();
     return markdown.length > 0 ? { markdown } : null;
   } catch (error) {
-    logger.warn({ err: error, url }, "outreach enrichment: firecrawl scrape failed");
+    logFetchError("warn", error, url, "outreach enrichment: firecrawl scrape failed");
     return null;
   }
 }
+
+// RK9-1332: keyless Firecrawl allows about 10 requests a minute (vault
+// firecrawl_keyless_web_scrape). One process-wide clock spaces every call.
+const pacing = { minIntervalMs: 6_500, backoffMs: [15_000, 30_000], maxExtraPerBatch: 60, extraBudgetMsPerBatch: 240_000, extraBudgetMsPerProspect: 60_000 };
+let nextSlotAt = 0;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Test hook: tune or disable the pacing (intervals in ms, 0 = no wait). */
+export function configureFirecrawlPacing(over: Partial<typeof pacing>): void {
+  Object.assign(pacing, over);
+  nextSlotAt = 0;
+}
+
+async function waitForFirecrawlSlot(): Promise<void> {
+  const now = Date.now();
+  const at = Math.max(now, nextSlotAt);
+  nextSlotAt = at + pacing.minIntervalMs;
+  if (at > now) await sleep(at - now);
+}
+
+function isRateLimited(error: unknown): boolean {
+  const e = error as { message?: string; stderr?: string; stdout?: string } | null;
+  return /\b429\b|rate.?limit|too many requests/i.test(`${e?.message ?? ""} ${String(e?.stderr ?? "").slice(0, 2000)}`);
+}
+
+/** Logs the error without its stdout (up to 5 MB of HTML). */
+function logFetchError(level: "warn" | "debug", error: unknown, url: string, msg: string): void {
+  const e = error as { message?: string; stderr?: string } | null;
+  logger[level]({ url, err: String(e?.message ?? error).slice(0, 300), stderr: String(e?.stderr ?? "").slice(0, 300) }, msg);
+}
+
+export type RawHtmlResult =
+  | { ok: true; html: string }
+  | { ok: false; reason: "empty" | "rate_limited" | "failed" };
 
 /**
  * RK9-1332: the whole page as served, footer included. `--only-main-content`
  * (used for the snippet) drops the footer, which is where small-business
  * sites keep their address; the 18.12.2026 run found 0 addresses that way and
- * 57/205 from the full HTML. Returns `null` (never throws) on any failure.
+ * 57/205 from the full HTML. Never throws. Paced; a 429 is retried with backoff.
  */
-export async function runFirecrawlRawHtml(url: string, opts: { quiet?: boolean } = {}): Promise<string | null> {
-  try {
-    const { stdout } = await execFile("firecrawl", ["scrape", url, "-f", "rawHtml"], {
-      timeout: FIRECRAWL_TIMEOUT_MS,
-      maxBuffer: 5 * 1024 * 1024,
-    });
-    return stdout.trim() || null;
-  } catch (error) {
-    // a guessed contact path that does not exist is an expected miss
-    (opts.quiet ? logger.debug : logger.warn).call(logger, { err: error, url }, "outreach enrichment: firecrawl rawHtml scrape failed");
-    return null;
+export async function fetchFirecrawlRawHtml(url: string, opts: { quiet?: boolean } = {}): Promise<RawHtmlResult> {
+  for (let attempt = 0; ; attempt++) {
+    await waitForFirecrawlSlot();
+    try {
+      const { stdout } = await execFile("firecrawl", ["scrape", url, "-f", "rawHtml"], {
+        timeout: FIRECRAWL_TIMEOUT_MS,
+        maxBuffer: 5 * 1024 * 1024,
+      });
+      const html = stdout.trim();
+      return html ? { ok: true, html } : { ok: false, reason: "empty" };
+    } catch (error) {
+      if (isRateLimited(error)) {
+        const wait = pacing.backoffMs[attempt];
+        if (wait === undefined) {
+          logFetchError("warn", error, url, "outreach enrichment: firecrawl rate limit, giving up on extra page");
+          return { ok: false, reason: "rate_limited" };
+        }
+        nextSlotAt = Math.max(nextSlotAt, Date.now() + wait);
+        continue;
+      }
+      // a guessed contact path that does not exist is an expected miss
+      logFetchError(opts.quiet ? "debug" : "warn", error, url, "outreach enrichment: firecrawl rawHtml scrape failed");
+      return { ok: false, reason: "failed" };
+    }
   }
+}
+
+/** Kept for callers that only want the page or nothing. */
+export async function runFirecrawlRawHtml(url: string, opts: { quiet?: boolean } = {}): Promise<string | null> {
+  const r = await fetchFirecrawlRawHtml(url, opts);
+  return r.ok ? r.html : null;
 }
 
 function siteHost(url: string): string | null {
@@ -130,9 +190,13 @@ function decodeCodePoint(code: number, original: string): string {
   return code <= 0x10ffff ? String.fromCodePoint(code) : original;
 }
 
+function scanWindow(text: string): string {
+  return text.length > MAX_SCAN_HEAD + MAX_SCAN_TAIL ? text.slice(0, MAX_SCAN_HEAD) + "\n" + text.slice(-MAX_SCAN_TAIL) : text;
+}
+
 /** Decodes the few encodings that hide an address in HTML: entities, `%40`, `(at)`. */
 function normalizeForEmailScan(text: string): string {
-  return text
+  return scanWindow(text)
     .replace(/&#(\d{1,7});/g, (m, n: string) => decodeCodePoint(Number(n), m))
     .replace(/&#x([0-9a-f]{1,6});/gi, (m, n: string) => decodeCodePoint(parseInt(n, 16), m))
     .replace(/&commat;|&#64;/gi, "@")
@@ -163,7 +227,7 @@ export function extractGenericEmail(markdown: string, preferHost?: string | null
     const localPart = email.slice(0, email.indexOf("@"));
     if (!ROLE_LOCAL_PARTS.includes(localPart)) continue;
     // RK9-1332: the page's own domain wins over an agency's or partner's role address.
-    if (!preferHost || email.slice(email.indexOf("@") + 1).replace(/^www\./, "") === preferHost) return email;
+    if (!preferHost || isOwnDomain(email.slice(email.indexOf("@") + 1), preferHost)) return email;
     otherDomain ??= email;
   }
   return otherDomain;
@@ -181,7 +245,7 @@ export function buildEnrichmentSnippet(markdown: string, maxLen = SNIPPET_MAX_CH
 }
 
 export type EnrichResult =
-  | { ok: true; prospect: typeof outreachProspects.$inferSelect }
+  | { ok: true; prospect: typeof outreachProspects.$inferSelect; emailLookup?: EmailLookup }
   | { ok: false; reason: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" };
 
 /**
@@ -210,17 +274,29 @@ async function recordFailedAttempt(
   }
 }
 
-/** Same site: equal hosts, or one is a subdomain of the other (shop.acme.fi vs acme.fi). */
-function sameSite(emailDomain: string, host: string | null): boolean {
+/**
+ * Own domain: the address's domain is the page's host (without `www.`) or a
+ * subdomain of it. Never a parent domain: `info@wordpress.com` is not
+ * `acme.wordpress.com`'s address and `info@co.uk` is not `acme.co.uk`'s.
+ */
+function isOwnDomain(emailDomain: string, host: string | null): boolean {
   if (!host) return false;
   const d = emailDomain.replace(/^www\./, "");
-  return d === host || d.endsWith(`.${host}`) || host.endsWith(`.${d}`);
+  return d === host || d.endsWith(`.${host}`);
 }
 
 function ownDomainEmail(text: string, host: string | null): string | null {
   const found = extractGenericEmail(text, host);
-  return found && sameSite(found.slice(found.indexOf("@") + 1), host) ? found : null;
+  return found && isOwnDomain(found.slice(found.indexOf("@") + 1), host) ? found : null;
 }
+
+export interface ExtraFetchBudget {
+  fetchesLeft: number;
+  /** Epoch ms after which no extra page is fetched. */
+  deadline: number;
+}
+
+export type EmailLookup = "found" | "none" | "skipped_budget" | "fetch_failed";
 
 /**
  * RK9-1332: the cheap markdown first, then the front page's full HTML (footer
@@ -229,21 +305,52 @@ function ownDomainEmail(text: string, host: string | null): string | null {
  * only an address on the prospect's own site counts; the markdown keeps its
  * earlier behaviour (any role address) as the last resort.
  */
-export async function discoverRoleEmail(sourceUrl: string, markdown: string): Promise<string | null> {
+export async function discoverRoleEmail(
+  sourceUrl: string,
+  markdown: string,
+  budget?: ExtraFetchBudget,
+): Promise<{ email: string | null; lookup: EmailLookup }> {
   const host = siteHost(sourceUrl);
   const own = ownDomainEmail(markdown, host);
-  if (own) return own;
-  const home = await runFirecrawlRawHtml(sourceUrl);
-  if (home) {
-    const fromHome = ownDomainEmail(home, host);
-    if (fromHome) return fromHome;
-    for (const page of findContactPageUrls(home, sourceUrl)) {
-      const html = await runFirecrawlRawHtml(page, { quiet: page.endsWith("/yhteystiedot") });
-      const found = html ? ownDomainEmail(html, host) : null;
-      if (found) return found;
+  if (own) return { email: own, lookup: "found" };
+  const fallback = extractGenericEmail(markdown, host);
+
+  // Extra pages cost Firecrawl requests: stop on the batch cap, the batch
+  // deadline or this prospect's own time budget (the sync route has a 300 s limit).
+  const prospectDeadline = Date.now() + pacing.extraBudgetMsPerProspect;
+  let skipped = false;
+  let failed = false;
+  const take = (): boolean => {
+    if (budget && (budget.fetchesLeft <= 0 || Date.now() > budget.deadline)) return (skipped = true), false;
+    if (Date.now() > prospectDeadline) return (skipped = true), false;
+    if (budget) budget.fetchesLeft -= 1;
+    return true;
+  };
+  const done = (email: string | null): { email: string | null; lookup: EmailLookup } => ({
+    email,
+    lookup: email ? "found" : skipped ? "skipped_budget" : failed ? "fetch_failed" : "none",
+  });
+  const note = (r: RawHtmlResult) => {
+    if (!r.ok && r.reason !== "empty") failed = true;
+  };
+
+  if (!take()) return done(fallback);
+  const home = await fetchFirecrawlRawHtml(sourceUrl);
+  note(home);
+  if (home.ok) {
+    const fromHome = ownDomainEmail(scanWindow(home.html), host);
+    if (fromHome) return done(fromHome);
+    for (const page of findContactPageUrls(home.html, sourceUrl)) {
+      if (!take()) break;
+      const r = await fetchFirecrawlRawHtml(page, { quiet: page.endsWith("/yhteystiedot") });
+      if (r.ok) {
+        const found = ownDomainEmail(scanWindow(r.html), host);
+        if (found) return done(found);
+      } else if (!page.endsWith("/yhteystiedot")) note(r);
     }
   }
-  return extractGenericEmail(markdown, host);
+  if (skipped || failed) logger.warn({ url: sourceUrl, skipped, failed }, "outreach enrichment: e-mail lookup incomplete");
+  return done(fallback);
 }
 
 /**
@@ -256,6 +363,7 @@ export async function enrichProspectFromWebsite(
   db: Db,
   companyId: string,
   prospectId: string,
+  budget?: ExtraFetchBudget,
 ): Promise<EnrichResult> {
   const prospect = await getProspect(db, companyId, prospectId);
   if (!prospect) return { ok: false, reason: "not_found" };
@@ -273,10 +381,12 @@ export async function enrichProspectFromWebsite(
   const keys = { website: { snippet, url: prospect.sourceUrl, scrapedAt: new Date().toISOString() } };
 
   let discoveredEmail: string | null = null;
+  let emailLookup: EmailLookup | undefined;
   if (!prospect.email) {
-    const candidate = await discoverRoleEmail(prospect.sourceUrl, scraped.markdown);
-    if (candidate && (await findOutreachSuppressed(db, [candidate])).size === 0) {
-      discoveredEmail = candidate;
+    const found = await discoverRoleEmail(prospect.sourceUrl, scraped.markdown, budget);
+    emailLookup = found.lookup;
+    if (found.email && (await findOutreachSuppressed(db, [found.email])).size === 0) {
+      discoveredEmail = found.email;
     }
   }
 
@@ -293,13 +403,15 @@ export async function enrichProspectFromWebsite(
     }
     return { ok: false, reason: "not_found" };
   }
-  return { ok: true, prospect: result.prospect };
+  return { ok: true, prospect: result.prospect, ...(emailLookup ? { emailLookup } : {}) };
 }
 
 export interface EnrichBatchOutcome {
   prospectId: string;
   ok: boolean;
   reason?: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email";
+  /** RK9-1332: why no address was found: "none" is a clean miss, the others are incomplete lookups. */
+  emailLookup?: EmailLookup;
 }
 
 /** Runs enrichment for each id in turn (Firecrawl has no documented concurrency budget — see the `/webscrape` skill). */
@@ -309,11 +421,16 @@ export async function enrichProspects(
   prospectIds: string[],
 ): Promise<EnrichBatchOutcome[]> {
   const outcomes: EnrichBatchOutcome[] = [];
+  // RK9-1332: one cap and one deadline per batch; past them the batch goes on without extra pages.
+  const budget: ExtraFetchBudget = {
+    fetchesLeft: pacing.maxExtraPerBatch,
+    deadline: Date.now() + pacing.extraBudgetMsPerBatch,
+  };
   for (const prospectId of prospectIds) {
-    const result = await enrichProspectFromWebsite(db, companyId, prospectId);
+    const result = await enrichProspectFromWebsite(db, companyId, prospectId, budget);
     outcomes.push(
       result.ok
-        ? { prospectId, ok: true }
+        ? { prospectId, ok: true, ...(result.emailLookup ? { emailLookup: result.emailLookup } : {}) }
         : { prospectId, ok: false, reason: result.reason },
     );
   }
