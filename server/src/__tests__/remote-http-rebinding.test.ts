@@ -381,9 +381,16 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
     // `req.setTimeout`: an idle timeout never fires against this peer, because
     // every trickled header line resets it.
     const raw = netCreateServer((socket) => {
-      socket.write("HTTP/1.1 200 OK\r\n");
-      const beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+      // Answer only after the request arrives, like a real peer. Writing the
+      // status line on accept races the client: bytes that reach the parser
+      // before the request is sent reset the connection (ECONNRESET) on a
+      // loaded runner instead of reaching the headers deadline (RK9-1325).
+      let beat: NodeJS.Timeout | undefined;
       const stop = () => clearInterval(beat);
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 OK\r\n");
+        beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+      });
       socket.on("close", stop);
       socket.on("error", stop);
     });
