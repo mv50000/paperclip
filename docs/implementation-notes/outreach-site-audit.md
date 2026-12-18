@@ -128,3 +128,20 @@ päivityksistä huolehditaan).
 Outreach on jo corea (`server/src/services/outreach/`), joten muutos tehtiin
 sinne. Plugin-siirto on erillinen suunnitelma (vault
 `outreach_plugin_migration_plan_2026_10`).
+
+## RK9-1332: väärät löydökset ja rikastus (RK9-1329-havainnot)
+
+18.12.2026 ajo (205 prospektia) paljasti kaksi vikaa.
+
+**Rikastus (`enrich.ts`).** Se luki vain etusivun `--only-main-content`-markdownin, joka pudottaa footerin, eikä löytänyt yhtään osoitetta. Nyt `discoverRoleEmail` kokeilee järjestyksessä: markdown, etusivun koko HTML (`firecrawl scrape -f rawHtml`), enintään kaksi saman sivuston yhteystietosivua (linkki `yhteys|contact|kontakt|ota-yhte`, muuten `/yhteystiedot`). Oman verkkotunnuksen rooliosoite voittaa kumppanin osoitteen. Osoitteet puretaan muodoista `&#64;`, `%40`, `(at)`, `[ät]`. Rooliosoitelista sai `huolto`, `posti`, `korjaamo`; henkilöosoitteita ei hyväksytä edelleenkään (GDPR).
+
+**Sivuauditti (`site-audit.mjs`).** Skripti asuu `rk9-ai/claude-config`-repossa (`hosts/paperclip/rk9-site-suggest/`), ei tässä repossa. Puhtaat osat on siirretty tiedostoon `audit-lib.mjs`, ja regressiotestit ajetaan `node --test test/audit-lib.test.mjs`. Neljä korjattua väärää löydöstä:
+
+| Löydös | Syy | Korjaus |
+| --- | --- | --- |
+| `trust_stale_news` | JSON-LD `dateModified` ja tapahtumapäivä otsikossa luettiin julkaisupäiväksi | `publicationDates`: vain `<time datetime>`, `datePublished`, `article:published_time`, pelkkä päivämääräelementti ja "Julkaistu"-vihje. Ei päivää, ei löydöstä |
+| puhelinregex | `(03) 7811 555` ei täsmännyt | sulut suuntanumeron ympärillä sallittu |
+| puhelinregex | Y-tunnus `0956554-2` luettiin numeroksi | `BUSINESS_ID_RE_SRC` ohitetaan sekä sivulla että noden puolella |
+| `trust_broken_links` | piilotettu bottisuojan linkki `/imunify-bot-check` | piilotetut ankkurit (`aria-hidden`, `hidden`, `tabindex=-1`, `display:none`) ja `isBotTrapPath` suodatetaan pois |
+
+Palvelimen puolella ei muutu mikään: `site-audit.ts` lukee edelleen tallennetut löydökset. Vanhat tallennetut auditit (`enrichment.audit`) pitää ajaa uudelleen, jotta väärät löydökset katoavat.
