@@ -40,7 +40,7 @@ const ROLE_LOCAL_PARTS = [
 
 const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 // RK9-1332: footers often hide the address from bots as "info (at) acme.fi" or "info[ät]acme.fi".
-const OBFUSCATED_AT_RE = /\s?[([](?:at|a|ät|@)[)\]]\s?/gi;
+const OBFUSCATED_AT_RE = /\s*[([](?:at|ät|@)[)\]]\s*/gi;
 const ASSET_SUFFIX_RE = /\.(?:png|jpe?g|gif|webp|svg|css|js|ico|woff2?)$/i;
 const CONTACT_LINK_RE = /yhteys|contact|kontakt|ota-yhte|otayhte/i;
 const CONTACT_LINK_LIMIT = 2;
@@ -71,7 +71,7 @@ export async function runFirecrawlScrape(url: string): Promise<{ markdown: strin
  * sites keep their address; the 18.12.2026 run found 0 addresses that way and
  * 57/205 from the full HTML. Returns `null` (never throws) on any failure.
  */
-export async function runFirecrawlRawHtml(url: string): Promise<string | null> {
+export async function runFirecrawlRawHtml(url: string, opts: { quiet?: boolean } = {}): Promise<string | null> {
   try {
     const { stdout } = await execFile("firecrawl", ["scrape", url, "-f", "rawHtml"], {
       timeout: FIRECRAWL_TIMEOUT_MS,
@@ -79,7 +79,8 @@ export async function runFirecrawlRawHtml(url: string): Promise<string | null> {
     });
     return stdout.trim() || null;
   } catch (error) {
-    logger.warn({ err: error, url }, "outreach enrichment: firecrawl rawHtml scrape failed");
+    // a guessed contact path that does not exist is an expected miss
+    (opts.quiet ? logger.debug : logger.warn).call(logger, { err: error, url }, "outreach enrichment: firecrawl rawHtml scrape failed");
     return null;
   }
 }
@@ -99,10 +100,11 @@ export function findContactPageUrls(html: string, baseUrl: string): string[] {
   const out: string[] = [];
   for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
     const href = m[1]!.trim();
-    if (!CONTACT_LINK_RE.test(href) || /^(?:mailto|tel|javascript):/i.test(href)) continue;
+    if (/^(?:mailto|tel|javascript):/i.test(href)) continue;
     try {
       const u = new URL(href, baseUrl);
       if (!/^https?:$/.test(u.protocol) || siteHost(u.href) !== host) continue;
+      if (!CONTACT_LINK_RE.test(u.pathname) || /\/(?:wp-json|wp-content|wp-includes|feed)(?:\/|$)/i.test(u.pathname)) continue;
       if (/\.(?:css|js|png|jpe?g|gif|svg|webp|ico|pdf)(?:\?|$)/i.test(u.pathname)) continue;
       u.hash = "";
       const key = u.href.replace(/\/$/, "");
@@ -123,11 +125,16 @@ export function findContactPageUrls(html: string, baseUrl: string): string[] {
   return out;
 }
 
+/** `String.fromCodePoint` throws above 0x10FFFF; a hostile page must not abort enrichment. */
+function decodeCodePoint(code: number, original: string): string {
+  return code <= 0x10ffff ? String.fromCodePoint(code) : original;
+}
+
 /** Decodes the few encodings that hide an address in HTML: entities, `%40`, `(at)`. */
 function normalizeForEmailScan(text: string): string {
   return text
-    .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d{1,7});/g, (m, n: string) => decodeCodePoint(Number(n), m))
+    .replace(/&#x([0-9a-f]{1,6});/gi, (m, n: string) => decodeCodePoint(parseInt(n, 16), m))
     .replace(/&commat;|&#64;/gi, "@")
     .replace(/&amp;/gi, "&")
     .replace(/%40/g, "@")
@@ -203,26 +210,40 @@ async function recordFailedAttempt(
   }
 }
 
+/** Same site: equal hosts, or one is a subdomain of the other (shop.acme.fi vs acme.fi). */
+function sameSite(emailDomain: string, host: string | null): boolean {
+  if (!host) return false;
+  const d = emailDomain.replace(/^www\./, "");
+  return d === host || d.endsWith(`.${host}`) || host.endsWith(`.${d}`);
+}
+
+function ownDomainEmail(text: string, host: string | null): string | null {
+  const found = extractGenericEmail(text, host);
+  return found && sameSite(found.slice(found.indexOf("@") + 1), host) ? found : null;
+}
+
 /**
  * RK9-1332: the cheap markdown first, then the front page's full HTML (footer
  * included), then up to two contact pages. Only role addresses ever leave here.
+ * The raw HTML also carries agency credits and vendor addresses, so from it
+ * only an address on the prospect's own site counts; the markdown keeps its
+ * earlier behaviour (any role address) as the last resort.
  */
 export async function discoverRoleEmail(sourceUrl: string, markdown: string): Promise<string | null> {
   const host = siteHost(sourceUrl);
-  const fromMarkdown = extractGenericEmail(markdown, host);
-  if (fromMarkdown && siteHost(`https://${fromMarkdown.split("@")[1]}`) === host) return fromMarkdown;
+  const own = ownDomainEmail(markdown, host);
+  if (own) return own;
   const home = await runFirecrawlRawHtml(sourceUrl);
   if (home) {
-    const fromHome = extractGenericEmail(home, host);
-    if (fromHome && siteHost(`https://${fromHome.split("@")[1]}`) === host) return fromHome;
+    const fromHome = ownDomainEmail(home, host);
+    if (fromHome) return fromHome;
     for (const page of findContactPageUrls(home, sourceUrl)) {
-      const html = await runFirecrawlRawHtml(page);
-      const found = html ? extractGenericEmail(html, host) : null;
+      const html = await runFirecrawlRawHtml(page, { quiet: page.endsWith("/yhteystiedot") });
+      const found = html ? ownDomainEmail(html, host) : null;
       if (found) return found;
     }
-    return fromHome ?? fromMarkdown;
   }
-  return fromMarkdown;
+  return extractGenericEmail(markdown, host);
 }
 
 /**

@@ -64,6 +64,23 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
     expect(findContactPageUrls(many, "https://esimerkki.fi/")).toHaveLength(2);
   });
 
+  it("raw HTML: ignores an agency credit, keeps looking for the own-domain address, handles huge entities", async () => {
+    scrapes.set("https://esimerkki.fi/", '<a href="/yhteys-1">y</a><a href="/yhteys-2">y</a>info@webagency.fi &#99999999999; &#xFFFFFFF;');
+    scrapes.set("https://esimerkki.fi/yhteys-1", "myynti@toimittaja.fi");
+    scrapes.set("https://esimerkki.fi/yhteys-2", "info@esimerkki.fi");
+    expect(await discoverRoleEmail("https://esimerkki.fi/", "")).toBe("info@esimerkki.fi");
+    // only an off-domain address in the HTML: not taken from the raw HTML
+    scrapes.set("https://acme.fi/", "info@webagency.fi");
+    scrapes.set("https://acme.fi/yhteystiedot", "");
+    expect(await discoverRoleEmail("https://acme.fi/", "")).toBeNull();
+  });
+
+  it("a subdomain site matches its parent domain's address; wp-json routes are no contact page", async () => {
+    scrapes.set("https://verkkokauppa.acme.fi/", "info@acme.fi");
+    expect(await discoverRoleEmail("https://verkkokauppa.acme.fi/", "")).toBe("info@acme.fi");
+    expect(findContactPageUrls('<a href="/wp-json/contact-form-7/v1/">x</a><a href="/ota-yhteytta/">y</a>', "https://acme.fi/")).toEqual(["https://acme.fi/ota-yhteytta"]);
+  });
+
   it("prefers the site's own domain over a partner's role address", () => {
     const text = "myynti@toimittaja.fi ja info@esimerkki.fi";
     expect(extractGenericEmail(text)).toBe("myynti@toimittaja.fi");
