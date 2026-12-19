@@ -1,7 +1,7 @@
 // RK9-196: website enrichment. Fetches a prospect's own site via Firecrawl's
 // keyless CLI (no Playwright — see docs/implementation-notes/outreach-enrichment.md
 // and the `/webscrape` skill) and extracts a short services snippet plus, when
-// missing, a generic/role e-mail address. `runFirecrawlScrape` is the only
+// missing, a generic/role e-mail address. `firecrawlCall` is the only
 // network/exec boundary, so tests mock this module rather than child_process.
 
 import { execFile as execFileCallback } from "node:child_process";
@@ -65,13 +65,39 @@ export async function runFirecrawlScrape(url: string, opts: { deadline?: number 
   return r.ok ? { markdown: r.markdown } : null;
 }
 
+/**
+ * RK9-1333: the snippet's main-content markdown and the whole page's raw HTML
+ * in one Firecrawl request (one credit instead of two). `--only-main-content`
+ * trims the markdown only; `rawHtml` is the page as served, footer included.
+ * A rate limit is told apart from a real miss. Never throws.
+ */
+export async function scrapePage(
+  url: string,
+  opts: { deadline?: number } = {},
+): Promise<{ ok: true; markdown: string; rawHtml: string | null } | { ok: false; reason: "rate_limited" | "deadline" | "failed" }> {
+  const r = await firecrawlCall(["scrape", url, "-f", "markdown,rawHtml", "--only-main-content"], url, opts);
+  if (!r.ok) return r;
+  let parsed: { markdown?: unknown; rawHtml?: unknown };
+  try {
+    const out = r.stdout;
+    parsed = JSON.parse(out.slice(Math.max(0, out.indexOf("{")))) as typeof parsed;
+  } catch {
+    logger.warn({ url }, "outreach enrichment: firecrawl output was not JSON");
+    return { ok: false, reason: "failed" };
+  }
+  const markdown = typeof parsed?.markdown === "string" ? parsed.markdown.trim() : "";
+  if (!markdown) return { ok: false, reason: "failed" };
+  const rawHtml = typeof parsed.rawHtml === "string" && parsed.rawHtml.trim() ? parsed.rawHtml.trim() : null;
+  return { ok: true, markdown, rawHtml };
+}
+
 /** Like `runFirecrawlScrape`, but tells a rate limit from a real miss (a rate limit must not be recorded as a failed attempt). */
 export async function scrapeMarkdown(
   url: string,
   opts: { deadline?: number } = {},
 ): Promise<{ ok: true; markdown: string } | { ok: false; reason: "rate_limited" | "failed" }> {
   const r = await firecrawlCall(["scrape", url, "-f", "markdown", "--only-main-content"], url, opts);
-  if (!r.ok) return r;
+  if (!r.ok) return { ok: false, reason: r.reason === "deadline" ? "rate_limited" : r.reason };
   const markdown = r.stdout.trim();
   return markdown.length > 0 ? { ok: true, markdown } : { ok: false, reason: "failed" };
 }
@@ -80,6 +106,8 @@ export async function scrapeMarkdown(
 // firecrawl_keyless_web_scrape). One process-wide clock spaces every call.
 const pacing = { minIntervalMs: 6_500, backoffMs: [15_000, 30_000], maxExtraPerBatch: 60, batchBudgetMs: 240_000, extraBudgetMsPerProspect: 60_000 };
 let nextSlotAt = 0;
+/** RK9-1333: every Firecrawl request this process has made (retries included); one request = one credit. */
+let firecrawlRequests = 0;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Test hook: tune or disable the pacing (intervals in ms, 0 = no wait). */
@@ -113,7 +141,8 @@ function logFetchError(level: "warn" | "debug", error: unknown, url: string, msg
 
 export type RawHtmlResult =
   | { ok: true; html: string }
-  | { ok: false; reason: "empty" | "rate_limited" | "failed" };
+  /** "deadline" (RK9-1333): no request was made, the next pacing slot was past the deadline. */
+  | { ok: false; reason: "empty" | "rate_limited" | "deadline" | "failed" };
 
 /**
  * One paced Firecrawl call. A 429 is retried after the backoff, but never past
@@ -123,11 +152,13 @@ async function firecrawlCall(
   args: string[],
   url: string,
   opts: { quiet?: boolean; deadline?: number } = {},
-): Promise<{ ok: true; stdout: string } | { ok: false; reason: "rate_limited" | "failed" }> {
+): Promise<{ ok: true; stdout: string } | { ok: false; reason: "rate_limited" | "deadline" | "failed" }> {
   const pastDeadline = () => opts.deadline !== undefined && Date.now() > opts.deadline;
   for (let attempt = 0; ; attempt++) {
-    // Every call is paced, the page itself too. No slot before the deadline = give up without a request.
-    if (!(await waitForFirecrawlSlot(opts.deadline))) return { ok: false, reason: "rate_limited" };
+    // Every call is paced, the page itself too. No slot before the deadline = give up without a request
+    // ("deadline"; after a 429 it is still that 429's "rate_limited").
+    if (!(await waitForFirecrawlSlot(opts.deadline))) return { ok: false, reason: attempt === 0 ? "deadline" : "rate_limited" };
+    firecrawlRequests += 1;
     try {
       const { stdout } = await execFile("firecrawl", args, { timeout: FIRECRAWL_TIMEOUT_MS, maxBuffer: 5 * 1024 * 1024 });
       return { ok: true, stdout };
@@ -287,7 +318,16 @@ export function buildEnrichmentSnippet(markdown: string, maxLen = SNIPPET_MAX_CH
 
 export type EnrichResult =
   | { ok: true; prospect: typeof outreachProspects.$inferSelect; emailLookup?: EmailLookup }
-  | { ok: false; reason: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" | "deferred" };
+  | { ok: false; reason: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" | "rate_limited" }
+  /** `rateLimitDeferrals`: set when a 429 caused the deferral; how many runs in a row have hit one for this row. */
+  | { ok: false; reason: "deferred"; rateLimitDeferrals?: number };
+
+/**
+ * RK9-1333: after this many runs that each end in a 429 for the same row, the
+ * row stops coming back as `deferred`. A site that answers every request with
+ * 429 would otherwise be selected (and cost a credit) on every run forever.
+ */
+export const MAX_RATE_LIMIT_DEFERRALS = 3;
 
 /**
  * RK9-368: records a failed attempt as `enrichment.website = { attemptedAt,
@@ -300,14 +340,15 @@ async function recordFailedAttempt(
   db: Db,
   companyId: string,
   prospectId: string,
-  error: "scrape_failed" | "duplicate_email",
+  error: "scrape_failed" | "duplicate_email" | "rate_limited",
 ): Promise<void> {
   try {
     await mergeProspectEnrichment(
       db,
       companyId,
       prospectId,
-      { website: { attemptedAt: new Date().toISOString(), error } },
+      // RK9-1333: a parked row starts `--retry-failed` with a fresh deferral count.
+      { website: { attemptedAt: new Date().toISOString(), error }, ...(error === "rate_limited" ? { websiteDeferrals: null } : {}) },
       { onlyIf: sql`NOT coalesce((${outreachProspects.enrichment}->'website') ? 'snippet', false)` },
     );
   } catch (err) {
@@ -335,6 +376,12 @@ export interface ExtraFetchBudget {
   fetchesLeft: number;
   /** Epoch ms after which no extra page is fetched. */
   deadline: number;
+  /** RK9-1333: no new request once the process-wide request counter reaches this value (the batch's credit cap). */
+  requestLimit?: number;
+}
+
+function requestCapReached(budget?: ExtraFetchBudget): boolean {
+  return budget?.requestLimit !== undefined && firecrawlRequests >= budget.requestLimit;
 }
 
 export type EmailLookup = "found" | "none" | "skipped_budget" | "rate_limited" | "fetch_failed";
@@ -350,6 +397,7 @@ export async function discoverRoleEmail(
   sourceUrl: string,
   markdown: string,
   budget?: ExtraFetchBudget,
+  opts: { homeHtml?: string | null } = {},
 ): Promise<{ email: string | null; lookup: EmailLookup }> {
   const host = siteHost(sourceUrl);
   const own = ownDomainEmail(markdown, host);
@@ -365,24 +413,32 @@ export async function discoverRoleEmail(
   let failed = false;
   let limited = false;
   const take = (): boolean => {
-    if (budget && (budget.fetchesLeft <= 0 || Date.now() > budget.deadline)) return (skipped = true), false;
+    if (budget && (budget.fetchesLeft <= 0 || Date.now() > budget.deadline || requestCapReached(budget))) return (skipped = true), false;
     if (Date.now() > prospectDeadline) return (skipped = true), false;
     if (budget) budget.fetchesLeft -= 1;
     return true;
   };
   const done = (email: string | null): { email: string | null; lookup: EmailLookup } => ({
     email,
-    lookup: email ? "found" : skipped ? "skipped_budget" : limited ? "rate_limited" : failed ? "fetch_failed" : "none",
+    // RK9-1333: a 429 wins over a budget skip. Retries after a 429 can use up the time budget,
+    // and a row reported as "skipped_budget" would be deferred uncounted on every run.
+    lookup: email ? "found" : limited ? "rate_limited" : skipped ? "skipped_budget" : failed ? "fetch_failed" : "none",
   });
   const note = (r: RawHtmlResult) => {
     if (r.ok || r.reason === "empty") return;
+    if (r.reason === "deadline") return void (skipped = true);
     if (r.reason === "rate_limited") limited = true;
     else failed = true;
   };
 
-  if (!take()) return done(fallback);
   const deadline = Math.min(prospectDeadline, budget?.deadline ?? Infinity);
-  const home = await fetchFirecrawlRawHtml(sourceUrl, { deadline });
+  // RK9-1333: the main scrape already brought the front page's raw HTML; no second request for it.
+  let home: RawHtmlResult;
+  if (opts.homeHtml) home = { ok: true, html: opts.homeHtml };
+  else {
+    if (!take()) return done(fallback);
+    home = await fetchFirecrawlRawHtml(sourceUrl, { deadline });
+  }
   note(home);
   if (home.ok) {
     const fromHome = ownDomainEmail(scanWindow(home.html), host);
@@ -395,61 +451,60 @@ export async function discoverRoleEmail(
       if (r.ok) {
         const found = ownDomainEmail(scanWindow(r.html), host);
         if (found) return done(found);
-      } else if (!guessed || r.reason === "rate_limited") note(r);
+      } else if (!guessed || r.reason === "rate_limited" || r.reason === "deadline") note(r);
     }
   }
   if (skipped || failed || limited) logger.warn({ url: sourceUrl, skipped, failed, limited }, "outreach enrichment: e-mail lookup incomplete");
   return done(fallback);
 }
 
+type Prospect = typeof outreachProspects.$inferSelect;
+
+function enrichmentKey(prospect: Prospect, key: string): Record<string, unknown> | null {
+  const value = (prospect.enrichment as Record<string, unknown> | null)?.[key];
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
 /**
- * Scrapes `prospect.sourceUrl`, writes a services snippet into
- * `enrichment.website` and, if the prospect has no address yet, fills one in
- * with a discovered generic/role e-mail (never overwriting a human-entered
- * one). Idempotent: re-running just refreshes the snippet.
+ * RK9-1333: counts the runs that ended in a 429 for this row, in its own
+ * top-level key `websiteDeferrals` (jsonb merge). The row stays out of
+ * `enrichment.website`, so the `unenriched` filter still selects it.
+ * Best-effort: a failed write returns the count as if it had been stored.
  */
-export async function enrichProspectFromWebsite(
+async function noteRateLimitDeferral(db: Db, companyId: string, prospect: Prospect): Promise<number> {
+  const count = (Number(enrichmentKey(prospect, "websiteDeferrals")?.count) || 0) + 1;
+  try {
+    await mergeProspectEnrichment(db, companyId, prospect.id, {
+      websiteDeferrals: { count, lastAt: new Date().toISOString() },
+    });
+  } catch (err) {
+    logger.warn({ err, prospectId: prospect.id }, "outreach enrichment: could not record rate-limit deferral");
+  }
+  return count;
+}
+
+export interface EnrichOptions {
+  /**
+   * RK9-1333: for a row that already has a snippet but no address, run only the
+   * e-mail lookup (front page raw HTML + contact pages) and keep the snippet.
+   * Any other row is enriched normally.
+   */
+  recheckEmail?: boolean;
+}
+
+/** Saves the website key (+ discovered address); a clashing address keeps the snippet without it. */
+async function saveWebsite(
   db: Db,
   companyId: string,
-  prospectId: string,
-  budget?: ExtraFetchBudget,
+  prospect: Prospect,
+  website: Record<string, unknown>,
+  email: string | null,
+  emailLookup: EmailLookup | undefined,
 ): Promise<EnrichResult> {
-  const prospect = await getProspect(db, companyId, prospectId);
-  if (!prospect) return { ok: false, reason: "not_found" };
-  if (!prospect.sourceUrl) return { ok: false, reason: "no_source_url" };
-
-  const scrapedResult = await scrapeMarkdown(prospect.sourceUrl, { deadline: budget?.deadline });
-  // A rate limit says nothing about the site: record nothing, so the next run picks the row up again.
-  if (!scrapedResult.ok && scrapedResult.reason === "rate_limited") return { ok: false, reason: "deferred" };
-  const scraped = scrapedResult.ok ? scrapedResult : null;
-  if (!scraped) {
-    await recordFailedAttempt(db, companyId, prospectId, "scrape_failed");
-    return { ok: false, reason: "scrape_failed" };
-  }
-
-  const snippet = buildEnrichmentSnippet(scraped.markdown);
-  // RK9-1184: only the `website` key is written (jsonb merge), so a
-  // concurrent audit save or another enrichment key is never dropped.
-  const keys = { website: { snippet, url: prospect.sourceUrl, scrapedAt: new Date().toISOString() } };
-
-  let discoveredEmail: string | null = null;
-  let emailLookup: EmailLookup | undefined;
-  if (!prospect.email) {
-    const found = await discoverRoleEmail(prospect.sourceUrl, scraped.markdown, budget);
-    emailLookup = found.lookup;
-    // No address and the lookup was cut short (batch budget, rate limit): keep the row unenriched
-    // so the next run tries again. A plain failure or a clean miss is recorded as enriched.
-    if (!found.email && (found.lookup === "skipped_budget" || found.lookup === "rate_limited")) {
-      return { ok: false, reason: "deferred" };
-    }
-    if (found.email && (await findOutreachSuppressed(db, [found.email])).size === 0) {
-      discoveredEmail = found.email;
-    }
-  }
-
-  const result = await mergeProspectEnrichment(db, companyId, prospectId, keys, {
-    ...(discoveredEmail ? { email: discoveredEmail } : {}),
-  });
+  const prospectId = prospect.id;
+  // RK9-1333: a finished row clears its deferral count, so the count is of runs in a row.
+  const keys = { website, ...(enrichmentKey(prospect, "websiteDeferrals") ? { websiteDeferrals: null } : {}) };
+  const result = await mergeProspectEnrichment(db, companyId, prospectId, keys, email ? { email } : {});
   if (!result.ok) {
     if (result.reason === "duplicate_email") {
       // Keep the scraped snippet: store enrichment without the clashing
@@ -463,13 +518,107 @@ export async function enrichProspectFromWebsite(
   return { ok: true, prospect: result.prospect, ...(emailLookup ? { emailLookup } : {}) };
 }
 
+/**
+ * Runs the e-mail lookup and decides what an incomplete one means. `deferred`:
+ * nothing about the address is stored, the next run tries again. A lookup cut
+ * by a 429 counts towards `MAX_RATE_LIMIT_DEFERRALS`; at the cap it is stored
+ * as `emailLookup: "rate_limited"` like any finished lookup.
+ */
+async function lookupEmail(
+  db: Db,
+  companyId: string,
+  prospect: Prospect,
+  sourceUrl: string,
+  markdown: string,
+  homeHtml: string | null,
+  budget: ExtraFetchBudget | undefined,
+): Promise<{ deferred: EnrichResult } | { email: string | null; lookup: EmailLookup }> {
+  const found = await discoverRoleEmail(sourceUrl, markdown, budget, { homeHtml });
+  if (!found.email && found.lookup === "skipped_budget") return { deferred: { ok: false, reason: "deferred" } };
+  if (!found.email && found.lookup === "rate_limited") {
+    const n = await noteRateLimitDeferral(db, companyId, prospect);
+    if (n < MAX_RATE_LIMIT_DEFERRALS) return { deferred: { ok: false, reason: "deferred", rateLimitDeferrals: n } };
+  }
+  const email = found.email && (await findOutreachSuppressed(db, [found.email])).size === 0 ? found.email : null;
+  return { email, lookup: found.lookup };
+}
+
+/**
+ * Scrapes `prospect.sourceUrl`, writes a services snippet into
+ * `enrichment.website` and, if the prospect has no address yet, fills one in
+ * with a discovered generic/role e-mail (never overwriting a human-entered
+ * one). Idempotent: re-running just refreshes the snippet. RK9-1333: the
+ * finished lookup is stored as `enrichment.website.emailLookup`, so a row
+ * scraped before the lookup existed can be told apart (`recheckNoEmail`).
+ */
+export async function enrichProspectFromWebsite(
+  db: Db,
+  companyId: string,
+  prospectId: string,
+  budget?: ExtraFetchBudget,
+  opts: EnrichOptions = {},
+): Promise<EnrichResult> {
+  const prospect = await getProspect(db, companyId, prospectId);
+  if (!prospect) return { ok: false, reason: "not_found" };
+  if (!prospect.sourceUrl) return { ok: false, reason: "no_source_url" };
+
+  const stored = enrichmentKey(prospect, "website");
+  if (opts.recheckEmail && !prospect.email && typeof stored?.snippet === "string") {
+    const r = await lookupEmail(db, companyId, prospect, prospect.sourceUrl, "", null, budget);
+    if ("deferred" in r) return r.deferred;
+    return saveWebsite(db, companyId, prospect, { ...stored, emailLookup: r.lookup, emailCheckedAt: new Date().toISOString() }, r.email, r.lookup);
+  }
+
+  const scraped = await scrapePage(prospect.sourceUrl, { deadline: budget?.deadline });
+  // No request was made (the batch's time ran out before the next slot): an uncounted deferral.
+  if (!scraped.ok && scraped.reason === "deadline") return { ok: false, reason: "deferred" };
+  if (!scraped.ok && scraped.reason === "rate_limited") {
+    // A rate limit says nothing about the site: no failed attempt, the next run picks the row up
+    // again. RK9-1333: but only a few times, then it is parked as a failed attempt (`--retry-failed`).
+    const n = await noteRateLimitDeferral(db, companyId, prospect);
+    if (n < MAX_RATE_LIMIT_DEFERRALS) return { ok: false, reason: "deferred", rateLimitDeferrals: n };
+    await recordFailedAttempt(db, companyId, prospectId, "rate_limited");
+    return { ok: false, reason: "rate_limited" };
+  }
+  if (!scraped.ok) {
+    await recordFailedAttempt(db, companyId, prospectId, "scrape_failed");
+    return { ok: false, reason: "scrape_failed" };
+  }
+
+  // RK9-1184: only the `website` key is written (jsonb merge), so a
+  // concurrent audit save or another enrichment key is never dropped.
+  const website: Record<string, unknown> = {
+    snippet: buildEnrichmentSnippet(scraped.markdown),
+    url: prospect.sourceUrl,
+    scrapedAt: new Date().toISOString(),
+  };
+  if (prospect.email) return saveWebsite(db, companyId, prospect, website, null, undefined);
+
+  // No address and the lookup was cut short (batch budget, rate limit): keep the row unenriched
+  // so the next run tries again. A plain failure or a clean miss is recorded as enriched.
+  const r = await lookupEmail(db, companyId, prospect, prospect.sourceUrl, scraped.markdown, scraped.rawHtml, budget);
+  if ("deferred" in r) return r.deferred;
+  return saveWebsite(db, companyId, prospect, { ...website, emailLookup: r.lookup }, r.email, r.lookup);
+}
+
 export interface EnrichBatchOutcome {
   prospectId: string;
   ok: boolean;
-  /** "deferred": not attempted (rate limit or batch time budget); nothing was recorded, run again. */
-  reason?: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" | "deferred";
+  /**
+   * "deferred": not finished (rate limit, batch time or request cap); no failed attempt was recorded, run again.
+   * "rate_limited" (RK9-1333): deferred `MAX_RATE_LIMIT_DEFERRALS` times for a 429, now a failed attempt.
+   */
+  reason?: "not_found" | "no_source_url" | "scrape_failed" | "duplicate_email" | "deferred" | "rate_limited";
+  /** RK9-1333: on a deferral caused by a 429, the row's running count of such runs. */
+  rateLimitDeferrals?: number;
   /** RK9-1332: why no address was found: "none" is a clean miss, the others are incomplete lookups. */
   emailLookup?: EmailLookup;
+}
+
+export interface EnrichBatchResult {
+  results: EnrichBatchOutcome[];
+  /** RK9-1333: Firecrawl requests this batch made (retries included); each one costs a credit. */
+  firecrawlRequests: number;
 }
 
 export class EnrichmentBatchBusyError extends Error {
@@ -478,7 +627,21 @@ export class EnrichmentBatchBusyError extends Error {
     this.name = "EnrichmentBatchBusyError";
   }
 }
+// Process-wide on purpose, not per company (RK9-1333 decision): the Firecrawl
+// limits (10 requests/min, the credit pool) belong to the server's key and IP,
+// which every company shares. A per-company lock would let two batches split
+// one limit and both hit 429.
 let batchRunning = false;
+
+/**
+ * RK9-1333: the most requests one prospect can take (main scrape + two contact pages). Under
+ * `maxRequests` no prospect starts with fewer left, so the cap never pays for a main scrape whose
+ * lookup it then cuts short (the row would be deferred and paid for again on the next run).
+ */
+export const MAX_REQUESTS_PER_PROSPECT = 3;
+
+/** Two prospects in a row ending in a 429: the limit is Firecrawl's own, not one site's. */
+const CONSECUTIVE_RATE_LIMITS_STOP = 2;
 
 /**
  * Runs enrichment for each id in turn (Firecrawl has no documented concurrency
@@ -486,34 +649,52 @@ let batchRunning = false;
  * (the 10 requests/min limit is shared), and a batch stops starting prospects
  * once its time budget is spent: the rest come back `deferred`, with nothing
  * recorded, so the response leaves well before the caller's 300 s limit and the
- * next run picks them up.
+ * next run picks them up. RK9-1333: the same happens when `maxRequests` is
+ * reached or two prospects in a row hit a 429 (Firecrawl's own limit: the
+ * rest are not charged a rate-limit deferral).
  */
 export async function enrichProspects(
   db: Db,
   companyId: string,
   prospectIds: string[],
-): Promise<EnrichBatchOutcome[]> {
+  opts: EnrichOptions & { maxRequests?: number } = {},
+): Promise<EnrichBatchResult> {
   if (batchRunning) throw new EnrichmentBatchBusyError();
   batchRunning = true;
+  const requestsAtStart = firecrawlRequests;
   try {
     const outcomes: EnrichBatchOutcome[] = [];
     const budget: ExtraFetchBudget = {
       fetchesLeft: pacing.maxExtraPerBatch,
       deadline: Date.now() + pacing.batchBudgetMs,
+      ...(opts.maxRequests !== undefined ? { requestLimit: requestsAtStart + opts.maxRequests } : {}),
     };
+    let rateLimitedInRow = 0;
     for (const prospectId of prospectIds) {
-      if (Date.now() > budget.deadline) {
+      const requestsLeft = budget.requestLimit === undefined ? Infinity : budget.requestLimit - firecrawlRequests;
+      if (Date.now() > budget.deadline || requestsLeft < MAX_REQUESTS_PER_PROSPECT || rateLimitedInRow >= CONSECUTIVE_RATE_LIMITS_STOP) {
         outcomes.push({ prospectId, ok: false, reason: "deferred" });
         continue;
       }
-      const result = await enrichProspectFromWebsite(db, companyId, prospectId, budget);
+      const result = await enrichProspectFromWebsite(db, companyId, prospectId, budget, { recheckEmail: opts.recheckEmail });
+      const hitRateLimit = result.ok
+        ? result.emailLookup === "rate_limited"
+        : result.reason === "rate_limited" || (result.reason === "deferred" && result.rateLimitDeferrals !== undefined);
+      rateLimitedInRow = hitRateLimit ? rateLimitedInRow + 1 : 0;
       outcomes.push(
         result.ok
           ? { prospectId, ok: true, ...(result.emailLookup ? { emailLookup: result.emailLookup } : {}) }
-          : { prospectId, ok: false, reason: result.reason },
+          : {
+              prospectId,
+              ok: false,
+              reason: result.reason,
+              ...(result.reason === "deferred" && result.rateLimitDeferrals !== undefined
+                ? { rateLimitDeferrals: result.rateLimitDeferrals }
+                : {}),
+            },
       );
     }
-    return outcomes;
+    return { results: outcomes, firecrawlRequests: firecrawlRequests - requestsAtStart };
   } finally {
     batchRunning = false;
   }

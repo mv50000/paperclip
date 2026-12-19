@@ -160,6 +160,14 @@ describe("outreach enrichment reads the whole page (RK9-1332)", () => {
     expect(Date.now() - t0).toBeLessThan(1_500);
   });
 
+  it("RK9-1333: a 429 that eats the remaining budget is reported as rate_limited, not skipped_budget", async () => {
+    scrapes.set("https://esimerkki.fi/", '<a href="/yhteys">y</a><a href="/contact">c</a>');
+    scrapes.set("https://esimerkki.fi/yhteys", "429");
+    scrapes.set("https://esimerkki.fi/contact", "<p>ei osoitetta</p>");
+    const budget = { fetchesLeft: 2, deadline: Date.now() + 60_000 }; // home + first contact page, then the cap
+    expect((await discoverRoleEmail("https://esimerkki.fi/", "", budget)).lookup).toBe("rate_limited");
+  });
+
   it("the batch cap skips extra pages and says so", async () => {
     scrapes.set("https://esimerkki.fi/", "info@esimerkki.fi");
     const budget = { fetchesLeft: 0, deadline: Date.now() + 60_000 };

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const pages = new Map<string, string>();
 let callMs = 0; // how long one Firecrawl call takes (virtual time)
+const requests: string[][] = [];
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
@@ -12,10 +13,13 @@ vi.mock("node:child_process", async (importOriginal) => {
     execFile: (cmd: string, args: string[], _o: unknown, cb: (e: Error | null, out?: unknown) => void) => {
       if (cmd !== "firecrawl") return (actual.execFile as any)(cmd, args, _o, cb);
       const body = pages.get(args[1]!) ?? "<p>ei osoitetta</p>";
+      // the main scrape asks for markdown and rawHtml in one request: JSON out
+      const stdout = args[3] === "markdown,rawHtml" ? JSON.stringify({ markdown: body, rawHtml: body }) : body;
+      requests.push(args);
       const done = () =>
         body === "429"
           ? cb(Object.assign(new Error("Command failed: firecrawl"), { stderr: "429 Too Many Requests" }))
-          : cb(null, { stdout: body, stderr: "" });
+          : cb(null, { stdout, stderr: "" });
       if (callMs > 0) setTimeout(done, callMs);
       else done();
       return undefined;
@@ -43,6 +47,7 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     pages.clear();
     callMs = 0;
     merges.length = 0;
+    requests.length = 0;
     configureFirecrawlPacing({ minIntervalMs: 6_500, backoffMs: [15_000, 30_000], maxExtraPerBatch: 60, batchBudgetMs: 240_000, extraBudgetMsPerProspect: 60_000 });
   });
   afterEach(() => vi.useRealTimers());
@@ -51,7 +56,8 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     const t0 = Date.now();
     const run = enrichProspects({} as never, "c", ids(50));
     await vi.runAllTimersAsync();
-    const out = await run;
+    const { results: out, firecrawlRequests } = await run;
+    expect(firecrawlRequests).toBe(requests.length);
     expect(Date.now() - t0).toBeLessThan(290_000);
     expect(out).toHaveLength(50);
     const deferred = out.filter((o) => o.reason === "deferred");
@@ -71,7 +77,7 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     const t0 = Date.now();
     const run = enrichProspects({} as never, "c", ids(50));
     await vi.runAllTimersAsync();
-    const out = await run;
+    const { results: out } = await run;
     expect(Date.now() - t0).toBeLessThan(290_000);
     const deferred = out.filter((o) => o.reason === "deferred");
     expect(deferred.length).toBeGreaterThan(0);
@@ -90,8 +96,10 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     pages.set("https://p0.fi/", "429");
     const run = enrichProspects({} as never, "c", ["p0"]);
     await vi.runAllTimersAsync();
-    expect(await run).toEqual([{ prospectId: "p0", ok: false, reason: "deferred" }]);
-    expect(merges).toHaveLength(0);
+    expect((await run).results).toEqual([{ prospectId: "p0", ok: false, reason: "deferred", rateLimitDeferrals: 1 }]);
+    // RK9-1333: only the deferral counter is written, never `website`
+    expect(merges).toHaveLength(1);
+    expect(Object.keys(merges[0]![3] as object)).toEqual(["websiteDeferrals"]);
   });
 
   it("a second batch while one runs is refused", async () => {
@@ -101,6 +109,40 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     await first;
     const again = enrichProspects({} as never, "c", ids(1));
     await vi.runAllTimersAsync();
-    await expect(again).resolves.toHaveLength(1);
+    expect((await again).results).toHaveLength(1);
+  });
+
+  // RK9-1333
+  it("the front page's raw HTML comes with the main scrape: one request when the footer has the address", async () => {
+    pages.set("https://p0.fi/", "<footer>info@p0.fi</footer>");
+    const run = enrichProspects({} as never, "c", ["p0"]);
+    await vi.runAllTimersAsync();
+    const { results, firecrawlRequests } = await run;
+    expect(results).toEqual([{ prospectId: "p0", ok: true, emailLookup: "found" }]);
+    expect(firecrawlRequests).toBe(1);
+    expect(requests[0]).toEqual(["scrape", "https://p0.fi/", "-f", "markdown,rawHtml", "--only-main-content"]);
+    expect(merges[0]![4]).toEqual({ email: "info@p0.fi" });
+    expect((merges[0]![3] as any).website.emailLookup).toBe("found");
+  });
+
+  it("maxRequests caps the batch: no prospect starts without 3 requests left, so none is paid for and then deferred", async () => {
+    const run = enrichProspects({} as never, "c", ids(10), { maxRequests: 4 });
+    await vi.runAllTimersAsync();
+    const { results, firecrawlRequests } = await run;
+    expect(firecrawlRequests).toBe(2); // p0: main scrape + guessed contact page; then 2 left < 3
+    expect(results[0]).toEqual({ prospectId: "p0", ok: true, emailLookup: "none" });
+    const deferred = results.slice(1);
+    expect(deferred.every((o) => o.reason === "deferred" && o.rateLimitDeferrals === undefined)).toBe(true);
+    expect(merges.map((m) => m[2])).toEqual(["p0"]);
+  });
+
+  it("two prospects in a row with a 429 stop the batch; the rest are not charged a deferral", async () => {
+    for (const id of ids(5)) pages.set(`https://${id}.fi/`, "429");
+    const run = enrichProspects({} as never, "c", ids(5));
+    await vi.runAllTimersAsync();
+    const { results } = await run;
+    expect(results.slice(0, 2).map((o) => o.rateLimitDeferrals)).toEqual([1, 1]);
+    expect(results.slice(2)).toEqual(ids(5).slice(2).map((prospectId) => ({ prospectId, ok: false, reason: "deferred" })));
+    expect(merges).toHaveLength(2);
   });
 });
