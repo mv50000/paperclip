@@ -143,6 +143,7 @@ export function outreachRoutes(db: Db) {
       limit: parseLimit(req.query.limit),
       unenriched: parseBoolQuery("unenriched", req.query.unenriched),
       retryFailed: parseBoolQuery("retryFailed", req.query.retryFailed),
+      recheckNoEmail: parseBoolQuery("recheckNoEmail", req.query.recheckNoEmail),
     });
     res.json(rows);
   });
@@ -190,20 +191,26 @@ export function outreachRoutes(db: Db) {
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
-      let results;
+      let batch;
       try {
-        results = await enrichProspects(db, companyId, req.body.prospectIds);
+        batch = await enrichProspects(db, companyId, req.body.prospectIds, {
+          recheckEmail: req.body.recheckEmail,
+          maxRequests: req.body.maxRequests,
+        });
       } catch (err) {
         if (err instanceof EnrichmentBatchBusyError) throw conflict(err.message);
         throw err;
       }
+      const { results, firecrawlRequests } = batch;
       const deferred = results.filter((r) => r.reason === "deferred").length;
       await audit(req, companyId, "outreach.prospects.enriched", "outreach_prospect", companyId, {
         requested: req.body.prospectIds.length,
         succeeded: results.filter((r) => r.ok).length,
         deferred,
+        firecrawlRequests,
+        recheckEmail: req.body.recheckEmail === true,
       });
-      res.json({ results, deferred });
+      res.json({ results, deferred, firecrawlRequests });
     },
   );
 

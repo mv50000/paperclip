@@ -386,29 +386,80 @@ export function registerOutreachCommands(program: Command): void {
       .command("enrich")
       .description("Scrape each prospect's website via Firecrawl and fill in `enrichment` (+ e-mail if missing)")
       .option("--status <status>", "Prospect status to target", "new")
-      .option("--limit <n>", "Max prospects to enrich in this run", "50")
+      .option("--limit <n>", "Max prospects to enrich in one batch", "50")
       .option("--retry-failed", "Also retry prospects whose earlier enrichment attempt failed")
-      .action(async (opts: CompanyOption & { retryFailed?: boolean }) => {
-        try {
-          const ctx = resolveCommandContext(opts, { requireCompany: true });
-          const prospects = await ctx.api.get<OutreachProspect[]>(
-            `/api/companies/${ctx.companyId}/outreach/prospects?status=${encodeURIComponent(opts.status ?? "new")}&limit=${encodeURIComponent(opts.limit ?? "50")}&unenriched=true${opts.retryFailed ? "&retryFailed=true" : ""}`,
-          );
-          const candidateIds = (prospects ?? []).filter((p) => p.sourceUrl).map((p) => p.id);
-          if (candidateIds.length === 0) {
-            printOutput({ results: [] }, { json: ctx.json, label: "No prospects with a source URL to enrich" });
-            return;
+      .option(
+        "--recheck-no-email",
+        "Only prospects scraped before the full-page e-mail lookup (snippet, no address, no stored emailLookup): run just the e-mail lookup again (RK9-1333)",
+      )
+      .option("--repeat <n>", "Run up to n batches back to back until nothing is left or a batch finishes nothing (RK9-1333)", "1")
+      .option("--max-requests <n>", "Stop once this run has made n Firecrawl requests in total; each request costs one credit (RK9-1333)")
+      .action(
+        async (
+          opts: CompanyOption & {
+            status?: string;
+            limit?: string;
+            retryFailed?: boolean;
+            recheckNoEmail?: boolean;
+            repeat?: string;
+            maxRequests?: string;
+          },
+        ) => {
+          try {
+            const ctx = resolveCommandContext(opts, { requireCompany: true });
+            const repeat = Math.max(1, Math.min(50, Number(opts.repeat ?? 1) || 1));
+            const maxRequests = opts.maxRequests !== undefined ? Math.max(1, Math.min(10_000, Number(opts.maxRequests) || 1)) : undefined;
+            const filter = opts.recheckNoEmail
+              ? "recheckNoEmail=true"
+              : `unenriched=true${opts.retryFailed ? "&retryFailed=true" : ""}`;
+            type Outcome = { prospectId: string; ok: boolean; reason?: string };
+            type BatchResponse = { results?: Outcome[]; deferred?: number; firecrawlRequests?: number } | null;
+            const finished = new Set<string>(); // never re-sent in this run (a failed retry would loop)
+            const results = new Map<string, Outcome>();
+            let firecrawlRequests = 0;
+            let batches = 0;
+            for (let run = 0; run < repeat; run++) {
+              const left = maxRequests === undefined ? undefined : maxRequests - firecrawlRequests;
+              if (left !== undefined && left <= 0) break;
+              const prospects = await ctx.api.get<OutreachProspect[]>(
+                `/api/companies/${ctx.companyId}/outreach/prospects?status=${encodeURIComponent(opts.status ?? "new")}&limit=${encodeURIComponent(opts.limit ?? "50")}&${filter}`,
+              );
+              const candidateIds = (prospects ?? []).filter((p) => p.sourceUrl && !finished.has(p.id)).map((p) => p.id);
+              if (candidateIds.length === 0) break;
+              const batch = await ctx.api.post<BatchResponse>(`/api/companies/${ctx.companyId}/outreach/prospects/enrich`, {
+                prospectIds: candidateIds,
+                ...(opts.recheckNoEmail ? { recheckEmail: true } : {}),
+                ...(left !== undefined ? { maxRequests: Math.min(1000, left) } : {}),
+              });
+              batches += 1;
+              firecrawlRequests += batch?.firecrawlRequests ?? 0;
+              const outcomes = batch?.results ?? [];
+              for (const o of outcomes) {
+                results.set(o.prospectId, o);
+                if (o.reason !== "deferred") finished.add(o.prospectId);
+              }
+              if (!ctx.json && repeat > 1) {
+                console.error(
+                  `batch ${batches}: ${outcomes.filter((o) => o.reason !== "deferred").length} finished, ${batch?.deferred ?? 0} deferred, ${batch?.firecrawlRequests ?? 0} Firecrawl requests`,
+                );
+              }
+              if (!outcomes.some((o) => o.reason !== "deferred")) break; // no progress: rate limit or cap
+            }
+            if (batches === 0) {
+              printOutput({ results: [] }, { json: ctx.json, label: "No prospects with a source URL to enrich" });
+              return;
+            }
+            const all = [...results.values()];
+            const deferred = all.filter((o) => o.reason === "deferred").length;
+            printOutput({ results: all, deferred, firecrawlRequests, batches }, { json: ctx.json });
+            if (deferred > 0 && !ctx.json) {
+              console.error(`${deferred} prospect(s) deferred (rate limit, time budget or request cap): run the command again.`);
+            }
+          } catch (err) {
+            handleCommandError(err);
           }
-          const result = await ctx.api.post(`/api/companies/${ctx.companyId}/outreach/prospects/enrich`, {
-            prospectIds: candidateIds,
-          });
-          printOutput(result, { json: ctx.json });
-          const deferred = (result as { deferred?: number } | null)?.deferred ?? 0;
-          if (deferred > 0 && !ctx.json) console.error(`${deferred} prospect(s) deferred (rate limit or time budget): run the command again.`);
-        } catch (err) {
-          handleCommandError(err);
-        }
-      }),
+        },
+      ),
     { includeCompany: true },
   );
 

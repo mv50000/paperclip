@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachProspects } from "@paperclipai/db";
 import type {
@@ -38,6 +38,7 @@ export async function listProspects(
     limit?: number;
     unenriched?: boolean;
     retryFailed?: boolean;
+    recheckNoEmail?: boolean;
   } = {},
 ) {
   const conditions = [eq(outreachProspects.companyId, companyId)];
@@ -52,6 +53,16 @@ export async function listProspects(
       opts.retryFailed
         ? sql`(NOT (${outreachProspects.enrichment} ? 'website') OR (${outreachProspects.enrichment}->'website') ? 'error')`
         : sql`NOT (${outreachProspects.enrichment} ? 'website')`,
+    );
+  }
+  // RK9-1333: rows scraped before the full-page/contact-page e-mail lookup existed
+  // (snippet, no address, no stored `emailLookup`). The 18.12.2026 run left 144 such rows
+  // that neither `unenriched` nor `retryFailed` selects.
+  if (opts.recheckNoEmail) {
+    conditions.push(isNotNull(outreachProspects.sourceUrl));
+    conditions.push(isNull(outreachProspects.email));
+    conditions.push(
+      sql`coalesce((${outreachProspects.enrichment}->'website') ? 'snippet', false) AND NOT coalesce((${outreachProspects.enrichment}->'website') ? 'emailLookup', false)`,
     );
   }
   return db

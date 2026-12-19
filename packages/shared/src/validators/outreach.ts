@@ -163,6 +163,10 @@ export type UpdateOutreachMessage = z.infer<typeof updateOutreachMessageSchema>;
 // below the 1000-row import cap — these calls do real network/LLM work.
 export const enrichOutreachProspectsSchema = z.object({
   prospectIds: z.array(z.string().guid()).min(1).max(200),
+  /** RK9-1333: rows with a snippet but no address get only the e-mail lookup again. */
+  recheckEmail: z.boolean().optional(),
+  /** RK9-1333: Firecrawl request (credit) cap for this batch. */
+  maxRequests: z.number().int().min(1).max(1000).optional(),
 });
 export type EnrichOutreachProspects = z.infer<typeof enrichOutreachProspectsSchema>;
 

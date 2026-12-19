@@ -395,6 +395,7 @@ describe("outreach routes", { sequential: true }, () => {
       limit: 10,
       unenriched: false,
       retryFailed: false,
+      recheckNoEmail: false,
     });
   });
 
@@ -411,6 +412,7 @@ describe("outreach routes", { sequential: true }, () => {
       limit: 5,
       unenriched: true,
       retryFailed: false,
+      recheckNoEmail: false,
     });
   });
 
@@ -507,10 +509,13 @@ describe("outreach routes", { sequential: true }, () => {
   });
 
   it("prospect enrich batches ids and audits the outcome", async () => {
-    mockOutreach.enrichProspects.mockResolvedValueOnce([
-      { prospectId: "11111111-1111-1111-1111-111111111111", ok: true },
-      { prospectId: "22222222-2222-2222-2222-222222222222", ok: false, reason: "scrape_failed" },
-    ]);
+    mockOutreach.enrichProspects.mockResolvedValueOnce({
+      results: [
+        { prospectId: "11111111-1111-1111-1111-111111111111", ok: true },
+        { prospectId: "22222222-2222-2222-2222-222222222222", ok: false, reason: "scrape_failed" },
+      ],
+      firecrawlRequests: 3,
+    });
     const app = await createApp();
     const res = await requestApp(app, (base) =>
       request(base)
@@ -521,8 +526,36 @@ describe("outreach routes", { sequential: true }, () => {
     expect(res.body.results).toHaveLength(2);
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ action: "outreach.prospects.enriched", details: expect.objectContaining({ requested: 2, succeeded: 1 }) }),
+      expect.objectContaining({
+        action: "outreach.prospects.enriched",
+        details: expect.objectContaining({ requested: 2, succeeded: 1, firecrawlRequests: 3 }),
+      }),
     );
+    expect(res.body.firecrawlRequests).toBe(3);
+  });
+
+  // RK9-1333
+  it("prospect enrich passes recheckEmail and maxRequests through, and validates them", async () => {
+    mockOutreach.enrichProspects.mockResolvedValueOnce({ results: [], firecrawlRequests: 0 });
+    const app = await createApp();
+    const id = "11111111-1111-1111-1111-111111111111";
+    const ok = await requestApp(app, (base) =>
+      request(base).post("/api/companies/company-1/outreach/prospects/enrich").send({ prospectIds: [id], recheckEmail: true, maxRequests: 40 }),
+    );
+    expect(ok.status).toBe(200);
+    expect(mockOutreach.enrichProspects).toHaveBeenCalledWith(expect.anything(), "company-1", [id], { recheckEmail: true, maxRequests: 40 });
+    const bad = await requestApp(app, (base) =>
+      request(base).post("/api/companies/company-1/outreach/prospects/enrich").send({ prospectIds: [id], maxRequests: 0 }),
+    );
+    expect(bad.status).toBe(400);
+  });
+
+  it("passes recheckNoEmail through to the prospect list", async () => {
+    mockOutreach.listProspects.mockResolvedValue([]);
+    const app = await createApp();
+    const res = await requestApp(app, (base) => request(base).get("/api/companies/company-1/outreach/prospects?recheckNoEmail=true"));
+    expect(res.status).toBe(200);
+    expect(mockOutreach.listProspects).toHaveBeenLastCalledWith(expect.anything(), "company-1", expect.objectContaining({ recheckNoEmail: true }));
   });
 
   it("prospect enrich rejects an empty id list with 400", async () => {
