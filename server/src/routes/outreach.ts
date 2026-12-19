@@ -78,6 +78,17 @@ function parseLimit(value: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** RK9-1338: an ISO date or date-time, normalised to a UTC ISO string; anything else is a 400. */
+function parseIsoDateQuery(name: string, value: unknown): string | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value)) {
+    throw badRequest(`${name} must be an ISO date (YYYY-MM-DD) or date-time`);
+  }
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) throw badRequest(`${name} must be an ISO date (YYYY-MM-DD) or date-time`);
+  return d.toISOString();
+}
+
 /** Accepts true/1 and false/0 case-insensitively; anything else is a 400 rather than silently ignored. */
 function parseBoolQuery(name: string, value: unknown): boolean {
   if (value === undefined) return false;
@@ -144,6 +155,7 @@ export function outreachRoutes(db: Db) {
       unenriched: parseBoolQuery("unenriched", req.query.unenriched),
       retryFailed: parseBoolQuery("retryFailed", req.query.retryFailed),
       recheckNoEmail: parseBoolQuery("recheckNoEmail", req.query.recheckNoEmail),
+      scrapedSince: parseIsoDateQuery("scrapedSince", req.query.scrapedSince),
     });
     res.json(rows);
   });

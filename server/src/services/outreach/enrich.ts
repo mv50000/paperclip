@@ -503,7 +503,7 @@ async function saveWebsite(
 ): Promise<EnrichResult> {
   const prospectId = prospect.id;
   // RK9-1333: a finished row clears its deferral count, so the count is of runs in a row.
-  const keys = { website, ...(enrichmentKey(prospect, "websiteDeferrals") ? { websiteDeferrals: null } : {}) };
+  const keys = { website: { ...website, ...(emailLookup ? { emailCheckedAt: new Date().toISOString() } : {}) }, ...(enrichmentKey(prospect, "websiteDeferrals") ? { websiteDeferrals: null } : {}) };
   const result = await mergeProspectEnrichment(db, companyId, prospectId, keys, email ? { email } : {});
   if (!result.ok) {
     if (result.reason === "duplicate_email") {
@@ -640,6 +640,15 @@ let batchRunning = false;
  */
 export const MAX_REQUESTS_PER_PROSPECT = 3;
 
+/**
+ * RK9-1338: Firecrawl request cap of one batch when the caller gives none. The 18.12.2026
+ * recheck selected 381 rows, and an uncapped `--repeat` could spend most of the ~500 keyless credits.
+ */
+export const DEFAULT_MAX_REQUESTS = 100;
+
+/** RK9-1338: three prospects in a row ending in a hard (non-429) failure: Firecrawl is down or out of credits. */
+const CONSECUTIVE_FAILURES_STOP = 3;
+
 /** Two prospects in a row ending in a 429: the limit is Firecrawl's own, not one site's. */
 const CONSECUTIVE_RATE_LIMITS_STOP = 2;
 
@@ -667,12 +676,13 @@ export async function enrichProspects(
     const budget: ExtraFetchBudget = {
       fetchesLeft: pacing.maxExtraPerBatch,
       deadline: Date.now() + pacing.batchBudgetMs,
-      ...(opts.maxRequests !== undefined ? { requestLimit: requestsAtStart + opts.maxRequests } : {}),
+      requestLimit: requestsAtStart + (opts.maxRequests ?? DEFAULT_MAX_REQUESTS),
     };
     let rateLimitedInRow = 0;
+    let failedInRow = 0;
     for (const prospectId of prospectIds) {
       const requestsLeft = budget.requestLimit === undefined ? Infinity : budget.requestLimit - firecrawlRequests;
-      if (Date.now() > budget.deadline || requestsLeft < MAX_REQUESTS_PER_PROSPECT || rateLimitedInRow >= CONSECUTIVE_RATE_LIMITS_STOP) {
+      if (Date.now() > budget.deadline || requestsLeft < MAX_REQUESTS_PER_PROSPECT || rateLimitedInRow >= CONSECUTIVE_RATE_LIMITS_STOP || failedInRow >= CONSECUTIVE_FAILURES_STOP) {
         outcomes.push({ prospectId, ok: false, reason: "deferred" });
         continue;
       }
@@ -681,6 +691,9 @@ export async function enrichProspects(
         ? result.emailLookup === "rate_limited"
         : result.reason === "rate_limited" || (result.reason === "deferred" && result.rateLimitDeferrals !== undefined);
       rateLimitedInRow = hitRateLimit ? rateLimitedInRow + 1 : 0;
+      // RK9-1338: an incomplete lookup (`fetch_failed`) or a failed scrape. A clean miss resets the streak.
+      const hardFailure = result.ok ? result.emailLookup === "fetch_failed" : result.reason === "scrape_failed";
+      failedInRow = hardFailure ? failedInRow + 1 : result.ok || result.reason === "deferred" ? 0 : failedInRow;
       outcomes.push(
         result.ok
           ? { prospectId, ok: true, ...(result.emailLookup ? { emailLookup: result.emailLookup } : {}) }

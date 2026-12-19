@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { outreachProspects } from "@paperclipai/db";
+import { outreachMessages, outreachProspects } from "@paperclipai/db";
 import type {
   CreateOutreachProspect,
   OutreachProspectStatus,
@@ -30,6 +30,9 @@ function storedAuditJsonb() {
   return sql`(CASE WHEN ${outreachProspects.enrichment} ? 'audit' THEN jsonb_build_object('audit', ${outreachProspects.enrichment}->'audit') ELSE '{}'::jsonb END)`;
 }
 
+/** RK9-1338: a `fetch_failed`/`rate_limited` lookup is picked by `recheckNoEmail` again after this long. */
+export const EMAIL_RECHECK_RETRY_AFTER_MS = 60 * 60 * 1000;
+
 export async function listProspects(
   db: Db,
   companyId: string,
@@ -39,6 +42,10 @@ export async function listProspects(
     unenriched?: boolean;
     retryFailed?: boolean;
     recheckNoEmail?: boolean;
+    /** RK9-1338: with `recheckNoEmail`, only rows whose `website.scrapedAt` is on/after this ISO date. */
+    scrapedSince?: string;
+    /** Test hook: the clock for the retry TTL of `fetch_failed`/`rate_limited` lookups. */
+    now?: Date;
   } = {},
 ) {
   const conditions = [eq(outreachProspects.companyId, companyId)];
@@ -56,14 +63,27 @@ export async function listProspects(
     );
   }
   // RK9-1333: rows scraped before the full-page/contact-page e-mail lookup existed
-  // (snippet, no address, no stored `emailLookup`). The 18.12.2026 run left 144 such rows
-  // that neither `unenriched` nor `retryFailed` selects.
+  // (snippet, no address, no stored `emailLookup`).
+  // RK9-1338: also rows whose lookup ended incomplete (`fetch_failed`, `rate_limited`), but only
+  // once `EMAIL_RECHECK_RETRY_AFTER_MS` has passed since `emailCheckedAt`, so a repeat loop or a
+  // site that always fails does not come back at once. Rows that already have a message (a
+  // draft, even a rejected one) are left out, and `scrapedSince` narrows to a scrape date.
   if (opts.recheckNoEmail) {
+    const retryBefore = new Date((opts.now ?? new Date()).getTime() - EMAIL_RECHECK_RETRY_AFTER_MS).toISOString();
     conditions.push(isNotNull(outreachProspects.sourceUrl));
     conditions.push(isNull(outreachProspects.email));
     conditions.push(
-      sql`coalesce((${outreachProspects.enrichment}->'website') ? 'snippet', false) AND NOT coalesce((${outreachProspects.enrichment}->'website') ? 'emailLookup', false)`,
+      sql`coalesce((${outreachProspects.enrichment}->'website') ? 'snippet', false) AND (
+        NOT coalesce((${outreachProspects.enrichment}->'website') ? 'emailLookup', false)
+        OR ((${outreachProspects.enrichment}->'website'->>'emailLookup') IN ('fetch_failed', 'rate_limited')
+            AND coalesce(${outreachProspects.enrichment}->'website'->>'emailCheckedAt', '') < ${retryBefore})
+      )`,
     );
+    conditions.push(sql`NOT EXISTS (SELECT 1 FROM ${outreachMessages} WHERE ${outreachMessages.prospectId} = ${outreachProspects.id})`);
+    if (opts.scrapedSince) {
+      // ISO-8601 strings compare in time order; no cast, so a malformed stored value cannot throw.
+      conditions.push(sql`coalesce(${outreachProspects.enrichment}->'website'->>'scrapedAt', '') >= ${opts.scrapedSince}`);
+    }
   }
   return db
     .select()
