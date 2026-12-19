@@ -393,7 +393,11 @@ export function registerOutreachCommands(program: Command): void {
         "Only prospects scraped before the full-page e-mail lookup (snippet, no address, no stored emailLookup): run just the e-mail lookup again (RK9-1333)",
       )
       .option("--repeat <n>", "Run up to n batches back to back until nothing is left or a batch finishes nothing (RK9-1333)", "1")
-      .option("--max-requests <n>", "Spend at most n Firecrawl requests in this run (min 3); each request costs one credit (RK9-1333)")
+      .option(
+        "--scraped-since <date>",
+        "With --recheck-no-email: only rows scraped on or after this ISO date, e.g. 2026-12-18 (RK9-1338)",
+      )
+      .option("--max-requests <n>", "Spend at most n Firecrawl requests in this run (min 3, default 100); each request costs one credit (RK9-1333)")
       .action(
         async (
           opts: CompanyOption & {
@@ -403,17 +407,19 @@ export function registerOutreachCommands(program: Command): void {
             recheckNoEmail?: boolean;
             repeat?: string;
             maxRequests?: string;
+            scrapedSince?: string;
           },
         ) => {
           try {
             const ctx = resolveCommandContext(opts, { requireCompany: true });
             const repeat = Math.max(1, Math.min(50, Number(opts.repeat ?? 1) || 1));
-            const maxRequests = opts.maxRequests !== undefined ? Number(opts.maxRequests) : undefined;
+            // RK9-1338: a run always has a credit cap, so `--repeat 10` cannot drain the shared pool.
+            const maxRequests = opts.maxRequests !== undefined ? Number(opts.maxRequests) : 100;
             if (maxRequests !== undefined && (!Number.isInteger(maxRequests) || maxRequests < 3 || maxRequests > 10_000)) {
               throw new Error("--max-requests must be an integer from 3 to 10000 (one prospect can take 3 requests)");
             }
             const filter = opts.recheckNoEmail
-              ? "recheckNoEmail=true"
+              ? `recheckNoEmail=true${opts.scrapedSince ? `&scrapedSince=${encodeURIComponent(opts.scrapedSince)}` : ""}`
               : `unenriched=true${opts.retryFailed ? "&retryFailed=true" : ""}`;
             type Outcome = { prospectId: string; ok: boolean; reason?: string };
             type BatchResponse = { results?: Outcome[]; deferred?: number; firecrawlRequests?: number } | null;

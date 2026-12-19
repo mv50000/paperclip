@@ -550,6 +550,22 @@ describe("outreach routes", { sequential: true }, () => {
     expect(bad.status).toBe(400);
   });
 
+  it("passes scrapedSince as a normalised ISO date and rejects garbage with 400 (RK9-1338)", async () => {
+    mockOutreach.listProspects.mockResolvedValue([]);
+    const app = await createApp();
+    const ok = await requestApp(app, (base) =>
+      request(base).get("/api/companies/company-1/outreach/prospects?recheckNoEmail=true&scrapedSince=2026-12-18"),
+    );
+    expect(ok.status).toBe(200);
+    expect(mockOutreach.listProspects).toHaveBeenLastCalledWith(
+      expect.anything(), "company-1", expect.objectContaining({ scrapedSince: "2026-12-18T00:00:00.000Z" }),
+    );
+    const bad = await requestApp(app, (base) =>
+      request(base).get("/api/companies/company-1/outreach/prospects?scrapedSince=2026-12-18T10:00"),
+    );
+    expect(bad.status).toBe(400);
+  });
+
   it("passes recheckNoEmail through to the prospect list", async () => {
     mockOutreach.listProspects.mockResolvedValue([]);
     const app = await createApp();

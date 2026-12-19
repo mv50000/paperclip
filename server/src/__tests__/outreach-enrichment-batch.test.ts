@@ -19,7 +19,9 @@ vi.mock("node:child_process", async (importOriginal) => {
       const done = () =>
         body === "429"
           ? cb(Object.assign(new Error("Command failed: firecrawl"), { stderr: "429 Too Many Requests" }))
-          : cb(null, { stdout, stderr: "" });
+          : body === "FAIL"
+            ? cb(Object.assign(new Error("Command failed: firecrawl"), { stderr: "503 Service Unavailable" }))
+            : cb(null, { stdout, stderr: "" });
       if (callMs > 0) setTimeout(done, callMs);
       else done();
       return undefined;
@@ -37,7 +39,7 @@ vi.mock("../services/outreach/prospects.ts", () => ({
 }));
 vi.mock("../services/outreach/suppressions.ts", () => ({ findOutreachSuppressed: async () => new Set() }));
 
-const { configureFirecrawlPacing, enrichProspects, EnrichmentBatchBusyError } = await import("../services/outreach/enrich.ts");
+const { configureFirecrawlPacing, enrichProspects, DEFAULT_MAX_REQUESTS, EnrichmentBatchBusyError } = await import("../services/outreach/enrich.ts");
 
 const ids = (n: number) => Array.from({ length: n }, (_, i) => `p${i}`);
 
@@ -144,5 +146,25 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     expect(results.slice(0, 2).map((o) => o.rateLimitDeferrals)).toEqual([1, 1]);
     expect(results.slice(2)).toEqual(ids(5).slice(2).map((prospectId) => ({ prospectId, ok: false, reason: "deferred" })));
     expect(merges).toHaveLength(2);
+  });
+
+  it("without maxRequests the batch still has a default request cap (RK9-1338)", async () => {
+    configureFirecrawlPacing({ minIntervalMs: 0, batchBudgetMs: 10_000_000, maxExtraPerBatch: 10_000, extraBudgetMsPerProspect: 10_000_000 });
+    const run = enrichProspects({} as never, "c", ids(100)); // each clean miss takes 2 requests
+    await vi.runAllTimersAsync();
+    const { firecrawlRequests, results } = await run;
+    expect(firecrawlRequests).toBeLessThanOrEqual(DEFAULT_MAX_REQUESTS);
+    expect(firecrawlRequests).toBeGreaterThan(DEFAULT_MAX_REQUESTS - 3);
+    expect(results.some((o) => o.reason === "deferred")).toBe(true);
+  });
+
+  it("five prospects in a row failing hard (not a 429) stop the batch; the rest stay untouched (RK9-1338)", async () => {
+    configureFirecrawlPacing({ minIntervalMs: 0 });
+    for (const id of ids(8)) pages.set(`https://${id}.fi/`, "FAIL");
+    const run = enrichProspects({} as never, "c", ids(8));
+    await vi.runAllTimersAsync();
+    const { results } = await run;
+    expect(results.slice(0, 5).every((o) => o.reason === "scrape_failed")).toBe(true);
+    expect(results.slice(5).every((o) => o.reason === "deferred")).toBe(true);
   });
 });
