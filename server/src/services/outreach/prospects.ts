@@ -79,7 +79,7 @@ export async function listProspects(
             AND coalesce(${outreachProspects.enrichment}->'website'->>'emailCheckedAt', '') < ${retryBefore})
       )`,
     );
-    conditions.push(sql`NOT EXISTS (SELECT 1 FROM ${outreachMessages} WHERE ${outreachMessages.prospectId} = ${outreachProspects.id})`);
+    conditions.push(sql`NOT EXISTS (SELECT 1 FROM ${outreachMessages} WHERE ${outreachMessages.prospectId} = ${outreachProspects.id} AND ${outreachMessages.companyId} = ${companyId})`);
     if (opts.scrapedSince) {
       // ISO-8601 strings compare in time order; no cast, so a malformed stored value cannot throw.
       conditions.push(sql`coalesce(${outreachProspects.enrichment}->'website'->>'scrapedAt', '') >= ${opts.scrapedSince}`);

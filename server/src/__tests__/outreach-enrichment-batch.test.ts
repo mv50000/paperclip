@@ -158,13 +158,13 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     expect(results.some((o) => o.reason === "deferred")).toBe(true);
   });
 
-  it("three prospects in a row failing hard (not a 429) stop the batch; the rest stay untouched (RK9-1338)", async () => {
+  it("five prospects in a row failing hard (not a 429) stop the batch; the rest stay untouched (RK9-1338)", async () => {
     configureFirecrawlPacing({ minIntervalMs: 0 });
-    for (const id of ids(6)) pages.set(`https://${id}.fi/`, "FAIL");
-    const run = enrichProspects({} as never, "c", ids(6));
+    for (const id of ids(8)) pages.set(`https://${id}.fi/`, "FAIL");
+    const run = enrichProspects({} as never, "c", ids(8));
     await vi.runAllTimersAsync();
     const { results } = await run;
-    expect(results.slice(0, 3).every((o) => o.reason === "scrape_failed")).toBe(true);
-    expect(results.slice(3).every((o) => o.reason === "deferred")).toBe(true);
+    expect(results.slice(0, 5).every((o) => o.reason === "scrape_failed")).toBe(true);
+    expect(results.slice(5).every((o) => o.reason === "deferred")).toBe(true);
   });
 });

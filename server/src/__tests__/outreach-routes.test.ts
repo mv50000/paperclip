@@ -561,7 +561,7 @@ describe("outreach routes", { sequential: true }, () => {
       expect.anything(), "company-1", expect.objectContaining({ scrapedSince: "2026-12-18T00:00:00.000Z" }),
     );
     const bad = await requestApp(app, (base) =>
-      request(base).get("/api/companies/company-1/outreach/prospects?scrapedSince=yesterday"),
+      request(base).get("/api/companies/company-1/outreach/prospects?scrapedSince=2026-12-18T10:00"),
     );
     expect(bad.status).toBe(400);
   });

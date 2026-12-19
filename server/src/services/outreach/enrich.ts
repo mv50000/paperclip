@@ -646,8 +646,8 @@ export const MAX_REQUESTS_PER_PROSPECT = 3;
  */
 export const DEFAULT_MAX_REQUESTS = 100;
 
-/** RK9-1338: three prospects in a row ending in a hard (non-429) failure: Firecrawl is down or out of credits. */
-const CONSECUTIVE_FAILURES_STOP = 3;
+/** RK9-1338: five prospects in a row ending in a hard (non-429) failure: Firecrawl is down or out of credits. */
+const CONSECUTIVE_FAILURES_STOP = 5;
 
 /** Two prospects in a row ending in a 429: the limit is Firecrawl's own, not one site's. */
 const CONSECUTIVE_RATE_LIMITS_STOP = 2;
@@ -693,7 +693,7 @@ export async function enrichProspects(
       rateLimitedInRow = hitRateLimit ? rateLimitedInRow + 1 : 0;
       // RK9-1338: an incomplete lookup (`fetch_failed`) or a failed scrape. A clean miss resets the streak.
       const hardFailure = result.ok ? result.emailLookup === "fetch_failed" : result.reason === "scrape_failed";
-      failedInRow = hardFailure ? failedInRow + 1 : result.ok || result.reason === "deferred" ? 0 : failedInRow;
+      failedInRow = hardFailure ? failedInRow + 1 : result.ok || result.reason !== "deferred" ? 0 : failedInRow;
       outcomes.push(
         result.ok
           ? { prospectId, ok: true, ...(result.emailLookup ? { emailLookup: result.emailLookup } : {}) }
