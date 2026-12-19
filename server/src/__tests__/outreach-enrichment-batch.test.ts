@@ -125,14 +125,15 @@ describe("enrichProspects batch time budget (RK9-1332)", () => {
     expect((merges[0]![3] as any).website.emailLookup).toBe("found");
   });
 
-  it("maxRequests caps the batch's Firecrawl requests and defers the rest uncounted", async () => {
+  it("maxRequests caps the batch: no prospect starts without 3 requests left, so none is paid for and then deferred", async () => {
     const run = enrichProspects({} as never, "c", ids(10), { maxRequests: 4 });
     await vi.runAllTimersAsync();
     const { results, firecrawlRequests } = await run;
-    expect(firecrawlRequests).toBeLessThanOrEqual(4);
-    const deferred = results.filter((o) => o.reason === "deferred");
-    expect(deferred.length).toBeGreaterThan(0);
-    for (const d of deferred) expect(d.rateLimitDeferrals).toBeUndefined();
+    expect(firecrawlRequests).toBe(2); // p0: main scrape + guessed contact page; then 2 left < 3
+    expect(results[0]).toEqual({ prospectId: "p0", ok: true, emailLookup: "none" });
+    const deferred = results.slice(1);
+    expect(deferred.every((o) => o.reason === "deferred" && o.rateLimitDeferrals === undefined)).toBe(true);
+    expect(merges.map((m) => m[2])).toEqual(["p0"]);
   });
 
   it("two prospects in a row with a 429 stop the batch; the rest are not charged a deferral", async () => {

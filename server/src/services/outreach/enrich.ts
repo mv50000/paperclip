@@ -347,7 +347,8 @@ async function recordFailedAttempt(
       db,
       companyId,
       prospectId,
-      { website: { attemptedAt: new Date().toISOString(), error } },
+      // RK9-1333: a parked row starts `--retry-failed` with a fresh deferral count.
+      { website: { attemptedAt: new Date().toISOString(), error }, ...(error === "rate_limited" ? { websiteDeferrals: null } : {}) },
       { onlyIf: sql`NOT coalesce((${outreachProspects.enrichment}->'website') ? 'snippet', false)` },
     );
   } catch (err) {
@@ -419,7 +420,9 @@ export async function discoverRoleEmail(
   };
   const done = (email: string | null): { email: string | null; lookup: EmailLookup } => ({
     email,
-    lookup: email ? "found" : skipped ? "skipped_budget" : limited ? "rate_limited" : failed ? "fetch_failed" : "none",
+    // RK9-1333: a 429 wins over a budget skip. Retries after a 429 can use up the time budget,
+    // and a row reported as "skipped_budget" would be deferred uncounted on every run.
+    lookup: email ? "found" : limited ? "rate_limited" : skipped ? "skipped_budget" : failed ? "fetch_failed" : "none",
   });
   const note = (r: RawHtmlResult) => {
     if (r.ok || r.reason === "empty") return;
@@ -493,12 +496,14 @@ export interface EnrichOptions {
 async function saveWebsite(
   db: Db,
   companyId: string,
-  prospectId: string,
+  prospect: Prospect,
   website: Record<string, unknown>,
   email: string | null,
   emailLookup: EmailLookup | undefined,
 ): Promise<EnrichResult> {
-  const keys = { website };
+  const prospectId = prospect.id;
+  // RK9-1333: a finished row clears its deferral count, so the count is of runs in a row.
+  const keys = { website, ...(enrichmentKey(prospect, "websiteDeferrals") ? { websiteDeferrals: null } : {}) };
   const result = await mergeProspectEnrichment(db, companyId, prospectId, keys, email ? { email } : {});
   if (!result.ok) {
     if (result.reason === "duplicate_email") {
@@ -561,7 +566,7 @@ export async function enrichProspectFromWebsite(
   if (opts.recheckEmail && !prospect.email && typeof stored?.snippet === "string") {
     const r = await lookupEmail(db, companyId, prospect, prospect.sourceUrl, "", null, budget);
     if ("deferred" in r) return r.deferred;
-    return saveWebsite(db, companyId, prospectId, { ...stored, emailLookup: r.lookup, emailCheckedAt: new Date().toISOString() }, r.email, r.lookup);
+    return saveWebsite(db, companyId, prospect, { ...stored, emailLookup: r.lookup, emailCheckedAt: new Date().toISOString() }, r.email, r.lookup);
   }
 
   const scraped = await scrapePage(prospect.sourceUrl, { deadline: budget?.deadline });
@@ -587,13 +592,13 @@ export async function enrichProspectFromWebsite(
     url: prospect.sourceUrl,
     scrapedAt: new Date().toISOString(),
   };
-  if (prospect.email) return saveWebsite(db, companyId, prospectId, website, null, undefined);
+  if (prospect.email) return saveWebsite(db, companyId, prospect, website, null, undefined);
 
   // No address and the lookup was cut short (batch budget, rate limit): keep the row unenriched
   // so the next run tries again. A plain failure or a clean miss is recorded as enriched.
   const r = await lookupEmail(db, companyId, prospect, prospect.sourceUrl, scraped.markdown, scraped.rawHtml, budget);
   if ("deferred" in r) return r.deferred;
-  return saveWebsite(db, companyId, prospectId, { ...website, emailLookup: r.lookup }, r.email, r.lookup);
+  return saveWebsite(db, companyId, prospect, { ...website, emailLookup: r.lookup }, r.email, r.lookup);
 }
 
 export interface EnrichBatchOutcome {
@@ -628,6 +633,13 @@ export class EnrichmentBatchBusyError extends Error {
 // one limit and both hit 429.
 let batchRunning = false;
 
+/**
+ * RK9-1333: the most requests one prospect can take (main scrape + two contact pages). Under
+ * `maxRequests` no prospect starts with fewer left, so the cap never pays for a main scrape whose
+ * lookup it then cuts short (the row would be deferred and paid for again on the next run).
+ */
+export const MAX_REQUESTS_PER_PROSPECT = 3;
+
 /** Two prospects in a row ending in a 429: the limit is Firecrawl's own, not one site's. */
 const CONSECUTIVE_RATE_LIMITS_STOP = 2;
 
@@ -659,7 +671,8 @@ export async function enrichProspects(
     };
     let rateLimitedInRow = 0;
     for (const prospectId of prospectIds) {
-      if (Date.now() > budget.deadline || requestCapReached(budget) || rateLimitedInRow >= CONSECUTIVE_RATE_LIMITS_STOP) {
+      const requestsLeft = budget.requestLimit === undefined ? Infinity : budget.requestLimit - firecrawlRequests;
+      if (Date.now() > budget.deadline || requestsLeft < MAX_REQUESTS_PER_PROSPECT || rateLimitedInRow >= CONSECUTIVE_RATE_LIMITS_STOP) {
         outcomes.push({ prospectId, ok: false, reason: "deferred" });
         continue;
       }

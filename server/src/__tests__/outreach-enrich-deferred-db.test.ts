@@ -85,6 +85,28 @@ describe("enrichment deferral and e-mail recheck (real DB)", () => {
     expect(await unenrichedIds(true)).toEqual([id]);
   });
 
+  it("a finished row clears its deferral count, so only 429 runs in a row park it", async () => {
+    const id = await add({ sourceUrl: "https://flaky.example/" });
+    pages.set("https://flaky.example/", "429");
+    await enrichProspects(db, companyId, [id]);
+    await enrichProspects(db, companyId, [id]);
+    expect(((await row(id)).enrichment as any).websiteDeferrals.count).toBe(2);
+    pages.set("https://flaky.example/", "<p>Palvelemme arkisin.</p>");
+    expect((await enrichProspects(db, companyId, [id])).results[0]).toMatchObject({ ok: true });
+    const enrichment = (await row(id)).enrichment as any;
+    expect(enrichment.websiteDeferrals).toBeNull();
+    expect(enrichment.website.snippet).toContain("Palvelemme");
+  });
+
+  it("parking a row as rate_limited resets its count for --retry-failed", async () => {
+    const id = await add({ sourceUrl: "https://busy2.example/" });
+    pages.set("https://busy2.example/", "429");
+    for (let n = 0; n < MAX_RATE_LIMIT_DEFERRALS; n++) await enrichProspects(db, companyId, [id]);
+    const enrichment = (await row(id)).enrichment as any;
+    expect(enrichment.website.error).toBe("rate_limited");
+    expect(enrichment.websiteDeferrals).toBeNull();
+  });
+
   it("a finished lookup is stored as emailLookup, so the row never needs a recheck", async () => {
     const id = await add({ sourceUrl: "https://clean.example/" });
     pages.set("https://clean.example/", "<p>Palvelemme arkisin.</p>");

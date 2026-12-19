@@ -545,7 +545,7 @@ describe("outreach routes", { sequential: true }, () => {
     expect(ok.status).toBe(200);
     expect(mockOutreach.enrichProspects).toHaveBeenCalledWith(expect.anything(), "company-1", [id], { recheckEmail: true, maxRequests: 40 });
     const bad = await requestApp(app, (base) =>
-      request(base).post("/api/companies/company-1/outreach/prospects/enrich").send({ prospectIds: [id], maxRequests: 0 }),
+      request(base).post("/api/companies/company-1/outreach/prospects/enrich").send({ prospectIds: [id], maxRequests: 2 }),
     );
     expect(bad.status).toBe(400);
   });

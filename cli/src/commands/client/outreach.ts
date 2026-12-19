@@ -393,7 +393,7 @@ export function registerOutreachCommands(program: Command): void {
         "Only prospects scraped before the full-page e-mail lookup (snippet, no address, no stored emailLookup): run just the e-mail lookup again (RK9-1333)",
       )
       .option("--repeat <n>", "Run up to n batches back to back until nothing is left or a batch finishes nothing (RK9-1333)", "1")
-      .option("--max-requests <n>", "Stop once this run has made n Firecrawl requests in total; each request costs one credit (RK9-1333)")
+      .option("--max-requests <n>", "Spend at most n Firecrawl requests in this run (min 3); each request costs one credit (RK9-1333)")
       .action(
         async (
           opts: CompanyOption & {
@@ -408,7 +408,10 @@ export function registerOutreachCommands(program: Command): void {
           try {
             const ctx = resolveCommandContext(opts, { requireCompany: true });
             const repeat = Math.max(1, Math.min(50, Number(opts.repeat ?? 1) || 1));
-            const maxRequests = opts.maxRequests !== undefined ? Math.max(1, Math.min(10_000, Number(opts.maxRequests) || 1)) : undefined;
+            const maxRequests = opts.maxRequests !== undefined ? Number(opts.maxRequests) : undefined;
+            if (maxRequests !== undefined && (!Number.isInteger(maxRequests) || maxRequests < 3 || maxRequests > 10_000)) {
+              throw new Error("--max-requests must be an integer from 3 to 10000 (one prospect can take 3 requests)");
+            }
             const filter = opts.recheckNoEmail
               ? "recheckNoEmail=true"
               : `unenriched=true${opts.retryFailed ? "&retryFailed=true" : ""}`;
@@ -420,7 +423,7 @@ export function registerOutreachCommands(program: Command): void {
             let batches = 0;
             for (let run = 0; run < repeat; run++) {
               const left = maxRequests === undefined ? undefined : maxRequests - firecrawlRequests;
-              if (left !== undefined && left <= 0) break;
+              if (left !== undefined && left < 3) break; // a prospect can take 3 requests
               const prospects = await ctx.api.get<OutreachProspect[]>(
                 `/api/companies/${ctx.companyId}/outreach/prospects?status=${encodeURIComponent(opts.status ?? "new")}&limit=${encodeURIComponent(opts.limit ?? "50")}&${filter}`,
               );
