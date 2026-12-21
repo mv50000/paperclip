@@ -698,14 +698,18 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
   });
 
   it.each([
-    { name: "stops waking after three wakes for the same finished blockers", wakes: 3, ageHours: 1, otherBlocker: false, healed: 0 },
-    { name: "still wakes below the limit", wakes: 2, ageHours: 1, otherBlocker: false, healed: 1 },
-    { name: "ignores wakes outside the window", wakes: 3, ageHours: 25, otherBlocker: false, healed: 1 },
-    { name: "ignores wakes for another blocker", wakes: 3, ageHours: 1, otherBlocker: true, healed: 1 },
-  ])("dependency wake loop limit (RK9-1350): $name", async ({ wakes, ageHours, otherBlocker, healed }) => {
+    { name: "stops waking after three wakes for the same finished blockers", wakes: 3, ageHours: 1, otherBlocker: false, refinished: false, healed: 0 },
+    { name: "still wakes below the limit", wakes: 2, ageHours: 1, otherBlocker: false, refinished: false, healed: 1 },
+    { name: "ignores wakes outside the window", wakes: 3, ageHours: 25, otherBlocker: false, refinished: false, healed: 1 },
+    { name: "ignores wakes for another blocker", wakes: 3, ageHours: 1, otherBlocker: true, refinished: false, healed: 1 },
+    { name: "wakes when the blocker was finished again after the last wake", wakes: 3, ageHours: 1, otherBlocker: false, refinished: true, healed: 1 },
+  ])("dependency wake loop limit (RK9-1350): $name", async ({ wakes, ageHours, otherBlocker, refinished, healed }) => {
     const { companyId, agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
     const blockerIssueIds = [otherBlocker ? randomUUID() : blockerIssueId];
+    await db.update(issues)
+      .set({ completedAt: new Date(Date.now() - (refinished ? 60_000 : 2 * 24 * 3_600_000)) })
+      .where(eq(issues.id, blockerIssueId));
     // Each re-block has its own cycle, and a promoted wake is stored under another reason.
     await db.insert(agentWakeupRequests).values(Array.from({ length: wakes }, (_, i) => {
       const at = new Date(Date.now() - ageHours * 3_600_000 + i * 1_000);

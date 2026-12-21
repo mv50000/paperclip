@@ -1,7 +1,7 @@
 import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests } from "@paperclipai/db";
+import { agentWakeupRequests, issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
@@ -37,6 +37,8 @@ const IN_FLIGHT_DEPENDENCY_WAKE_STATUS_SET = new Set<string>(IN_FLIGHT_DEPENDENC
 // After this many wakes for the same set of finished blockers, another one tells it nothing new.
 export const DEPENDENCY_WAKE_LOOP_LIMIT = 3;
 export const DEPENDENCY_WAKE_LOOP_WINDOW_MS = 24 * 60 * 60 * 1000;
+// The periodic backstop repeats the lookup every 30 s, so warn once per suppressed state.
+const warnedWakeLoops = new Set<string>();
 // --- /RK9 Custom ---
 
 export type IssueBlockersResolvedWakeCycleInput = Date | string | null | undefined;
@@ -195,6 +197,7 @@ function wakeCoversIssueBlockersResolvedReadyState(
  *
  * - RK9 Custom (RK9-1350): DEPENDENCY_WAKE_LOOP_LIMIT wakes for the same blocker set within
  *   DEPENDENCY_WAKE_LOOP_WINDOW_MS suppress the next one, whatever the blocked cycle is.
+ *   A blocker that is finished again starts a new count, because that is new information.
  *
  * Returns the first matching wake or `null`.
  */
@@ -250,7 +253,9 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
   if (covering) return covering;
 
   // --- RK9 Custom: wake loop limit (RK9-1350) ---
-  const blockerSet = uniqueSortedBlockerIssueIds(input.blockerIssueIds).join(",");
+  const blockerIds = uniqueSortedBlockerIssueIds(input.blockerIssueIds);
+  if (blockerIds.length === 0) return null;
+  const blockerSet = blockerIds.join(",");
   const recent = await db
     .select({
       id: agentWakeupRequests.id,
@@ -278,11 +283,22 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     );
   });
   if (sameBlockers.length < DEPENDENCY_WAKE_LOOP_LIMIT) return null;
-  logger.warn(
-    { companyId: input.companyId, issueId: input.dependentIssueId, wakes: sameBlockers.length },
-    "dependency wake suppressed: loop limit reached for the same finished blockers",
-  );
-  const { payload: _payload, ...lastWake } = sameBlockers[sameBlockers.length - 1]!;
+  const blockers = await db
+    .select({ completedAt: issues.completedAt })
+    .from(issues)
+    .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, blockerIds)));
+  const lastFinishedAt = Math.max(0, ...blockers.map((row) => row.completedAt?.getTime() ?? 0));
+  const repeated = sameBlockers.filter((row) => row.requestedAt.getTime() >= lastFinishedAt);
+  if (repeated.length < DEPENDENCY_WAKE_LOOP_LIMIT) return null;
+  const warnKey = `${input.dependentIssueId}:${blockerSet}:${lastFinishedAt}`;
+  if (!warnedWakeLoops.has(warnKey)) {
+    warnedWakeLoops.add(warnKey);
+    logger.warn(
+      { companyId: input.companyId, issueId: input.dependentIssueId, wakes: repeated.length },
+      "dependency wake suppressed: loop limit reached for the same finished blockers",
+    );
+  }
+  const { payload: _payload, ...lastWake } = repeated[repeated.length - 1]!;
   return lastWake;
   // --- /RK9 Custom ---
 }
