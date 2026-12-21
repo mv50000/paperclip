@@ -22,6 +22,8 @@ export function isProspectiveBlockedTransition(issue: RoutableBlockedIssue): iss
 
 export async function deliverAgentUnblockNotification(input: {
   issue: RoutableBlockedIssue;
+  /** Agent that moved the issue into `blocked`; null for board, user and system actors. */
+  actorAgentId?: string | null;
   wakeup: (agentId: string, options: {
     source: "automation";
     triggerDetail: "system";
@@ -40,6 +42,11 @@ export async function deliverAgentUnblockNotification(input: {
 
   const owner = issue.unblockDescriptor.owner;
   if (owner === "board" || !("agentId" in owner)) return false;
+  // --- RK9 Custom: no self-wake (RK9-1350) ---
+  // Agents may only name themselves as owner, so this wake would tell the agent what it
+  // just wrote. The agent re-blocks, `blockedTransitionAt` changes, and the loop never ends.
+  if (input.actorAgentId && input.actorAgentId === owner.agentId) return false;
+  // --- /RK9 Custom ---
 
   await input.wakeup(owner.agentId, {
     source: "automation",

@@ -68,6 +68,13 @@ const FORK_FILES_WITHOUT_VISIBILITY_FILTER: string[] = [
   "services/rk9-run-taint.ts",
 ];
 
+/** Upstream files that query `issues` without the filter only because the fork added the query. */
+const FORK_QUERIES_IN_UPSTREAM_FILES: string[] = [
+  // Intentional (RK9-1350): the wake loop limit reads only `completedAt` of the blockers and returns
+  // no issue data. A hidden blocker that is finished again must still restart the count.
+  "services/issue-dependency-wakeups.ts",
+];
+
 /** Upstream files without the filter at the RK9-707 snapshot, re-classified at v2026.1005.0 (RK9-699), v2026.1012.0 (RK9-700) and v2026.1023.0 (RK9-701). Not fork code: listed only to classify scan hits. */
 const UPSTREAM_BASELINE_WITHOUT_VISIBILITY_FILTER = [
   "modules/run-dispatch/adapters/postgres.ts",
@@ -200,6 +207,12 @@ const UPSTREAM_BASELINE_WITHOUT_VISIBILITY_FILTER = [
   "services/workspace-runtime.ts",
 ];
 
+const CLASSIFIED_FILES = [
+  ...FORK_FILES_WITHOUT_VISIBILITY_FILTER,
+  ...FORK_QUERIES_IN_UPSTREAM_FILES,
+  ...UPSTREAM_BASELINE_WITHOUT_VISIBILITY_FILTER,
+];
+
 function scanUnfilteredIssueQueries(): string[] {
   const hits: string[] = [];
   const walk = (dir: string) => {
@@ -240,14 +253,14 @@ const requireGitHistory = process.env.RK9_REQUIRE_FORK_BASE === "1";
 
 describe("issue visibility inventory (RK9-693, RK9-707)", () => {
   it("classifies every file that queries issues without the visibility condition", () => {
-    const known = new Set([...FORK_FILES_WITHOUT_VISIBILITY_FILTER, ...UPSTREAM_BASELINE_WITHOUT_VISIBILITY_FILTER]);
+    const known = new Set(CLASSIFIED_FILES);
     const unclassified = scanUnfilteredIssueQueries().filter((file) => !known.has(file));
     // A new hit: add visibleIssueCondition() to the file, or list it above and add a leak case to the leaks test file.
     expect(unclassified).toEqual([]);
   });
 
   it("keeps the lists current: each listed file exists and still lacks the condition", () => {
-    for (const rel of [...FORK_FILES_WITHOUT_VISIBILITY_FILTER, ...UPSTREAM_BASELINE_WITHOUT_VISIBILITY_FILTER]) {
+    for (const rel of CLASSIFIED_FILES) {
       const file = path.join(root, rel);
       expect(existsSync(file), rel).toBe(true);
       const src = readFileSync(file, "utf8");
@@ -301,6 +314,7 @@ describe("issue visibility inventory (RK9-693, RK9-707)", () => {
     const forkHits = scanUnfilteredIssueQueries().filter((file) => added.has(file));
     expect(forkHits).toEqual([...FORK_FILES_WITHOUT_VISIBILITY_FILTER].sort());
     expect(UPSTREAM_BASELINE_WITHOUT_VISIBILITY_FILTER.filter((file) => added.has(file))).toEqual([]);
+    expect(FORK_QUERIES_IN_UPSTREAM_FILES.filter((file) => added.has(file))).toEqual([]);
   });
 
   it("keeps the shared condition hiding hidden and harness issues", () => {

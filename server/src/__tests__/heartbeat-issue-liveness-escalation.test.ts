@@ -697,6 +697,55 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(events[0]).toMatchObject({ entityId: blockedIssueId });
   });
 
+  it.each([
+    { name: "stops waking after three wakes for the same finished blockers", wakes: 3, ageHours: 1, otherBlocker: false, refinished: false, healed: 0 },
+    { name: "still wakes below the limit", wakes: 2, ageHours: 1, otherBlocker: false, refinished: false, healed: 1 },
+    { name: "ignores wakes outside the window", wakes: 3, ageHours: 25, otherBlocker: false, refinished: false, healed: 1 },
+    { name: "ignores wakes for another blocker", wakes: 3, ageHours: 1, otherBlocker: true, refinished: false, healed: 1 },
+    { name: "wakes when the blocker was finished again after the last wake", wakes: 3, ageHours: 1, otherBlocker: false, refinished: true, healed: 1 },
+  ])("dependency wake loop limit (RK9-1350): $name", async ({ wakes, ageHours, otherBlocker, refinished, healed }) => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockerIssueIds = [otherBlocker ? randomUUID() : blockerIssueId];
+    await db.update(issues)
+      .set({ completedAt: new Date(Date.now() - (refinished ? 60_000 : 2 * 24 * 3_600_000)) })
+      .where(eq(issues.id, blockerIssueId));
+    // Each re-block has its own cycle, and a promoted wake is stored under another reason.
+    await db.insert(agentWakeupRequests).values(Array.from({ length: wakes }, (_, i) => {
+      const at = new Date(Date.now() - ageHours * 3_600_000 + i * 1_000);
+      return {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_execution_promoted",
+        status: "completed",
+        requestedAt: at,
+        payload: { issueId: blockedIssueId, blockerIssueIds },
+        idempotencyKey: buildIssueBlockersResolvedWakeStateKey({
+          dependentIssueId: blockedIssueId, blockerIssueIds, blockedTransitionAt: at,
+        }),
+      };
+    }));
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(result.healed).toBe(healed);
+  });
+
+  it("keeps the completion time when a done blocker is set to done again (RK9-1350)", async () => {
+    const { blockerIssueId } = await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const completedAt = new Date(Date.now() - 3_600_000);
+    await db.update(issues).set({ completedAt }).where(eq(issues.id, blockerIssueId));
+
+    await issueService(db).update(blockerIssueId, { status: "done" });
+    const again = await db.select({ at: issues.completedAt }).from(issues).where(eq(issues.id, blockerIssueId));
+    expect(again[0]?.at).toEqual(completedAt);
+
+    await issueService(db).update(blockerIssueId, { status: "todo" });
+    await issueService(db).update(blockerIssueId, { status: "done" });
+    const reopened = await db.select({ at: issues.completedAt }).from(issues).where(eq(issues.id, blockerIssueId));
+    expect(reopened[0]!.at!.getTime()).toBeGreaterThan(completedAt.getTime());
+  });
+
   it("reconciles a resolved blocked dependency after the assignee-null window closes", async () => {
     const { agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none", assignee: null });

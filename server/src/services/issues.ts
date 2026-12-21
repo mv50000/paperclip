@@ -11173,6 +11173,12 @@ export function issueService(db: Db) {
       }
 
       applyStatusSideEffects(issueData.status, patch);
+      // --- RK9 Custom: done -> done keeps the original completion time (RK9-1350) ---
+      // The dependency wake loop limit restarts its count when a blocker is finished again.
+      if (issueData.status === "done" && existing.status === "done" && existing.completedAt) {
+        patch.completedAt = existing.completedAt;
+      }
+      // --- /RK9 Custom ---
       if (issueData.status && issueData.status !== "done") {
         patch.completedAt = null;
       }

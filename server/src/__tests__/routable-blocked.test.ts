@@ -38,6 +38,23 @@ describe("routable blocked notifications", () => {
     expect(markNotified).toHaveBeenCalledWith(now);
   });
 
+  it("does not wake the agent that named itself when it blocked the issue (RK9-1350)", async () => {
+    const wakeup = vi.fn(async () => undefined);
+    const markNotified = vi.fn(async () => undefined);
+
+    await expect(deliverAgentUnblockNotification({
+      issue: blockedIssue(), actorAgentId: agentId, wakeup, markNotified,
+    })).resolves.toBe(false);
+    expect(wakeup).not.toHaveBeenCalled();
+
+    for (const actorAgentId of [null, "00000000-0000-4000-8000-000000000009"]) {
+      await expect(deliverAgentUnblockNotification({
+        issue: blockedIssue(), actorAgentId, wakeup, markNotified,
+      })).resolves.toBe(true);
+    }
+    expect(wakeup).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves pre-existing blocked issues untouched", async () => {
     const wakeup = vi.fn(async () => undefined);
     const markNotified = vi.fn(async () => undefined);
