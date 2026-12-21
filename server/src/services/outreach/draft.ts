@@ -19,12 +19,12 @@ import { checkRecipientDomain, type RecipientDomainResolver } from "./recipient-
 import { getSequence, listActiveSequencesForTemplate } from "./sequences.js";
 import { formatFindingsForPrompt, readStoredAudit, type AuditDisqualifyReason, type StoredAuditFinding } from "./site-audit.js";
 
-const CLAUDE_MODEL = "claude-opus-5-5";
-// Opus 5.5 always thinks and thinking counts against max_tokens, so the cap
+const CLAUDE_MODEL = "claude-opus-5-6";
+// Opus 5.6 always thinks and thinking counts against max_tokens, so the cap
 // leaves room for it on top of the short message itself.
-const MAX_TOKENS = 4000;
+const MAX_TOKENS = 16000;
 const EFFORT = "medium";
-// $/1M tokens (Claude Opus 5.5, cached 2026-09-26 — reverify via the
+// $/1M tokens (Claude Opus 5.6, read 2026-12-21 — reverify via the
 // `claude-api` skill if actual spend drifts noticeably from this estimate).
 const INPUT_USD_PER_MTOK = 4;
 const OUTPUT_USD_PER_MTOK = 20;
@@ -341,6 +341,7 @@ interface ClaudeDraftCall {
 
 interface AnthropicMessagesResponse {
   content: Array<{ type: string; text?: string }>;
+  stop_reason?: string | null;
   usage: { input_tokens: number; output_tokens: number };
 }
 
@@ -400,7 +401,10 @@ async function callClaudeForDraft(system: string, user: string): Promise<ClaudeD
     throw new Error(`Anthropic API error ${response.status}: ${await response.text()}`);
   }
   const data = (await response.json()) as AnthropicMessagesResponse;
-  const textBlock = data.content.find((block) => block.type === "text");
+  // A truncated (max_tokens) or classifier-stopped (refusal) reply can hold partial
+  // text. Never let that become a draft: empty text ends as generation_failed.
+  const incomplete = data.stop_reason === "max_tokens" || data.stop_reason === "refusal";
+  const textBlock = incomplete ? undefined : data.content.find((block) => block.type === "text");
   return { text: textBlock?.text ?? "", costUsd: estimateCostUsd(data.usage) };
 }
 

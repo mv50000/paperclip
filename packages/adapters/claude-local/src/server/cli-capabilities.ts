@@ -37,6 +37,8 @@ function cacheKeyForTarget(command: string, target: AdapterExecutionTarget | nul
 
 export function minimumClaudeCliVersionForModel(model: string): string | null {
   const modelId = model.trim().replace(/\[1m\]$/, "").replace(/^(?:(?:us|eu|apac|global)\.)?anthropic\./, "");
+  // Oldest CLI the 5.6 models were verified on; no official minimum is published.
+  if (modelId === "claude-opus-5-6" || modelId === "claude-sonnet-5-6") return "2.1.353";
   if (modelId === "claude-opus-5-5") return "2.1.280";
   if (modelId === "claude-sonnet-5-5") return "2.1.284";
   return modelId === "claude-fable-5-1"

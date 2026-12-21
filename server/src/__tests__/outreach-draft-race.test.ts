@@ -94,4 +94,30 @@ describeEmbeddedPostgres("outreach draft mid-batch races (real DB, RK9-370)", ()
     expect(outcome).toMatchObject({ ok: false, reason: "prospect_not_contactable" });
     expect(await db.select().from(outreachMessages)).toEqual([]);
   });
+
+  it.each(["max_tokens", "refusal"])("never drafts a reply that stopped on %s (RK9-1352)", async (stopReason) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "SUBJECT: Hei\nBODY:\nMoi, tämä viesti katke" }],
+            stop_reason: stopReason,
+            usage: { input_tokens: 100, output_tokens: 50 },
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+    const { companyId, prospect } = await seedProspect("approved");
+    const [sequence] = await db
+      .insert(outreachSequences)
+      .values({ companyId, name: "seq", senderIdentity: "a@acme-oy.fi", active: true })
+      .returning();
+
+    const outcome = await draftMessageForProspect(db, companyId, "rk9", prospect.id, sequence.id, okResolver);
+
+    expect(outcome).toMatchObject({ ok: false, reason: "generation_failed" });
+    expect(await db.select().from(outreachMessages)).toEqual([]);
+  });
 });

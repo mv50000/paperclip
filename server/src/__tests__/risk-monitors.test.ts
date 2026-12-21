@@ -380,5 +380,7 @@ describe("default model allow-list", () => {
 
     expect(DEFAULT_ALLOWED_MODELS).toContain("claude-opus-5-5");
     expect(DEFAULT_ALLOWED_MODELS).toContain("claude-sonnet-5-5");
+    expect(DEFAULT_ALLOWED_MODELS).toContain("claude-opus-5-6");
+    expect(DEFAULT_ALLOWED_MODELS).toContain("claude-sonnet-5-6");
   });
 });
