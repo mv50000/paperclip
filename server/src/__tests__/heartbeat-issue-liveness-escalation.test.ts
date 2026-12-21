@@ -731,6 +731,21 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(result.healed).toBe(healed);
   });
 
+  it("keeps the completion time when a done blocker is set to done again (RK9-1350)", async () => {
+    const { blockerIssueId } = await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const completedAt = new Date(Date.now() - 3_600_000);
+    await db.update(issues).set({ completedAt }).where(eq(issues.id, blockerIssueId));
+
+    await issueService(db).update(blockerIssueId, { status: "done" });
+    const again = await db.select({ at: issues.completedAt }).from(issues).where(eq(issues.id, blockerIssueId));
+    expect(again[0]?.at).toEqual(completedAt);
+
+    await issueService(db).update(blockerIssueId, { status: "todo" });
+    await issueService(db).update(blockerIssueId, { status: "done" });
+    const reopened = await db.select({ at: issues.completedAt }).from(issues).where(eq(issues.id, blockerIssueId));
+    expect(reopened[0]!.at!.getTime()).toBeGreaterThan(completedAt.getTime());
+  });
+
   it("reconciles a resolved blocked dependency after the assignee-null window closes", async () => {
     const { agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none", assignee: null });
