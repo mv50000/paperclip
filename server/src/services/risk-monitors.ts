@@ -52,7 +52,9 @@ export function longestCronPeriodSec(expression: string | null | undefined, from
 export const DEFAULT_ALLOWED_MODELS: readonly string[] = [
   "claude-sonnet-5",
   "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
   "claude-opus-5-5",
+  "claude-opus-5-6",
   "claude-opus-5",
   "claude-fable-5-1",
 ];
