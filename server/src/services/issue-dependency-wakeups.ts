@@ -1,7 +1,8 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 
@@ -29,6 +30,14 @@ const IN_FLIGHT_DEPENDENCY_WAKE_STATUSES = [
 
 const IDEMPOTENT_DEPENDENCY_WAKE_STATUS_SET = new Set<string>(IDEMPOTENT_DEPENDENCY_WAKE_STATUSES);
 const IN_FLIGHT_DEPENDENCY_WAKE_STATUS_SET = new Set<string>(IN_FLIGHT_DEPENDENCY_WAKE_STATUSES);
+
+// --- RK9 Custom: wake loop limit (RK9-1350) ---
+// The state key changes with every blocked cycle, so an agent that re-blocks an issue whose
+// blockers are already done gets a new wake each time (938 wakes in 7 h on 2026-12-19).
+// After this many wakes for the same set of finished blockers, another one tells it nothing new.
+export const DEPENDENCY_WAKE_LOOP_LIMIT = 3;
+export const DEPENDENCY_WAKE_LOOP_WINDOW_MS = 24 * 60 * 60 * 1000;
+// --- /RK9 Custom ---
 
 export type IssueBlockersResolvedWakeCycleInput = Date | string | null | undefined;
 
@@ -184,6 +193,9 @@ function wakeCoversIssueBlockersResolvedReadyState(
  *   previous cycle does not suppress.
  * - Each legacy per-edge key matches only a wake that is still in flight.
  *
+ * - RK9 Custom (RK9-1350): DEPENDENCY_WAKE_LOOP_LIMIT wakes for the same blocker set within
+ *   DEPENDENCY_WAKE_LOOP_WINDOW_MS suppress the next one, whatever the blocked cycle is.
+ *
  * Returns the first matching wake or `null`.
  */
 export async function findExistingIssueBlockersResolvedWakeForReadyState(
@@ -235,5 +247,42 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
       blockedTransitionAt,
     }),
   );
-  return covering ?? null;
+  if (covering) return covering;
+
+  // --- RK9 Custom: wake loop limit (RK9-1350) ---
+  const blockerSet = uniqueSortedBlockerIssueIds(input.blockerIssueIds).join(",");
+  const recent = await db
+    .select({
+      id: agentWakeupRequests.id,
+      status: agentWakeupRequests.status,
+      idempotencyKey: agentWakeupRequests.idempotencyKey,
+      requestedAt: agentWakeupRequests.requestedAt,
+      payload: agentWakeupRequests.payload,
+    })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.dependentIssueId}`,
+        gte(agentWakeupRequests.requestedAt, new Date(Date.now() - DEPENDENCY_WAKE_LOOP_WINDOW_MS)),
+        inArray(agentWakeupRequests.status, [...IDEMPOTENT_DEPENDENCY_WAKE_STATUSES]),
+      ),
+    );
+  // A deferred wake is stored under another reason when it is promoted, so match the key prefix.
+  const sameBlockers = recent.filter((row) => {
+    const ids = row.payload?.blockerIssueIds;
+    return (
+      row.idempotencyKey?.startsWith(`${ISSUE_BLOCKERS_RESOLVED_WAKE_REASON}:`) &&
+      Array.isArray(ids) &&
+      uniqueSortedBlockerIssueIds(ids.map(String)).join(",") === blockerSet
+    );
+  });
+  if (sameBlockers.length < DEPENDENCY_WAKE_LOOP_LIMIT) return null;
+  logger.warn(
+    { companyId: input.companyId, issueId: input.dependentIssueId, wakes: sameBlockers.length },
+    "dependency wake suppressed: loop limit reached for the same finished blockers",
+  );
+  const { payload: _payload, ...lastWake } = sameBlockers[sameBlockers.length - 1]!;
+  return lastWake;
+  // --- /RK9 Custom ---
 }

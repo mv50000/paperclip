@@ -697,6 +697,36 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(events[0]).toMatchObject({ entityId: blockedIssueId });
   });
 
+  it.each([
+    { name: "stops waking after three wakes for the same finished blockers", wakes: 3, ageHours: 1, otherBlocker: false, healed: 0 },
+    { name: "still wakes below the limit", wakes: 2, ageHours: 1, otherBlocker: false, healed: 1 },
+    { name: "ignores wakes outside the window", wakes: 3, ageHours: 25, otherBlocker: false, healed: 1 },
+    { name: "ignores wakes for another blocker", wakes: 3, ageHours: 1, otherBlocker: true, healed: 1 },
+  ])("dependency wake loop limit (RK9-1350): $name", async ({ wakes, ageHours, otherBlocker, healed }) => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockerIssueIds = [otherBlocker ? randomUUID() : blockerIssueId];
+    // Each re-block has its own cycle, and a promoted wake is stored under another reason.
+    await db.insert(agentWakeupRequests).values(Array.from({ length: wakes }, (_, i) => {
+      const at = new Date(Date.now() - ageHours * 3_600_000 + i * 1_000);
+      return {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_execution_promoted",
+        status: "completed",
+        requestedAt: at,
+        payload: { issueId: blockedIssueId, blockerIssueIds },
+        idempotencyKey: buildIssueBlockersResolvedWakeStateKey({
+          dependentIssueId: blockedIssueId, blockerIssueIds, blockedTransitionAt: at,
+        }),
+      };
+    }));
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(result.healed).toBe(healed);
+  });
+
   it("reconciles a resolved blocked dependency after the assignee-null window closes", async () => {
     const { agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none", assignee: null });
