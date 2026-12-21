@@ -9,6 +9,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  agentWakeupRequests,
   agents,
   companies,
   companyEmailConfig,
@@ -28,6 +29,11 @@ import { agentMetricsService } from "../services/agent-metrics.js";
 import { startEmailEscalationCron } from "../services/email/escalation.js";
 import type { EmailService } from "../services/email/index.js";
 import { createInboundRouter, type ResendEvent } from "../services/email/inbound-router.js";
+import {
+  buildIssueBlockersResolvedWakeStateKey,
+  DEPENDENCY_WAKE_LOOP_LIMIT,
+  findExistingIssueBlockersResolvedWakeForReadyState,
+} from "../services/issue-dependency-wakeups.js";
 import { riskIncidentService } from "../services/risk-incidents.js";
 import { riskMonitorService } from "../services/risk-monitors.js";
 import { riskRegistryService } from "../services/risk-registry.js";
@@ -273,6 +279,36 @@ const HOUR_MS = 3_600_000;
     const visibleSources = await taintingSourcesForRun(db, visibleRun);
     expect(visibleSources).toEqual([expect.objectContaining({ kind: "email_issue_context", issueId: visible.id })]);
     expect(await taintingSourcesForRun(db, hiddenRun)).toEqual([expect.objectContaining({ kind: "email_issue_context", issueId: hidden.id })]);
+  });
+
+  // RK9-1350: the wake loop limit reads `completedAt` of hidden blockers too, so a hidden blocker
+  // that is finished again still restarts the count and the dependent gets its wake.
+  it("issue-dependency-wakeups: a hidden blocker finished again restarts the wake loop count", async () => {
+    const c = await seedCompany("LDW");
+    const dependent = await seedIssue(c);
+    const wokenAt = Date.now() - HOUR_MS;
+    const blocker = await seedIssue(c, { hidden: true, status: "done", completedAt: new Date(wokenAt - HOUR_MS) });
+    const state = { dependentIssueId: dependent.id, blockerIssueIds: [blocker.id] };
+    await db.insert(agentWakeupRequests).values(
+      Array.from({ length: DEPENDENCY_WAKE_LOOP_LIMIT }, (_, i) => {
+        const at = new Date(wokenAt + i * 1_000);
+        return {
+          companyId: c.companyId,
+          agentId: c.agentId,
+          source: "automation",
+          status: "completed",
+          requestedAt: at,
+          payload: { issueId: dependent.id, blockerIssueIds: [blocker.id] },
+          idempotencyKey: buildIssueBlockersResolvedWakeStateKey({ ...state, blockedTransitionAt: at }),
+        };
+      }),
+    );
+    const find = () =>
+      findExistingIssueBlockersResolvedWakeForReadyState(db, { companyId: c.companyId, ...state, blockedTransitionAt: new Date() });
+
+    expect(await find()).not.toBeNull();
+    await db.update(issues).set({ completedAt: new Date() }).where(eq(issues.id, blocker.id));
+    expect(await find()).toBeNull();
   });
 
   it("rk9-voice-action-deps: a voice action does not update a hidden issue", async () => {
