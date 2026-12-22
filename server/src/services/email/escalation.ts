@@ -90,6 +90,8 @@ async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
       if (r.issueStatus === null) return false;
       const status = r.issueStatus ?? "";
       // Backlog = unrouted/catch-all triage queue; it must page nobody.
+      // RK9 Custom (RK9-1347): outreach replies (NULL-agent routes) land here too. rk9-reply-watch wakes the
+      // operator for those: docs/implementation-notes/outreach-inbound.md, "Who wakes the operator".
       return (
         status !== "done" &&
         status !== "cancelled" &&
