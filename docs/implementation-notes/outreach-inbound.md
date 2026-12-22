@@ -170,7 +170,8 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
     row per outreach sender identity, with a NULL agent and a NULL auto-reply
     template on purpose: a warm reply to a cold outreach mail is the one thing
     a human must answer, so no robot ever answers it and no agent run is
-    burned. `escalate_after_hours` 24 emails the operator if it sits unanswered.
+    burned. The routes carry `escalate_after_hours` 24, but that value does
+    nothing while the issue sits in `backlog`: see "Who wakes the operator".
 
     9010 only covered the identities that existed when it ran.
     `rk9@outreach.rk9.fi` was created on 26.9.2026 and had no route until
@@ -182,6 +183,36 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
 
     Still wrapped in try/catch so a handoff failure never loses the
     `recordEvent` write.
+
+## Who wakes the operator (RK9-1347)
+
+**The 24 h escalation e-mail does not fire for outreach replies.** This note
+and the comment in migration 9010 used to say that it does. A route with a
+NULL agent opens its issue in `backlog`, and
+`server/src/services/email/escalation.ts` skips `backlog` on purpose:
+`backlog` is also the queue for catch-all and automated mail (RK9-81), and it
+must page nobody. `escalated_at` was empty on all 9 RK9 replies when RK9-1340
+measured it. The e-mail fires only if somebody moves the issue out of
+`backlog`, for example to `todo`, and leaves it open past the threshold.
+
+`rk9-reply-watch` wakes the operator instead. It is a systemd timer on
+paperclip-01 (`~/.claude/hosts/paperclip/rk9-site-suggest/`). It covers every
+company that sends outreach (RK9-1340), and it is faster than the e-mail:
+
+1. Every 15 minutes it reads new `outreach_events` rows with `type = 'reply'`.
+2. It classifies each reply and sends the operator a Telegram message. A
+   refusal also goes to the suppression list.
+3. A positive or unclear reply also gets a line in the vault note
+   `rk9/areas/operator_todo.md`.
+4. The morning digest reminds the operator when such a reply has no answer
+   after 2 working days.
+
+A second path in `escalation.ts` would only repeat that message, so there is
+none. The watcher depends on the `reply` event, not on the issue, so every
+reply that opens an issue must also have a `reply` event.
+`outreach-inbound-reply-persistence.test.ts` guards both halves: the event
+exists, and an overdue `backlog` reply sends no escalation e-mail. If you
+retire the watcher, give outreach replies their own escalation first.
 
 ## Config
 
