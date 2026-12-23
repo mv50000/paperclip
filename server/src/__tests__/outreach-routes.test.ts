@@ -36,8 +36,10 @@ const mockOutreach = vi.hoisted(() => ({
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
+const mockCloseRefusedReplyIssues = vi.hoisted(() => vi.fn(async () => []));
 
 vi.mock("../services/outreach/index.js", () => mockOutreach);
+vi.mock("../services/outreach/reply-issues.js", () => ({ closeRefusedReplyIssues: mockCloseRefusedReplyIssues }));
 vi.mock("../services/index.js", () => ({ logActivity: mockLogActivity }));
 
 const BOARD_ACTOR = {
@@ -369,6 +371,15 @@ describe("outreach routes", { sequential: true }, () => {
       request(base).post("/api/companies/company-1/outreach/suppressions").send({ email: "a@b.fi" }),
     );
     expect(res.status).toBe(200);
+    // RK9-1023: both posts close the prospect's open reply issues, also when
+    // the address was already listed.
+    expect(mockCloseRefusedReplyIssues).toHaveBeenCalledTimes(2);
+    expect(mockCloseRefusedReplyIssues).toHaveBeenLastCalledWith(expect.anything(), {
+      companyId: "company-1",
+      email: "a@b.fi",
+      reason: "manual",
+      actor: { actorType: "user", actorId: "user-1", agentId: null, runId: null },
+    });
     res = await requestApp(app, (base) => request(base).delete("/api/companies/company-1/outreach/suppressions/s1"));
     expect(res.status).toBe(404);
   });

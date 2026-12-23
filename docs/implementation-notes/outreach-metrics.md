@@ -415,6 +415,8 @@ a ready-to-send Finnish `text` field. RK9-224: also `approvedWithoutSequenceTota
 (the same count as `outreach_approved_without_sequence`, summed across
 companies) — nonzero adds a `⚠️ N hyväksyttyä viestiä ilman aktiivista sekvenssiä` line
 to `text`, omitted entirely on a quiet day.
+RK9-1023: `openReplies` lists the open reply issues that have no answer yet, and
+`text` shows them on its second line (see outreach-inbound.md).
 
 **This repo does not call the Telegram API.** The issue text explicitly names
 `rk9_telegram_send`/`bin/rk9-telegram.lib.sh` — a host-level bash helper that

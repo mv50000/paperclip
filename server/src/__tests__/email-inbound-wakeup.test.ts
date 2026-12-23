@@ -66,7 +66,13 @@ function fakeDb() {
     update: (table: unknown) => ({
       set: (set: Record<string, unknown>) => {
         updates.push({ table, set });
-        return { where: async () => undefined };
+        // RK9-998: the identifier allocator reads the bumped company counter back.
+        return {
+          where: () => ({
+            returning: async () => [{ issueCounter: 7, issuePrefix: "AUR" }],
+            then: (resolve: (v: unknown) => void) => resolve(undefined),
+          }),
+        };
       },
     }),
     transaction: async (cb: (tx: unknown) => Promise<unknown>) => cb(db),
@@ -157,7 +163,8 @@ describe("inbound wakeup", () => {
         contextSnapshot: { issueId: "issue-1", source: "email.inbound" },
       }),
     );
-    expect(inserts.some((i) => i.table === issues)).toBe(true);
+    const issue = inserts.find((i) => i.table === issues);
+    expect(issue?.values).toMatchObject({ issueNumber: 7, identifier: "AUR-7", originId: null });
   });
 
   it("does not wake anyone for an unassigned route (backlog issue)", async () => {

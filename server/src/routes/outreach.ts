@@ -61,6 +61,7 @@ import {
   updateProspect,
   updateSequence,
 } from "../services/outreach/index.js";
+import { closeRefusedReplyIssues } from "../services/outreach/reply-issues.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 // RK9-193: outreach API. Company-scoped except the suppression list, which is
@@ -581,6 +582,15 @@ export function outreachRoutes(db: Db) {
           reason: req.body.reason,
         });
       }
+      // RK9-1023: rk9-reply-watch posts here when it classifies a reply as a
+      // refusal. Runs for an address that was already listed, too.
+      const { actorType, actorId, agentId, runId } = getActorInfo(req);
+      await closeRefusedReplyIssues(db, {
+        companyId,
+        email: req.body.email,
+        reason: req.body.reason,
+        actor: { actorType, actorId, agentId, runId },
+      });
       res.status(result.created ? 201 : 200).json(result.entry);
     },
   );

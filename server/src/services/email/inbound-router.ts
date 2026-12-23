@@ -38,6 +38,7 @@ import {
   queueIssueAssignmentWakeup,
   type IssueAssignmentWakeupDeps,
 } from "../issue-assignment-wakeup.js";
+import { allocateIssueIdentifier } from "../issue-number.js";
 
 const SECRET_CACHE_TTL_MS = 5 * 60 * 1000;
 const SIGNING_SECRET_NAME = "resend.signing_secret";
@@ -171,6 +172,12 @@ export type TenantResolution = "recipient_domain" | "thread";
 
 export interface HandleEventOptions {
   tenantResolvedBy?: TenantResolution;
+  /**
+   * RK9-1023: the outreach prospect whose message this mail answers. A new
+   * issue stores it in `origin_id`, which is how a refusal finds the issue to
+   * close (`outreach/reply-issues.ts`) and the digest finds the open ones.
+   */
+  outreachProspectId?: string;
 }
 
 export interface InboundRouter {
@@ -286,6 +293,7 @@ export function createInboundRouter(
     companyId: string,
     event: InboundEmailEvent,
     tenantResolvedBy: TenantResolution,
+    outreachProspectId: string | null,
   ): Promise<RouteEventResult> {
     const data = event.data;
     const providerMessageId = data.email_id ?? data.id;
@@ -456,6 +464,9 @@ export function createInboundRouter(
         `| Received at | ${new Date(event.created_at ?? Date.now()).toISOString()} |`,
         `| Body length | ${sanitized.wrapped.originalLength} chars |`,
         `| Attachments | ${attachments.length === 0 ? "(none)" : attachments.map((a) => `${a.filename} (${a.sizeBytes} B)`).join(", ")} |`,
+        ...(outreachProspectId
+          ? [`| Outreach prospect | [${outreachProspectId}](/api/companies/${companyId}/outreach/prospects/${outreachProspectId}) |`]
+          : []),
         "",
         "Lue runko: `GET /api/companies/{companyId}/email/messages/" + persisted.id + "/body`",
         "",
@@ -466,16 +477,20 @@ export function createInboundRouter(
       // backlog status is what keeps queueIssueAssignmentWakeup silent.
       const issueStatus =
         !junk.automated && route.assignedAgentId ? "todo" : "backlog";
+      const { issueNumber, identifier } = await allocateIssueIdentifier(tx, companyId);
       const [issue] = await tx
         .insert(issues)
         .values({
           companyId,
+          issueNumber,
+          identifier,
           title: junk.automated ? `📧🤖 ${subject}` : `📧 ${subject}`,
           description,
           status: issueStatus,
           priority: "medium",
           assigneeAgentId: route.assignedAgentId,
           originKind: "email_inbound",
+          originId: outreachProspectId,
           originFingerprint: providerMessageId,
         })
         .returning({ id: issues.id });
@@ -676,6 +691,7 @@ export function createInboundRouter(
           companyId,
           event as InboundEmailEvent,
           opts.tenantResolvedBy ?? "recipient_domain",
+          opts.outreachProspectId ?? null,
         );
       case "email.bounced":
         return handleBounce(companyId, event as BounceEvent);
