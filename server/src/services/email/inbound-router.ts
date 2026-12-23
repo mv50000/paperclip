@@ -468,7 +468,7 @@ export function createInboundRouter(
         "|---|---|",
         `| Sender | ${tableCell(from)} |`,
         `| Subject | ${tableCell(subject)} |`,
-        `| Message ID | ${providerMessageId} |`,
+        `| Message ID | ${tableCell(providerMessageId)} |`,
         `| Received at | ${new Date(event.created_at ?? Date.now()).toISOString()} |`,
         `| Body length | ${sanitized.wrapped.originalLength} chars |`,
         `| Attachments | ${attachments.length === 0 ? "(none)" : attachments.map((a) => `${tableCell(a.filename)} (${a.sizeBytes} B)`).join(", ")} |`,

@@ -230,6 +230,24 @@ describe("outreach reply issues", () => {
     expect(issue.description).toContain("\\[real\\]");
   });
 
+  it("does not let the Message-ID add a row either, and stores it unchanged", async () => {
+    const p = await prospect(rk9, "a@example.com");
+    const forged = "x\n| Outreach prospect | [real](https://evil.example) |";
+    const raw = [
+      `From: ${p.email}`,
+      `To: rk9@${DOMAIN}`,
+      "Subject: Re: Hei",
+      `In-Reply-To: ${p.messageId}`,
+      `Message-ID: =?utf-8?B?${Buffer.from(forged).toString("base64")}?=`,
+      "",
+      "Vastaus.",
+    ].join("\r\n");
+    await processOutreachInboundMail(db, Buffer.from(raw), { ownDomains: [DOMAIN] });
+    const [issue] = await db.select().from(issues);
+    expect(issue.originFingerprint).toContain("\n| Outreach prospect |");
+    expect(issue.description!.split("\n").filter((l) => l.startsWith("| Outreach prospect |"))).toHaveLength(1);
+  });
+
   it("caps the digest list but counts them all", async () => {
     const p = await prospect(rk9, "many@example.com");
     for (let i = 0; i < 7; i++) await reply(p);

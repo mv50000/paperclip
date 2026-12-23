@@ -232,7 +232,7 @@ retire the watcher, give outreach replies their own escalation first.
 - **Everything else stays open** and is on one line of the outreach digest
   (`📨 Vastausta odottaa 2: RK9-1401 (3 pv), …`), which the morning digest
   includes. The line drops an issue when it is closed, or when a message went
-  to the prospect after their latest one. A bounced message does not count. This
+  to the prospect after their latest one. A bounced support-desk answer does not count. This
   is a line in an existing message, not a second alert path: the watcher still
   does the waking.
 
