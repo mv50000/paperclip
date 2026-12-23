@@ -64,6 +64,8 @@ function lacksVisibilityFilter(src: string): boolean {
 
 /** Fork-only files that read or write `issues` with no visibleIssueCondition/hiddenAt filter. */
 const FORK_FILES_WITHOUT_VISIBILITY_FILTER: string[] = [
+  // Intentional (RK9-998): the next number must also clear the numbers of hidden issues. Returns no issue data.
+  "services/issue-number.ts",
   // Intentional (RK9-701): taint is a safety gate and fails safe, so hidden issues still taint.
   "services/rk9-run-taint.ts",
 ];

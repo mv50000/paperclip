@@ -222,7 +222,8 @@ retire the watcher, give outreach replies their own escalation first.
   own transaction. The company row lock keeps concurrent inserts apart.
 - **Link.** The issue's `origin_id` is the prospect id, and the description
   links to the prospect. The id comes from the thread match, never from the
-  sender address.
+  sender address. A reply joins an existing issue only if that issue belongs to
+  the same prospect. Otherwise it opens its own.
 - **Refusal.** `POST /companies/:companyId/outreach/suppressions` marks the
   prospect's open reply issues in that company `done`
   (`outreach/reply-issues.ts`). `rk9-reply-watch` already makes that call for a
@@ -231,8 +232,9 @@ retire the watcher, give outreach replies their own escalation first.
 - **Everything else stays open** and is on one line of the outreach digest
   (`📨 Vastausta odottaa 2: RK9-1401 (3 pv), …`), which the morning digest
   includes. The line drops an issue when it is closed, or when a message went
-  to the prospect after their latest one. This is a line in an existing
-  message, not a second alert path: the watcher still does the waking.
+  to the prospect after their latest one. A bounced message does not count. This
+  is a line in an existing message, not a second alert path: the watcher still
+  does the waking.
 
 Known limits:
 

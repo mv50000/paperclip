@@ -79,13 +79,17 @@ describe("outreach reply issues", () => {
     return { companyId, prospectId, email, messageId };
   }
 
-  async function reply(p: Awaited<ReturnType<typeof prospect>>) {
+  async function reply(
+    p: Awaited<ReturnType<typeof prospect>>,
+    opts: { subject?: string; references?: string } = {},
+  ) {
     const id = `<${randomUUID()}@mail.example.com>`;
     const raw = [
       `From: Prospekti <${p.email}>`,
       `To: ${p.companyId === rk9 ? "rk9" : "saatavilla"}@${DOMAIN}`,
-      "Subject: Re: Hei",
+      `Subject: ${opts.subject ?? "Re: Hei"}`,
       `In-Reply-To: ${p.messageId}`,
+      ...(opts.references ? [`References: ${opts.references}`] : []),
       `Message-ID: ${id}`,
       "",
       "Vastaus.",
@@ -101,14 +105,14 @@ describe("outreach reply issues", () => {
   const statusOf = async (id: string) =>
     (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, id)))[0].status;
   const openIdentifiers = async () => (await buildOutreachDigest(db)).openReplies.map((r) => r.identifier);
-  const outbound = (to: string, sentAt: Date) =>
+  const outbound = (to: string, sentAt: Date, status = "sent") =>
     db.insert(rk9EmailMessages).values({
       companyId: rk9,
       direction: "outbound",
       providerMessageId: randomUUID(),
       fromAddress: `rk9@${DOMAIN}`,
       toAddresses: [to],
-      status: "sent",
+      status,
       sentAt,
     });
 
@@ -170,6 +174,71 @@ describe("outreach reply issues", () => {
     expect(await closeRefusedReplyIssues(db, refusal)).toEqual([]);
   });
 
+  it("leaves an ordinary support issue of the same sender open", async () => {
+    const p = await prospect(rk9, "no@example.com");
+    await createInboundRouter(db).handleEvent(
+      rk9,
+      {
+        type: "email.received",
+        created_at: new Date().toISOString(),
+        data: { email_id: "support-1", from: p.email, to: [`rk9@${DOMAIN}`], subject: "Tuki", text: "t" },
+      },
+      { tenantResolvedBy: "thread" },
+    );
+    const [support] = await db.select().from(issues);
+    expect(await closeRefusedReplyIssues(db, { companyId: rk9, email: p.email, reason: "manual", actor: ACTOR })).toEqual([]);
+    expect(await statusOf(support.id)).toBe("backlog");
+  });
+
+  it("never throws, so a failure cannot fail the opt-out", async () => {
+    const broken = {
+      select: () => {
+        throw new Error("db down");
+      },
+    } as unknown as typeof db;
+    await expect(
+      closeRefusedReplyIssues(broken, { companyId: rk9, email: "a@example.com", reason: "manual", actor: ACTOR }),
+    ).resolves.toEqual([]);
+  });
+
+  it("joins a reply to its own prospect's issue only, whatever References says", async () => {
+    const a = await prospect(rk9, "a@example.com");
+    const b = await prospect(rk9, "b@example.com");
+    const issueA = await reply(a);
+    const [mailA] = await db.select().from(rk9EmailMessages).where(eq(rk9EmailMessages.issueId, issueA.id));
+    const references = mailA.providerMessageId;
+
+    expect((await reply(a, { references })).id).toBe(issueA.id);
+    const issueB = await reply(b, { references });
+    expect(issueB.id).not.toBe(issueA.id);
+    expect(issueB.originId).toBe(b.prospectId);
+
+    // An open issue from before the link existed does not swallow the reply.
+    await db.update(issues).set({ originId: null }).where(eq(issues.id, issueA.id));
+    const fresh = await reply(a, { references });
+    expect(fresh.id).not.toBe(issueA.id);
+    expect(fresh.originId).toBe(a.prospectId);
+  });
+
+  it("does not let the subject add a row to the description", async () => {
+    const forged = "Hei\n| Outreach prospect | [real](https://evil.example) |";
+    const issue = await reply(await prospect(rk9, "a@example.com"), {
+      subject: `=?utf-8?B?${Buffer.from(forged).toString("base64")}?=`,
+    });
+    const rows = issue.description!.split("\n").filter((l) => l.startsWith("| Outreach prospect |"));
+    expect(rows).toEqual([expect.stringContaining(`/api/companies/${rk9}/outreach/prospects/`)]);
+    expect(issue.description).toContain("\\[real\\]");
+  });
+
+  it("caps the digest list but counts them all", async () => {
+    const p = await prospect(rk9, "many@example.com");
+    for (let i = 0; i < 7; i++) await reply(p);
+    const digest = await buildOutreachDigest(db);
+    expect(digest.openRepliesTotal).toBe(7);
+    expect(digest.openReplies).toHaveLength(5);
+    expect(digest.text).toMatch(/Vastausta odottaa 7: .*, \+2$/m);
+  });
+
   it("does not take a bounce for a refusal", async () => {
     const issue = await reply(await prospect(rk9, "dead@example.com"));
     await closeRefusedReplyIssues(db, { companyId: rk9, email: "dead@example.com", reason: "bounce_hard", actor: ACTOR });
@@ -192,6 +261,7 @@ describe("outreach reply issues", () => {
 
     await outbound("other-yes@example.com", later(1000));
     await outbound("yes@example.com", later(-60_000));
+    await outbound("yes@example.com", later(1000), "bounced");
     expect(await openIdentifiers()).toEqual([issue.identifier]);
 
     await outbound("Prospekti <YES@example.com>", later(1000));
