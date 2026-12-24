@@ -2,6 +2,7 @@
 // no network — mirrors the "logic.ts is DB-free and unit-testable" pattern
 // used everywhere else in this module).
 
+import { OUTREACH_PRIVATE_EMAIL_DOMAINS } from "@paperclipai/shared";
 import { classifyInbound } from "../email/junk-guard.js";
 
 export interface ClassifyInboundInput {
@@ -129,6 +130,70 @@ export function classifyInboundOutreachMail(input: ClassifyInboundInput): Outrea
   if (hasUnsubscribeRecipient([...input.to, ...input.cc], input.ownDomains)) return "unsubscribe";
   if (classifyInbound({ from: input.from, headers: input.headers }).automated) return "auto_reply";
   return "reply";
+}
+
+/** Mailbox providers whose domain says nothing about the company: only the exact address matches. */
+const SHARED_MAILBOX_DOMAINS: ReadonlySet<string> = new Set([
+  ...OUTREACH_PRIVATE_EMAIL_DOMAINS,
+  "live.com",
+  "yahoo.com",
+  "me.com",
+  "luukku.com",
+  "suomi24.fi",
+  "elisanet.fi",
+  "kolumbus.fi",
+  "saunalahti.fi",
+  "netti.fi",
+  "pp.inet.fi",
+  "phnet.fi",
+]);
+
+const MAX_SUBJECT_CHARS = 500;
+/** `Re:` and its Finnish (VS), Swedish (SV) and German (AW) forms, repeated or mixed with forward prefixes. */
+const REPLY_PREFIX_RE = /^(?:re|vs|sv|aw)\s?:\s*(?:(?:re|vs|sv|aw|fw|fwd|vl)\s?:\s*)*/;
+
+function normalizeSubject(subject: string): string {
+  return subject.slice(0, MAX_SUBJECT_CHARS).normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * RK9-1368: is this reply the prospect's own answer to the message we sent,
+ * strong enough to show that the message arrived although a hard bounce came
+ * back? The caller has already threaded it to `sent`, and
+ * `classifyInboundOutreachMail` has returned `reply`.
+ *
+ * It loosens a send gate, so it needs positive evidence and fails closed: when
+ * in doubt the reply is still recorded, but the bounce keeps counting.
+ *  - no automation sign, including the headers junk-guard does not read, and
+ *    not any `multipart/report` (a read receipt, a DSN with a broken report
+ *    type);
+ *  - the sender is the prospect: same address, or same domain when the domain
+ *    is the company's own (an `info@` alias is answered from a personal box);
+ *  - the subject is `Re:` plus exactly our subject. Autoresponders and
+ *    home-made failure notices write their own ("Automaattinen vastaus: …",
+ *    "Undeliverable: …"), and no word list would cover them all.
+ */
+export function isHumanThreadReply(
+  mail: Pick<ClassifyInboundInput, "from" | "headers" | "contentType"> & { subject: string },
+  sent: { subject: string; prospectEmail: string | null },
+): boolean {
+  if (mail.contentType.value === "multipart/report") return false;
+  if (mail.headers["x-autoreply"] !== undefined || mail.headers["x-autorespond"] !== undefined) return false;
+  if (mail.headers["precedence"]?.trim().toLowerCase() === "auto_reply") return false;
+  if (classifyInbound({ from: mail.from, headers: mail.headers }).automated) return false;
+
+  const from = mail.from.trim().toLowerCase();
+  const prospect = sent.prospectEmail?.trim().toLowerCase() ?? "";
+  const prospectDomain = addressDomain(prospect);
+  if (!from || !prospectDomain) return false;
+  if (from !== prospect && (SHARED_MAILBOX_DOMAINS.has(prospectDomain) || addressDomain(from) !== prospectDomain)) {
+    return false;
+  }
+
+  const subject = normalizeSubject(mail.subject);
+  const withoutPrefix = subject.replace(REPLY_PREFIX_RE, "");
+  const ourSubject = normalizeSubject(sent.subject).replace(REPLY_PREFIX_RE, "");
+  return ourSubject.length > 0 && withoutPrefix !== subject && withoutPrefix === ourSubject;
 }
 
 export interface DeliveryStatusFields {

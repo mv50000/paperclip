@@ -57,6 +57,8 @@ const ALLOWLISTED_HEADERS = [
   "precedence",
   "x-auto-response-suppress",
   "x-autoreply",
+  // RK9-1368: autoresponders that send neither Auto-Submitted nor Precedence.
+  "x-autorespond",
 ];
 
 export async function parseInboundMime(rawMime: Buffer): Promise<ParsedInboundMail> {

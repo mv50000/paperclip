@@ -46,7 +46,7 @@ export const OUTREACH_AUTO_PAUSE_MIN_SAMPLE = 10;
 export interface OutreachAutoPauseWindowCounts {
   /** Messages with status='sent' in the rolling window. */
   sentCount: number;
-  /** `bounce_hard` events in the rolling window. */
+  /** `bounce_hard` events in the rolling window, without those the prospect answered afterwards (RK9-1368, `bounces.ts`). */
   hardBounceCount: number;
   /** `complaint` events in the rolling window. */
   complaintCount: number;

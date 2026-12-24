@@ -25,6 +25,7 @@ import {
   type OutreachAutoPauseDecision,
   type OutreachAutoPauseWindowCounts,
 } from "./auto-pause-logic.js";
+import { MAX_PAUSE_BOUNCES, tallyHardBounces, type HardBounceTally } from "./bounces.js";
 import { currentDnsblListing, type OutreachDnsblListing } from "./dnsbl.js";
 import { getActivePause, pauseSender, type OutreachSenderPause } from "./sender-pauses.js";
 
@@ -65,10 +66,9 @@ async function distinctSenderIdentities(db: Db): Promise<string[]> {
   return rows.map((r) => r.senderIdentity);
 }
 
-async function countEventType(
+async function countComplaints(
   db: Db,
   senderIdentity: string,
-  type: "bounce_hard" | "complaint",
   since: Date,
   /** RK9-1116: only events RECORDED at or after this (see `lastResumedAutoPauseStartedAt`). */
   recordedSince: Date | null = null,
@@ -81,7 +81,7 @@ async function countEventType(
     .where(
       and(
         eq(outreachSequences.senderIdentity, senderIdentity),
-        eq(outreachEvents.type, type),
+        eq(outreachEvents.type, "complaint"),
         gte(outreachEvents.occurredAt, since),
         recordedSince ? gte(outreachEvents.createdAt, recordedSince) : undefined,
       ),
@@ -207,7 +207,11 @@ export async function lastResumedAutoPauseStartedAt(
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-async function windowCounts(db: Db, senderIdentity: string, now: Date): Promise<OutreachAutoPauseWindowCounts> {
+async function windowCounts(
+  db: Db,
+  senderIdentity: string,
+  now: Date,
+): Promise<{ counts: OutreachAutoPauseWindowCounts; hardBounces: HardBounceTally }> {
   const rollingSince = new Date(now.getTime() - OUTREACH_AUTO_PAUSE_ROLLING_DAYS * 24 * 60 * 60 * 1000);
   const deliverySince = new Date(now.getTime() - OUTREACH_DELIVERY_ERROR_WINDOW_HOURS * 60 * 60 * 1000);
   const [bouncesAcknowledgedAt, complaintsAcknowledgedAt, deliveryErrorsAcknowledgedAt] = await Promise.all([
@@ -216,20 +220,42 @@ async function windowCounts(db: Db, senderIdentity: string, now: Date): Promise<
     lastResumedAutoPauseStartedAt(db, senderIdentity, "delivery_error_rate"),
   ]);
 
-  const [sentCount, hardBounceCount, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
+  const [sentCount, hardBounces, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),
-    countEventType(db, senderIdentity, "bounce_hard", rollingSince, bouncesAcknowledgedAt),
-    countEventType(db, senderIdentity, "complaint", rollingSince, complaintsAcknowledgedAt),
+    tallyHardBounces(db, senderIdentity, rollingSince, bouncesAcknowledgedAt),
+    countComplaints(db, senderIdentity, rollingSince, complaintsAcknowledgedAt),
     countSent(db, senderIdentity, deliverySince),
     countDeliveryErrors(db, senderIdentity, deliverySince, deliveryErrorsAcknowledgedAt),
   ]);
 
   return {
-    sentCount,
-    hardBounceCount,
-    complaintCount,
-    deliveryErrorCount,
-    deliveryAttemptCount: deliverySentCount + deliveryErrorCount,
+    counts: {
+      sentCount,
+      hardBounceCount: hardBounces.countedIds.length,
+      complaintCount,
+      deliveryErrorCount,
+      deliveryAttemptCount: deliverySentCount + deliveryErrorCount,
+    },
+    hardBounces,
+  };
+}
+
+/**
+ * RK9-1368: a bounce pause also records WHICH bounces tripped it, so the
+ * alert and the digest can name them (`listPauseBounces`). Ids only: `detail`
+ * is copied to the activity log of every company that uses the identity.
+ */
+async function evaluateIdentity(db: Db, senderIdentity: string, now: Date): Promise<OutreachAutoPauseDecision> {
+  const { counts, hardBounces } = await windowCounts(db, senderIdentity, now);
+  const decision = evaluateAutoPause(counts);
+  if (decision.reason !== "hard_bounce_rate") return decision;
+  return {
+    ...decision,
+    detail: {
+      ...decision.detail,
+      hardBounceEventIds: hardBounces.countedIds.slice(0, MAX_PAUSE_BOUNCES),
+      answeredHardBounceCount: hardBounces.answeredCount,
+    },
   };
 }
 
@@ -276,7 +302,7 @@ export async function runOutreachAutoPauseCheck(
 
       const decision: OutreachAutoPauseDecision = dnsblListing
         ? { shouldPause: true, reason: "dnsbl_listed", detail: dnsblPauseDetail(dnsblListing) }
-        : evaluateAutoPause(await windowCounts(db, senderIdentity, now));
+        : await evaluateIdentity(db, senderIdentity, now);
       let newlyPaused = false;
       if (decision.shouldPause && decision.reason) {
         const result = await pauseSender(db, { senderIdentity, reason: decision.reason, detail: decision.detail });

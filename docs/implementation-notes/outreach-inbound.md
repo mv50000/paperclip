@@ -137,7 +137,10 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
     (`createInboundRouter(db).handleEvent(companyId, event, { tenantResolvedBy: "thread" })`
     from `../email/inbound-router.ts`), which is what durably stores the body.
     The `outreach_events` row records only THAT a reply arrived — its payload
-    is `{}` and always was.
+    is `{}`, or since RK9-1368 `{"humanThreadReply": true}` when the reply is
+    verifiably the prospect's own answer. That marker takes an earlier hard
+    bounce of the same message out of the auto-pause rate (see
+    "A bounce that the recipient answered" in outreach-metrics.md).
 
     > **Correction (RK9-234, 17.9.2026).** This section used to call the
     > handoff "intentionally a no-op" and claim the reply was "fully recorded
