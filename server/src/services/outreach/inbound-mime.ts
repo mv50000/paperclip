@@ -6,7 +6,7 @@
 // `InboundEmailEvent` pipeline.
 
 import { simpleParser, type AddressObject } from "mailparser";
-import { hasAutomationSign } from "./inbound-classify.js";
+import { hasAutomationSign, verifiedDkimDomain } from "./inbound-classify.js";
 
 export interface ParsedInboundMail {
   from: string;
@@ -27,8 +27,8 @@ export interface ParsedInboundMail {
   contentType: { value: string; params: Record<string, string> };
   /** RK9-1368: `hasAutomationSign` over every raw header line. `headers` keeps one value per name and drops a repeated header. */
   automationSign: boolean;
-  /** RK9-1368: each `Authentication-Results` header on its own (`headers` has them joined), so one filter's text cannot pose as the other's. */
-  authenticationResults: string[];
+  /** RK9-1368: `verifiedDkimDomain`. `headers` joins every `Authentication-Results`, and a sender can imitate a result inside one. */
+  dkimDomain: string | null;
 }
 
 function allAddresses(addr: AddressObject | AddressObject[] | undefined): string[] {
@@ -137,6 +137,6 @@ export async function parseInboundMime(rawMime: Buffer): Promise<ParsedInboundMa
     rfc822AttachmentText: rfc822Attachment ? rfc822Attachment.content.toString("utf8") : null,
     contentType,
     automationSign: hasAutomationSign(parsed.headerLines),
-    authenticationResults: authResultsValues.map((v) => v.slice(0, MAX_AUTH_RESULTS_HEADER_CHARS)),
+    dkimDomain: verifiedDkimDomain(parsed.headerLines),
   };
 }

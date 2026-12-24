@@ -273,6 +273,11 @@ detail in `~/.claude/hosts/rk9-prod/outreach-mta/README.md`):
    *before* those two run, so only our own trusted rk9-prod filters can ever
    write one — an attacker can't forge a pre-baked `spf=pass dkim=pass` header
    into the raw MIME to fake authentication. This closes H1 below.
+   **Known gap (audit I-24, listed as open on 9.11.2026):** the same rule deletes
+   the header of `postfix-policyd-spf-python`, so only the OpenDKIM header
+   reaches Paperclip and `hasVerifiedAuthentication` never passes. RK9-1368
+   therefore reads DKIM alone, from the topmost header: a fix of I-24 must keep
+   the OpenDKIM header on top, or a reply stops clearing its bounce.
 
 ## Adversarial verification (RK9-195, sensitive-diff gate)
 

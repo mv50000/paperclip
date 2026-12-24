@@ -219,7 +219,7 @@ groups:
         labels: { severity: warning }
         annotations:
           # RK9-1368: names the bounces behind a bounce pause; adds nothing for other pauses.
-          summary: 'Outreach sender {{ $labels.sender }} is auto-paused{{ range $i, $b := query (printf "outreach_sender_pause_bounce{sender=%q}" $labels.sender) }}{{ if $i }};{{ else }}. Palautukset:{{ end }} {{ $b.Labels.org }}, {{ $b.Labels.reason }}{{ if eq $b.Labels.answered "yes" }} (vastasi palautuksen jälkeen){{ end }}{{ end }}'
+          summary: 'Outreach sender {{ $labels.sender }} is auto-paused{{ range $i, $b := query (printf "outreach_sender_pause_bounce{sender=%q}" $labels.sender) }}{{ if $i }};{{ else }}. Palautukset:{{ end }} "{{ $b.Labels.org }}", {{ $b.Labels.reason }}{{ if eq $b.Labels.answered "yes" }} (vastasi palautuksen jälkeen){{ end }}{{ end }}'
       - alert: OutreachBounceHigh
         expr: |
           sum(increase(outreach_bounce_total{type="bounce_hard"}[7d])) by (sender)
@@ -308,18 +308,24 @@ the `reply` event then carries `payload.humanThreadReply: true`:
 - The sender is the prospect's address, or an address on the same domain. On a
   shared mailbox domain (gmail.com, elisanet.fi, …) only the exact address
   counts.
-- SPF or DKIM passed for that same domain (`isSenderDomainAuthenticated`).
-  rk9-prod's Postfix never rejects on SPF or DKIM, and an agent key can read
-  every Message-ID and subject, so a bare `From:` proves nothing.
+- That domain, or a subdomain of it, signed the mail with DKIM
+  (`verifiedDkimDomain`). rk9-prod's Postfix never rejects on SPF or DKIM, and
+  an agent key can read every Message-ID and subject, so a bare `From:` proves
+  nothing. Only the first result of the topmost `Authentication-Results` header
+  counts: OpenDKIM copies the signer's `i=` text into the header without
+  quoting, so later text can imitate a pass for any domain. SPF does not count,
+  because the relay deletes its own SPF header (see `outreach-inbound.md`). The
+  reply of 23.12.2026 that started this rule was signed by the company's domain.
 - The prospect still has the address the message went to. An agent key can edit
   the address, so the approval fingerprint (`approved_content_hash`, RK9-475)
   must match with the current one.
 - The subject is `Re:`/`VS:`/`SV:`/`AW:` plus our own subject. Autoresponders
   and home-made failure notices use other subjects.
 
-In doubt the bounce counts: an answer from another domain, without SPF and
-DKIM, or with a rewritten subject is recorded as a reply, but a human still resumes the pause. "Same
-thread" means the same message: `outreach_messages.in_reply_to` is empty on
+In doubt the bounce counts: an answer from another domain, without a DKIM
+signature of the company's own domain (for example Microsoft 365 with only the
+default `onmicrosoft.com` key), or with a rewritten subject is recorded as a
+reply, but a human still resumes the pause. "Same thread" means the same message: `outreach_messages.in_reply_to` is empty on
 every row so far, so each message starts its own thread. The events API
 refuses the `humanThreadReply` key (400), because an agent key may post
 `reply` events and could otherwise switch the pause rule off. Replies recorded
@@ -335,7 +341,9 @@ digest. The reason comes from a closed Finnish vocabulary plus the SMTP codes
 (`describeBounceReason`): the remote server's text can hold a personal
 address, and rk9claude feeds the alert text to an LLM. The company name is
 cut to one line of letters, digits and name punctuation, without addresses and
-links (`displayOrgName`), because agent keys can write it too. "palvelin ei kertonut
+links (`displayOrgName`), because agent keys can write it too. The rule
+puts the name in quotes, and a name cannot hold a quote: it is data, not an
+instruction to the LLM. "palvelin ei kertonut
 syytä" is the look of a false bounce. The alert text changes only after the
 rule is updated on skynet (`~/.claude/hosts/skynet/outreach-metrics/`); the
 digest needs nothing.
