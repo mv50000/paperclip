@@ -199,7 +199,8 @@ async function recordUnmatchedReply(db: Db, parsed: ParsedInboundMail): Promise<
  * proven by threading (`tenantResolvedBy: "thread"`), and the router persists
  * before it routes.
  */
-async function attemptCsAgentHandoff(db: Db, companyId: string, parsed: ParsedInboundMail): Promise<void> {
+async function attemptCsAgentHandoff(db: Db, thread: ThreadMatch, parsed: ParsedInboundMail): Promise<void> {
+  const { companyId, prospectId } = thread;
   const event: InboundEmailEvent = {
     type: "email.received",
     created_at: new Date().toISOString(),
@@ -221,6 +222,7 @@ async function attemptCsAgentHandoff(db: Db, companyId: string, parsed: ParsedIn
   // (17.9.2026, see docs/implementation-notes/outreach-inbound.md).
   const result = await createInboundRouter(db).handleEvent(companyId, event, {
     tenantResolvedBy: "thread",
+    outreachProspectId: prospectId,
   });
   if (!result.ok) {
     logger.warn({ companyId, reason: result.reason }, "outreach inbound: CS-desk handoff rejected the reply");
@@ -341,7 +343,7 @@ export async function processOutreachInboundMail(
       });
       logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "reply" });
       try {
-        await attemptCsAgentHandoff(db, thread.companyId, parsed);
+        await attemptCsAgentHandoff(db, thread, parsed);
       } catch (err) {
         logger.warn({ err, companyId: thread.companyId }, "outreach inbound: CS-desk handoff failed");
       }

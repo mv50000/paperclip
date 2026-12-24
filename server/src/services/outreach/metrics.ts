@@ -7,9 +7,10 @@
 // change on a feature branch — same reasoning `outreach-sender.md` gives for
 // hand-rolling the SMTP client instead of pulling in nodemailer) — the text
 // format is a handful of lines, so it's built by hand below.
-import { and, eq, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, rk9EmailMessages, outreachEvents, outreachMessages, outreachSequences } from "@paperclipai/db";
+import { activityLog, issues, rk9EmailMessages, outreachEvents, outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
+import { visibleIssueCondition } from "../issue-visibility.js";
 import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
 import { logger } from "../../middleware/logger.js";
 import { listPauseBounces, type PauseBounce } from "./bounces.js";
@@ -293,6 +294,12 @@ export interface OutreachDigestSenderSummary {
   pauseBounces: Array<Omit<PauseBounce, "senderIdentity">>;
 }
 
+export interface OutreachOpenReply {
+  identifier: string;
+  /** Latest message from the prospect on this issue. */
+  repliedAt: Date;
+}
+
 export interface OutreachDigest {
   /** Europe/Helsinki calendar date the digest covers, `YYYY-MM-DD`. */
   date: string;
@@ -303,6 +310,10 @@ export interface OutreachDigest {
   inboundUnroutedTotal: number;
   /** RK9-235: replies received today that could not be threaded back to a sent message, so they were dropped. See `outreach_inbound_reply_unmatched`. */
   replyUnmatchedToday: number;
+  /** RK9-1023: open reply issues with no answer sent yet, across all companies. */
+  openRepliesTotal: number;
+  /** The oldest of them, at most `DIGEST_OPEN_REPLIES_SHOWN`: a mail flood must not grow the digest. */
+  openReplies: OutreachOpenReply[];
   /** Ready-to-send Finnish message text — the host cron script's only job is `rk9_telegram_send "$(curl ... | jq -r .text)"`. */
   text: string;
 }
@@ -444,6 +455,79 @@ async function countReplyUnmatchedToday(db: Db, range: { start: Date; end: Date 
   return Number(row?.count ?? 0);
 }
 
+/**
+ * RK9-1023: outreach replies that still wait for a human. An issue leaves the
+ * list when it is closed (a refusal closes it, see `reply-issues.ts`) or when a
+ * message went out to the prospect after their latest one. The issue is the
+ * source of truth, so this needs no state of its own.
+ */
+async function listOpenReplies(db: Db): Promise<{ total: number; oldest: OutreachOpenReply[] }> {
+  const receivedAt = sql`coalesce(${rk9EmailMessages.receivedAt}, ${rk9EmailMessages.createdAt})`;
+  const latest = sql`max(${receivedAt})`;
+  const latestSender = sql`(array_agg(${rk9EmailMessages.fromAddress} order by ${receivedAt} desc))[1]`;
+  // ISO text, not a Date: a raw aggregate has no column type to decode it.
+  const repliedAt = sql<string>`to_char(${latest} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+  // "Name <a@b>" and "a@b" are the same recipient.
+  const bareAddress = (address: SQL) => sql`lower(regexp_replace(${address}, '^.*<([^<>]+)>.*$', '\\1'))`;
+  const rows = await db
+    .select({ identifier: issues.identifier, repliedAt })
+    .from(issues)
+    .innerJoin(
+      outreachProspects,
+      and(eq(outreachProspects.companyId, issues.companyId), sql`${outreachProspects.id}::text = ${issues.originId}`),
+    )
+    .innerJoin(
+      rk9EmailMessages,
+      and(
+        eq(rk9EmailMessages.issueId, issues.id),
+        eq(rk9EmailMessages.direction, "inbound"),
+        // An out-of-office message on the thread is not a new question.
+        isNull(rk9EmailMessages.classification),
+      ),
+    )
+    .where(
+      and(
+        eq(issues.originKind, "email_inbound"),
+        notInArray(issues.status, ["done", "cancelled"]),
+        visibleIssueCondition(),
+      ),
+    )
+    .groupBy(issues.id, outreachProspects.id)
+    .having(
+      // A follow-up drafted before the reply is not an answer.
+      sql`not exists (
+            select 1 from rk9_email_messages answer, unnest(answer.to_addresses) recipient
+            where answer.company_id = ${issues.companyId} and answer.direction = 'outbound'
+              and answer.status <> 'bounced'
+              and coalesce(answer.sent_at, answer.created_at) > ${latest}
+              and ${bareAddress(sql`recipient`)} in (${outreachProspects.email}, ${bareAddress(latestSender)})
+          ) and not exists (
+            select 1 from outreach_messages answer
+            where answer.prospect_id = ${outreachProspects.id} and answer.status = 'sent'
+              and answer.created_at > ${latest} and answer.sent_at > ${latest}
+          )`,
+    )
+    .orderBy(latest);
+  return {
+    total: rows.length,
+    oldest: rows
+      .slice(0, DIGEST_OPEN_REPLIES_SHOWN)
+      .map((r) => ({ identifier: r.identifier ?? "?", repliedAt: new Date(r.repliedAt) })),
+  };
+}
+
+const DIGEST_OPEN_REPLIES_SHOWN = 5;
+
+function formatOpenRepliesLine(total: number, oldest: OutreachOpenReply[], now: Date): string | null {
+  if (total === 0) return null;
+  const shown = oldest.map((r) => {
+    const days = Math.max(0, Math.floor((now.getTime() - r.repliedAt.getTime()) / 86_400_000));
+    return `${r.identifier} (${days} pv)`;
+  });
+  const more = total - shown.length;
+  return `📨 Vastausta odottaa ${total}: ${shown.join(", ")}${more > 0 ? `, +${more}` : ""}`;
+}
+
 /** Telegram caps a message at 4096 characters. */
 const MAX_DIGEST_PAUSE_BOUNCES = 5;
 
@@ -454,6 +538,7 @@ function formatDigestText(
   approvedWithoutSequenceTotal: number,
   inboundUnroutedTotal: number,
   replyUnmatchedToday: number,
+  openRepliesLine: string | null,
 ): string {
   const warningLine =
     approvedWithoutSequenceTotal > 0
@@ -473,12 +558,14 @@ function formatDigestText(
       : null;
   if (senders.length === 0) {
     const empty = `Outreach-digest ${date}: ei aktiivisia lähettäjiä.`;
-    const lines = [empty, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
+    const lines = [empty, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
       (l): l is string => l !== null,
     );
     return lines.join("\n");
   }
   const lines = [`Outreach-digest ${date}:`];
+  // First, because the morning digest cuts this text at 600 characters.
+  if (openRepliesLine) lines.push(openRepliesLine);
   for (const s of senders) {
     const status = s.paused ? " [PAUSELLA]" : "";
     const cap = s.effectiveDailyCap !== null ? `, katto ${s.effectiveDailyCap}/pv` : "";
@@ -533,6 +620,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
   const approvedWithoutSequenceTotal = await countApprovedWithoutSequence(db);
   const inboundUnroutedTotal = await countInboundUnrouted(db);
   const replyUnmatchedToday = await countReplyUnmatchedToday(db, range);
+  const openReplies = await listOpenReplies(db);
 
   const senders: OutreachDigestSenderSummary[] = await Promise.all(
     sequenceRows.map(async (seq) => {
@@ -569,6 +657,8 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
     approvedWithoutSequenceTotal,
     inboundUnroutedTotal,
     replyUnmatchedToday,
+    openRepliesTotal: openReplies.total,
+    openReplies: openReplies.oldest,
     text: formatDigestText(
       date,
       senders,
@@ -576,6 +666,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
       approvedWithoutSequenceTotal,
       inboundUnroutedTotal,
       replyUnmatchedToday,
+      formatOpenRepliesLine(openReplies.total, openReplies.oldest, now),
     ),
   };
 }

@@ -204,7 +204,7 @@ company that sends outreach (RK9-1340), and it is faster than the e-mail:
 
 1. Every 15 minutes it reads new `outreach_events` rows with `type = 'reply'`.
 2. It classifies each reply and sends the operator a Telegram message. A
-   refusal also goes to the suppression list.
+   refusal also goes to the suppression list, which closes its issue.
 3. A positive or unclear reply also gets a line in the vault note
    `rk9/areas/operator_todo.md`.
 4. The morning digest reminds the operator when such a reply has no answer
@@ -216,6 +216,37 @@ reply that opens an issue must also have a `reply` event.
 `outreach-inbound-reply-persistence.test.ts` guards both halves: the event
 exists, and an overdue `backlog` reply sends no escalation e-mail. If you
 retire the watcher, give outreach replies their own escalation first.
+
+## The reply issue: identifier, prospect link and closing (RK9-1023)
+
+- **Identifier (RK9-998).** The router used to insert the issue past the issue
+  service, so every `email_inbound` issue had no number. Both now call
+  `allocateIssueIdentifier` (`server/src/services/issue-number.ts`) in their
+  own transaction. The company row lock keeps concurrent inserts apart.
+- **Link.** The issue's `origin_id` is the prospect id, and the description
+  links to the prospect. The id comes from the thread match, never from the
+  sender address. A reply joins an existing issue only if that issue belongs to
+  the same prospect. Otherwise it opens its own.
+- **Refusal.** `POST /companies/:companyId/outreach/suppressions` marks the
+  prospect's open reply issues in that company `done`
+  (`outreach/reply-issues.ts`). `rk9-reply-watch` already makes that call for a
+  refusal. A `bounce_*` reason closes nothing: a dead address is not a refusal.
+  A failure here is logged and never fails the opt-out.
+- **Everything else stays open** and is on one line of the outreach digest
+  (`📨 Vastausta odottaa 2: RK9-1401 (3 pv), …`), which the morning digest
+  includes. The line drops an issue when it is closed, or when a message went
+  to the prospect after their latest one. A bounced support-desk answer does not count. This
+  is a line in an existing message, not a second alert path: the watcher still
+  does the waking.
+
+Known limits:
+
+- The close covers every open reply issue of the prospect at the time of the
+  call. A new reply that lands between the refusal and the watcher's next run
+  (15 min, longer while the POST is being retried) is closed with it. The
+  watcher still sends its Telegram message about that reply.
+- `rk9-reply-watch` skips the POST when the address is already listed, so a
+  second refusal from the same address leaves its issue open.
 
 ## Config
 

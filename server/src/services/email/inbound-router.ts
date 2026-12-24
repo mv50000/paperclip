@@ -38,6 +38,7 @@ import {
   queueIssueAssignmentWakeup,
   type IssueAssignmentWakeupDeps,
 } from "../issue-assignment-wakeup.js";
+import { allocateIssueIdentifier } from "../issue-number.js";
 
 const SECRET_CACHE_TTL_MS = 5 * 60 * 1000;
 const SIGNING_SECRET_NAME = "resend.signing_secret";
@@ -171,6 +172,12 @@ export type TenantResolution = "recipient_domain" | "thread";
 
 export interface HandleEventOptions {
   tenantResolvedBy?: TenantResolution;
+  /**
+   * RK9-1023: the outreach prospect whose message this mail answers. A new
+   * issue stores it in `origin_id`, which is how a refusal finds the issue to
+   * close (`outreach/reply-issues.ts`) and the digest finds the open ones.
+   */
+  outreachProspectId?: string;
 }
 
 export interface InboundRouter {
@@ -207,6 +214,14 @@ export function extractReferencedMessageIds(headers: Record<string, string> | un
     }
   }
   return out;
+}
+
+/**
+ * Sender-controlled text for one markdown table cell. An encoded subject may
+ * hold a newline or a `|`, which would add a row that looks like ours (RK9-1023).
+ */
+function tableCell(value: string): string {
+  return value.replace(/[\s\p{Cc}]+/gu, " ").replace(/[\\|[\]]/g, "\\$&").trim();
 }
 
 export function createInboundRouter(
@@ -286,6 +301,7 @@ export function createInboundRouter(
     companyId: string,
     event: InboundEmailEvent,
     tenantResolvedBy: TenantResolution,
+    outreachProspectId: string | null,
   ): Promise<RouteEventResult> {
     const data = event.data;
     const providerMessageId = data.email_id ?? data.id;
@@ -360,7 +376,7 @@ export function createInboundRouter(
     // Threading: if this message references a prior message we already hold
     // (our outbound reply's SES message-id, or an earlier inbound's MIME
     // Message-ID), link it onto that issue instead of opening a duplicate.
-    const thread = await findThreadParent(companyId, data.headers);
+    const thread = await findThreadParent(companyId, data.headers, outreachProspectId);
 
     type TxOutcome =
       | { kind: "ignored" }
@@ -421,9 +437,9 @@ export function createInboundRouter(
               ? `📧🤖 Automaattinen vastaus threadiin — ${matchedAddress}`
               : `📧 Uusi vastaus threadiin — ${matchedAddress}`,
             "",
-            `| Sender | ${from} |`,
+            `| Sender | ${tableCell(from)} |`,
             "|---|---|",
-            `| Subject | ${subject} |`,
+            `| Subject | ${tableCell(subject)} |`,
             `| Received at | ${new Date(event.created_at ?? Date.now()).toISOString()} |`,
             "",
             "Lue runko: `GET /api/companies/{companyId}/email/messages/" + persisted.id + "/body`",
@@ -450,12 +466,15 @@ export function createInboundRouter(
         "",
         "| Field | Value |",
         "|---|---|",
-        `| Sender | ${from} |`,
-        `| Subject | ${subject} |`,
-        `| Message ID | ${providerMessageId} |`,
+        `| Sender | ${tableCell(from)} |`,
+        `| Subject | ${tableCell(subject)} |`,
+        `| Message ID | ${tableCell(providerMessageId)} |`,
         `| Received at | ${new Date(event.created_at ?? Date.now()).toISOString()} |`,
         `| Body length | ${sanitized.wrapped.originalLength} chars |`,
-        `| Attachments | ${attachments.length === 0 ? "(none)" : attachments.map((a) => `${a.filename} (${a.sizeBytes} B)`).join(", ")} |`,
+        `| Attachments | ${attachments.length === 0 ? "(none)" : attachments.map((a) => `${tableCell(a.filename)} (${a.sizeBytes} B)`).join(", ")} |`,
+        ...(outreachProspectId
+          ? [`| Outreach prospect | [${outreachProspectId}](/api/companies/${companyId}/outreach/prospects/${outreachProspectId}) |`]
+          : []),
         "",
         "Lue runko: `GET /api/companies/{companyId}/email/messages/" + persisted.id + "/body`",
         "",
@@ -466,16 +485,20 @@ export function createInboundRouter(
       // backlog status is what keeps queueIssueAssignmentWakeup silent.
       const issueStatus =
         !junk.automated && route.assignedAgentId ? "todo" : "backlog";
+      const { issueNumber, identifier } = await allocateIssueIdentifier(tx, companyId);
       const [issue] = await tx
         .insert(issues)
         .values({
           companyId,
+          issueNumber,
+          identifier,
           title: junk.automated ? `📧🤖 ${subject}` : `📧 ${subject}`,
           description,
           status: issueStatus,
           priority: "medium",
           assigneeAgentId: route.assignedAgentId,
           originKind: "email_inbound",
+          originId: outreachProspectId,
           originFingerprint: providerMessageId,
         })
         .returning({ id: issues.id });
@@ -572,10 +595,15 @@ export function createInboundRouter(
    * bracketed local part is compared too — or (b) a stored inbound MIME
    * `message-id` header. Returns null when the thread's issue is closed, so a
    * customer following up on a done ticket opens a fresh one.
+   *
+   * RK9-1023: an outreach reply joins only an issue of its own prospect. The
+   * sender writes the References header, so without this a reply could land on
+   * another prospect's issue and be closed when that prospect refuses.
    */
   async function findThreadParent(
     companyId: string,
     headers: Record<string, string> | undefined,
+    outreachProspectId: string | null,
   ): Promise<{
     issue: { id: string; assigneeAgentId: string | null; status: string };
     parentMessageId: string;
@@ -600,6 +628,15 @@ export function createInboundRouter(
             inArray(rk9EmailMessages.providerMessageId, providerCandidates),
             inArray(sql`${rk9EmailMessages.headers}->>'message-id'`, refs),
           ),
+          outreachProspectId
+            ? inArray(
+                rk9EmailMessages.issueId,
+                db
+                  .select({ id: issues.id })
+                  .from(issues)
+                  .where(and(eq(issues.companyId, companyId), eq(issues.originId, outreachProspectId))),
+              )
+            : undefined,
         ),
       )
       .orderBy(desc(rk9EmailMessages.createdAt))
@@ -676,6 +713,7 @@ export function createInboundRouter(
           companyId,
           event as InboundEmailEvent,
           opts.tenantResolvedBy ?? "recipient_domain",
+          opts.outreachProspectId ?? null,
         );
       case "email.bounced":
         return handleBounce(companyId, event as BounceEvent);
