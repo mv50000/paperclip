@@ -303,16 +303,22 @@ The rule loosens a send gate, so the answer needs positive evidence.
 `inbound-classify.ts#isHumanThreadReply` checks it when the mail arrives, and
 the `reply` event then carries `payload.humanThreadReply: true`:
 
-- No automation sign (junk-guard, `X-Autoreply`, `X-Autorespond`,
-  `Precedence: auto_reply`) and not a `multipart/report`.
+- No automation sign on any raw header line (`hasAutomationSign`; a repeated
+  header counts) and not a `multipart/report`.
 - The sender is the prospect's address, or an address on the same domain. On a
   shared mailbox domain (gmail.com, elisanet.fi, …) only the exact address
   counts.
+- SPF or DKIM passed for that same domain (`isSenderDomainAuthenticated`).
+  rk9-prod's Postfix never rejects on SPF or DKIM, and an agent key can read
+  every Message-ID and subject, so a bare `From:` proves nothing.
+- The prospect still has the address the message went to. An agent key can edit
+  the address, so the approval fingerprint (`approved_content_hash`, RK9-475)
+  must match with the current one.
 - The subject is `Re:`/`VS:`/`SV:`/`AW:` plus our own subject. Autoresponders
   and home-made failure notices use other subjects.
 
-In doubt the bounce counts: an answer from another domain or with a rewritten
-subject is recorded as a reply, but a human still resumes the pause. "Same
+In doubt the bounce counts: an answer from another domain, without SPF and
+DKIM, or with a rewritten subject is recorded as a reply, but a human still resumes the pause. "Same
 thread" means the same message: `outreach_messages.in_reply_to` is empty on
 every row so far, so each message starts its own thread. The events API
 refuses the `humanThreadReply` key (400), because an agent key may post
@@ -327,7 +333,9 @@ two key-gated readers: the `outreach_sender_pause_bounce` metric, which the
 `OutreachSenderPaused` rule above puts into the Telegram alert, and the daily
 digest. The reason comes from a closed Finnish vocabulary plus the SMTP codes
 (`describeBounceReason`): the remote server's text can hold a personal
-address, and rk9claude feeds the alert text to an LLM. "palvelin ei kertonut
+address, and rk9claude feeds the alert text to an LLM. The company name is
+cut to one line of letters, digits and name punctuation, without addresses and
+links (`displayOrgName`), because agent keys can write it too. "palvelin ei kertonut
 syytä" is the look of a false bounce. The alert text changes only after the
 rule is updated on skynet (`~/.claude/hosts/skynet/outreach-metrics/`); the
 digest needs nothing.

@@ -112,6 +112,24 @@ export function describeBounceReason(payload: unknown): string {
   return `${known ? known[1] : "muu syy"}${suffix}`;
 }
 
+/**
+ * One bounded line for a metric label, a Telegram line and an LLM prompt.
+ * Agent keys can write `org_name`, so tokens that look like an address or a
+ * link go, and so does everything but letters, digits and the punctuation
+ * company names use.
+ */
+export function displayOrgName(orgName: string): string {
+  const name = orgName
+    .slice(0, 300)
+    .split(/\s+/)
+    .filter((token) => !/@|:\/\/|^www\./i.test(token))
+    .join(" ")
+    .replace(/[^\p{L}\p{N}\p{M} &.,'()+\/-]+/gu, " ")
+    .replace(/ +/g, " ")
+    .trim();
+  return [...name].slice(0, MAX_ORG_NAME_CHARS).join("").trim() || "nimetön yritys";
+}
+
 export interface PauseBounce {
   senderIdentity: string;
   orgName: string;
@@ -150,8 +168,7 @@ export async function listPauseBounces(db: Db, pauses: OutreachSenderPause[]): P
     .orderBy(sql`${outreachEvents.createdAt} desc`, outreachEvents.id);
   return rows.map((r) => ({
     senderIdentity: senderByEventId.get(r.id) ?? "",
-    // One line, bounded: the name ends up in a metric label and a Telegram line.
-    orgName: r.orgName.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim().slice(0, MAX_ORG_NAME_CHARS),
+    orgName: displayOrgName(r.orgName),
     reason: describeBounceReason(r.payload),
     answered: r.answered,
   }));

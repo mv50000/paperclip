@@ -6,6 +6,7 @@
 // `InboundEmailEvent` pipeline.
 
 import { simpleParser, type AddressObject } from "mailparser";
+import { hasAutomationSign } from "./inbound-classify.js";
 
 export interface ParsedInboundMail {
   from: string;
@@ -24,6 +25,10 @@ export interface ParsedInboundMail {
   /** Raw content of the first `message/rfc822` (or `text/rfc822-headers`) attachment, if any — the original message a DSN bounced. */
   rfc822AttachmentText: string | null;
   contentType: { value: string; params: Record<string, string> };
+  /** RK9-1368: `hasAutomationSign` over every raw header line. `headers` keeps one value per name and drops a repeated header. */
+  automationSign: boolean;
+  /** RK9-1368: each `Authentication-Results` header on its own (`headers` has them joined), so one filter's text cannot pose as the other's. */
+  authenticationResults: string[];
 }
 
 function allAddresses(addr: AddressObject | AddressObject[] | undefined): string[] {
@@ -57,8 +62,6 @@ const ALLOWLISTED_HEADERS = [
   "precedence",
   "x-auto-response-suppress",
   "x-autoreply",
-  // RK9-1368: autoresponders that send neither Auto-Submitted nor Precedence.
-  "x-autorespond",
 ];
 
 export async function parseInboundMime(rawMime: Buffer): Promise<ParsedInboundMail> {
@@ -133,5 +136,7 @@ export async function parseInboundMime(rawMime: Buffer): Promise<ParsedInboundMa
     headers,
     rfc822AttachmentText: rfc822Attachment ? rfc822Attachment.content.toString("utf8") : null,
     contentType,
+    automationSign: hasAutomationSign(parsed.headerLines),
+    authenticationResults: authResultsValues.map((v) => v.slice(0, MAX_AUTH_RESULTS_HEADER_CHARS)),
   };
 }

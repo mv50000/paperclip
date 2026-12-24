@@ -19,14 +19,16 @@ import {
 } from "@paperclipai/db";
 import { createOutreachEventSchema } from "@paperclipai/shared";
 import { runOutreachAutoPauseCheck } from "../services/outreach/auto-pause.js";
-import { describeBounceReason } from "../services/outreach/bounces.js";
+import { computeApprovedContentHash } from "../services/outreach/approved-content.js";
+import { describeBounceReason, displayOrgName } from "../services/outreach/bounces.js";
+import { isSenderDomainAuthenticated } from "../services/outreach/inbound-classify.js";
 import { processOutreachInboundMail } from "../services/outreach/inbound.js";
 import {
   buildOutreachDigest,
   collectOutreachPrometheusMetrics,
   renderOutreachPrometheusText,
 } from "../services/outreach/metrics.js";
-import { listActivePauses } from "../services/outreach/sender-pauses.js";
+import { listActivePauses, resumeSender } from "../services/outreach/sender-pauses.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const IDENTITY = "rk9@outreach.rk9.fi";
@@ -66,9 +68,17 @@ function dsn(rfc822Id: string, diagnostic?: string): Buffer {
   ]);
 }
 
-function reply(rfc822Id: string, opts: { from?: string; subject?: string; headers?: string[] } = {}): Buffer {
+const spf = (result: string, domain: string) =>
+  `mail.outreach.rk9.fi; spf=${result} (mailfrom) smtp.mailfrom=${domain} (client-ip=192.0.2.1; helo=mx.${domain}; envelope-from=x@${domain}; receiver=<UNKNOWN>)`;
+const dkim = (result: string, domain: string) =>
+  `mail.outreach.rk9.fi; dkim=${result} (2048-bit key; unprotected) header.d=${domain} header.i=@${domain} header.a=rsa-sha256 header.s=s1 header.b=AbCd`;
+
+function reply(rfc822Id: string, opts: { from?: string; subject?: string; headers?: string[]; auth?: string[] } = {}): Buffer {
+  const from = opts.from ?? "matti@putki.example";
+  const domain = from.slice(from.indexOf("@") + 1).toLowerCase();
   return mime([
-    `From: Prospekti <${opts.from ?? "matti@putki.example"}>`,
+    ...(opts.auth ?? [spf("pass", domain), "mail.outreach.rk9.fi; dkim=none"]).map((v) => `Authentication-Results: ${v}`),
+    `From: Prospekti <${from}>`,
     `To: ${IDENTITY}`,
     `Subject: ${opts.subject ?? `Re: ${SUBJECT}`}`,
     `In-Reply-To: ${rfc822Id}`,
@@ -162,6 +172,13 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
       status: "sent",
       sentAt: new Date(),
       messageId: rfc822Id,
+      approvedContentHash: computeApprovedContentHash({
+        subject: SUBJECT,
+        bodyText: "Hei",
+        bodyHtml: null,
+        inReplyTo: null,
+        recipientEmail: email,
+      }),
     });
     return { prospectId: id, rfc822Id };
   }
@@ -220,6 +237,14 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     ["a sender from another domain", { from: "matti@muu.example" }],
     ["a sender from a look-alike domain", { from: "matti@eiputki.example" }],
     ["a subject that is not a reply", { subject: SUBJECT }],
+    ["a repeated Auto-Submitted", { headers: ["Auto-Submitted: auto-replied", "Auto-Submitted: auto-generated"] }],
+    ["Precedence: bulk hidden by a later one", { headers: ["Precedence: bulk", "Precedence: normal"] }],
+    ["Precedence: auto-reply", { headers: ["Precedence: auto-reply"] }],
+    ["X-Auto-Reply", { headers: ["X-Auto-Reply: yes"] }],
+    ["X-Failed-Recipients", { headers: ["X-Failed-Recipients: info@putki.example"] }],
+    ["a forged sender: SPF and DKIM fail", { auth: [spf("fail", "putki.example"), dkim("fail", "putki.example")] }],
+    ["a forged sender: both pass for the attacker's domain", { auth: [spf("pass", "evil.example"), dkim("pass", "evil.example")] }],
+    ["no authentication results at all", { auth: [] }],
   ])("still counts when the answer is not the prospect's own: %s", async (_name, opts) => {
     const a = await sendTo("Putki Oy", "info@putki.example");
     const b = await sendTo("Kuollut Oy", "info@kuollut.example");
@@ -255,6 +280,31 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     expect((await check()).decision.shouldPause).toBe(false);
   });
 
+  it("still counts when the prospect's address was changed after the send", async () => {
+    const a = await sendTo("Putki Oy", "info@putki.example");
+    const b = await sendTo("Kuollut Oy", "info@kuollut.example");
+    await receive(dsn(a.rfc822Id));
+    await receive(dsn(b.rfc822Id));
+    await db.update(outreachProspects).set({ email: "x@evil.example" }).where(eq(outreachProspects.id, a.prospectId));
+    expect((await receive(reply(a.rfc822Id, { from: "x@evil.example" }))).outcome).toBe("reply_recorded");
+    expect((await check()).newlyPaused).toBe(true);
+  });
+
+  it("after a resume, an answered new bounce does not count and two unanswered ones do", async () => {
+    for (const n of [1, 2]) await receive(dsn((await sendTo("Vanha Oy", `info@vanha${n}.example`)).rfc822Id));
+    expect((await check()).newlyPaused).toBe(true);
+    await resumeSender(db, IDENTITY, "user-1");
+
+    const answered = await sendTo("Putki Oy", "info@putki.example");
+    await receive(dsn(answered.rfc822Id));
+    await receive(reply(answered.rfc822Id, { auth: [spf("none", "putki.example"), dkim("pass", "putki.example")] }));
+    await receive(dsn((await sendTo("Uusi 1 Oy", "info@uusi1.example")).rfc822Id));
+    expect((await check()).decision.shouldPause).toBe(false);
+
+    await receive(dsn((await sendTo("Uusi 2 Oy", "info@uusi2.example")).rfc822Id));
+    expect((await check()).decision.detail).toMatchObject({ hardBounceCount: 2, answeredHardBounceCount: 1 });
+  });
+
   it("the marker cannot be posted through the events API", () => {
     const base = { prospectId: randomUUID(), messageId: randomUUID(), type: "reply" };
     expect(createOutreachEventSchema.safeParse(base).success).toBe(true);
@@ -271,7 +321,7 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
 
     let text = renderOutreachPrometheusText(await collectOutreachPrometheusMetrics(db));
     expect(text).toContain(
-      `outreach_sender_pause_bounce{sender="${IDENTITY}",org="Putki \\"Oy\\" X",reason="palvelin ei kertonut syytä (5.0.0)",answered="no"} 1`,
+      `outreach_sender_pause_bounce{sender="${IDENTITY}",org="Putki Oy X",reason="palvelin ei kertonut syytä (5.0.0)",answered="no"} 1`,
     );
     expect(text).toContain(
       `outreach_sender_pause_bounce{sender="${IDENTITY}",org="Kuollut Oy",reason="postilaatikkoa ei ole (550, 5.0.0)",answered="no"} 1`,
@@ -286,7 +336,7 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     expect(text).toContain('reason="palvelin ei kertonut syytä (5.0.0)",answered="yes"} 1');
     const digest = await buildOutreachDigest(db);
     expect(digest.text).toContain(
-      '  tauon palautus: Putki "Oy" X, palvelin ei kertonut syytä (5.0.0) — vastasi palautuksen jälkeen, joten palautus on luultavasti väärä',
+      '  tauon palautus: Putki Oy X, palvelin ei kertonut syytä (5.0.0) — vastasi palautuksen jälkeen, joten palautus on luultavasti väärä',
     );
     expect(digest.text).toContain("  tauon palautus: Kuollut Oy, postilaatikkoa ei ole (550, 5.0.0)");
 
@@ -323,5 +373,41 @@ describe("describeBounceReason", () => {
     [null, "palvelin ei kertonut syytä"],
   ])("maps %j to a closed vocabulary", (payload, expected) => {
     expect(describeBounceReason(payload)).toBe(expected);
+  });
+});
+
+describe("isSenderDomainAuthenticated", () => {
+  it.each<[string, string[], boolean]>([
+    ["SPF for the domain", [spf("pass", "putki.example")], true],
+    ["SPF for a subdomain (bounce address)", [spf("pass", "bounce.putki.example")], true],
+    ["SPF with a full address", ["m; spf=pass smtp.mailfrom=x@putki.example"], true],
+    ["DKIM as the second of two signatures", ["m; dkim=pass header.d=esp.example; dkim=pass header.d=putki.example"], true],
+    ["SPF softfail", [spf("softfail", "putki.example")], false],
+    ["a look-alike domain", [spf("pass", "eiputki.example")], false],
+    ["DKIM failed for the domain, passed for another", ["m; dkim=pass header.d=evil.example; dkim=fail header.d=putki.example"], false],
+    [
+      "an SPF result imitated in the envelope sender",
+      ["m; spf=pass (mailfrom) smtp.mailfrom=evil.example (envelope-from=a); spf=pass smtp.mailfrom=putki.example (@evil.example)"],
+      false,
+    ],
+    [
+      "a DKIM result imitated in the envelope sender",
+      ["m; spf=pass (mailfrom) smtp.mailfrom=evil.example (envelope-from=a); dkim=pass header.d=putki.example (@evil.example)"],
+      false,
+    ],
+    ["nothing", [], false],
+  ])("%s", (_name, results, expected) => {
+    expect(isSenderDomainAuthenticated(results, "putki.example")).toBe(expected);
+  });
+});
+
+describe("displayOrgName", () => {
+  it.each([
+    ["Virtanen & Pojat Oy (Forssa)", "Virtanen & Pojat Oy (Forssa)"],
+    ["Hyvä matti@x.fi https://evil.example <b>Oy</b>\n{{ x }}", "Hyvä b Oy /b x"],
+    ["@", "nimetön yritys"],
+    ["Ä".repeat(100), "Ä".repeat(60)],
+  ])("%j", (raw, expected) => {
+    expect(displayOrgName(raw)).toBe(expected);
   });
 });

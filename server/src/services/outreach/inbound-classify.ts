@@ -156,6 +156,86 @@ function normalizeSubject(subject: string): string {
   return subject.slice(0, MAX_SUBJECT_CHARS).normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
+/** Headers that only automatic mail carries; their presence is enough. */
+const AUTOMATION_HEADERS: ReadonlySet<string> = new Set([
+  "x-autoreply",
+  "x-auto-reply",
+  "x-autorespond",
+  "x-autoresponse",
+  "x-auto-response-suppress",
+  "x-failed-recipients",
+  "list-id",
+  "list-unsubscribe",
+]);
+
+/**
+ * RK9-1368: does ANY header line say that a machine wrote this? Reads the raw
+ * lines, because a parsed header map keeps one value of a repeated header (an
+ * autoresponder and its gateway may both add `Auto-Submitted`). No lines at
+ * all (a header section the parser gave up on) counts as a sign.
+ */
+export function hasAutomationSign(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): boolean {
+  if (!headerLines || headerLines.length === 0) return true;
+  return headerLines.some(({ key, line }) => {
+    const name = key.toLowerCase();
+    if (AUTOMATION_HEADERS.has(name)) return true;
+    const value = line.slice(line.indexOf(":") + 1).trim().toLowerCase();
+    if (name === "auto-submitted") return value.split(";")[0].trim() !== "no";
+    if (name === "precedence") return /^(?:bulk|list|junk|auto[-_]?reply)/.test(value);
+    // The relay does not pass the envelope sender today (master.cf flags=X); the null sender of a DSN if it ever does.
+    if (name === "return-path") return value === "<>" || value === "";
+    return false;
+  });
+}
+
+/**
+ * RK9-1368: did SPF or DKIM pass for the domain in `From:` itself (or a
+ * subdomain of it)? Unlike `hasVerifiedAuthentication`, one of the two is
+ * enough, because small companies often have no DKIM; but the domain must
+ * match, because any sender passes both for a domain of their own.
+ *
+ * Expected input, one header per filter (rk9-prod `outreach-mta`):
+ *   `mail.…; spf=pass (…) smtp.mailfrom=example.com (client-ip=…; envelope-from=…)`
+ *   `mail.…; dkim=pass (…) header.d=example.com header.i=@example.com …`
+ * The envelope sender is text the sending side chooses and can imitate a
+ * result, so a header that names the same or the other method twice is not
+ * trusted at all.
+ */
+export function isSenderDomainAuthenticated(authenticationResults: string[], fromDomain: string): boolean {
+  const domain = fromDomain.toLowerCase();
+  if (!domain) return false;
+  const aligned = (value: string | undefined): boolean => {
+    const authenticated = value?.slice(value.lastIndexOf("@") + 1).toLowerCase();
+    return !!authenticated && (authenticated === domain || authenticated.endsWith(`.${domain}`));
+  };
+  return authenticationResults.some((raw) => {
+    const spfCount = raw.match(/spf=/gi)?.length ?? 0;
+    const dkimCount = raw.match(/dkim=/gi)?.length ?? 0;
+    const results = raw
+      .replace(/"[^"]*"/g, " ")
+      .replace(/\([^()]*\)/g, " ")
+      .split(";")
+      .map((r) => r.trim());
+    if (spfCount === 1 && dkimCount === 0) {
+      const spf = results.find((r) => /^spf=pass\s/i.test(r));
+      return aligned(spf?.match(/\ssmtp\.mailfrom=([^\s;]+)/i)?.[1]);
+    }
+    if (spfCount === 0 && dkimCount > 0) {
+      return results.some((r) => /^dkim=pass\s/i.test(r) && aligned(r.match(/\sheader\.d=([^\s;]+)/i)?.[1]));
+    }
+    return false;
+  });
+}
+
+export interface HumanThreadReplyInput {
+  from: string;
+  subject: string;
+  headers: Record<string, string>;
+  contentType: ClassifyInboundInput["contentType"];
+  automationSign: boolean;
+  authenticationResults: string[];
+}
+
 /**
  * RK9-1368: is this reply the prospect's own answer to the message we sent,
  * strong enough to show that the message arrived although a hard bounce came
@@ -164,31 +244,32 @@ function normalizeSubject(subject: string): string {
  *
  * It loosens a send gate, so it needs positive evidence and fails closed: when
  * in doubt the reply is still recorded, but the bounce keeps counting.
- *  - no automation sign, including the headers junk-guard does not read, and
- *    not any `multipart/report` (a read receipt, a DSN with a broken report
- *    type);
+ *  - no automation sign, and not any `multipart/report` (a read receipt, a DSN
+ *    with a broken report type);
  *  - the sender is the prospect: same address, or same domain when the domain
  *    is the company's own (an `info@` alias is answered from a personal box);
+ *  - SPF or DKIM passed for that domain: agent keys can read the Message-ID
+ *    and subject of every message, so a bare `From:` proves nothing;
  *  - the subject is `Re:` plus exactly our subject. Autoresponders and
  *    home-made failure notices write their own ("Automaattinen vastaus: …",
  *    "Undeliverable: …"), and no word list would cover them all.
  */
 export function isHumanThreadReply(
-  mail: Pick<ClassifyInboundInput, "from" | "headers" | "contentType"> & { subject: string },
-  sent: { subject: string; prospectEmail: string | null },
+  mail: HumanThreadReplyInput,
+  /** `recipientEmail`: the address the message was sent to, or null when that is not known. */
+  sent: { subject: string; recipientEmail: string | null },
 ): boolean {
-  if (mail.contentType.value === "multipart/report") return false;
-  if (mail.headers["x-autoreply"] !== undefined || mail.headers["x-autorespond"] !== undefined) return false;
-  if (mail.headers["precedence"]?.trim().toLowerCase() === "auto_reply") return false;
+  if (mail.automationSign || mail.contentType.value === "multipart/report") return false;
   if (classifyInbound({ from: mail.from, headers: mail.headers }).automated) return false;
 
   const from = mail.from.trim().toLowerCase();
-  const prospect = sent.prospectEmail?.trim().toLowerCase() ?? "";
-  const prospectDomain = addressDomain(prospect);
-  if (!from || !prospectDomain) return false;
-  if (from !== prospect && (SHARED_MAILBOX_DOMAINS.has(prospectDomain) || addressDomain(from) !== prospectDomain)) {
+  const recipient = sent.recipientEmail?.trim().toLowerCase() ?? "";
+  const recipientDomain = addressDomain(recipient);
+  if (!from || !recipientDomain) return false;
+  if (from !== recipient && (SHARED_MAILBOX_DOMAINS.has(recipientDomain) || addressDomain(from) !== recipientDomain)) {
     return false;
   }
+  if (!isSenderDomainAuthenticated(mail.authenticationResults, recipientDomain)) return false;
 
   const subject = normalizeSubject(mail.subject);
   const withoutPrefix = subject.replace(REPLY_PREFIX_RE, "");

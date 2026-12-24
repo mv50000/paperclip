@@ -20,6 +20,7 @@ import {
 } from "./inbound-classify.js";
 import { parseInboundMime, type ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
+import { verifyApprovedContent } from "./approved-content.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
 import { getProspect } from "./prospects.js";
 import { recordEvent } from "./events.js";
@@ -53,7 +54,7 @@ interface ThreadMatch {
   companyId: string;
   prospectId: string;
   messageId: string;
-  subject: string;
+  message: Awaited<ReturnType<typeof getMessagesByRfc822Ids>>[number];
 }
 
 /** Tries each referenced Message-ID (most recent first) against `outreach_messages`, in one batched query. */
@@ -70,7 +71,7 @@ async function resolveByThreading(db: Db, parsed: ParsedInboundMail): Promise<Th
         companyId: message.companyId,
         prospectId: message.prospectId,
         messageId: message.id,
-        subject: message.subject,
+        message,
       };
     }
   }
@@ -81,11 +82,20 @@ async function resolveByThreading(db: Db, parsed: ParsedInboundMail): Promise<Th
  * RK9-1368: payload of a threaded reply. The marker takes an earlier hard
  * bounce of the same message out of the auto-pause rate (`bounces.ts`). A
  * failed lookup leaves it out and never costs us the reply itself.
+ *
+ * The message row does not hold its recipient, and agent keys can edit a
+ * prospect's address. The approval fingerprint covers the recipient, so it
+ * tells whether the prospect still has the address the message went to; a row
+ * without a fingerprint, or with another address, gets no marker.
  */
 async function replyPayload(db: Db, thread: ThreadMatch, parsed: ParsedInboundMail): Promise<Record<string, unknown>> {
   try {
     const prospect = await getProspect(db, thread.companyId, thread.prospectId);
-    const human = isHumanThreadReply(parsed, { subject: thread.subject, prospectEmail: prospect?.email ?? null });
+    const { subject, bodyText, bodyHtml, inReplyTo, approvedContentHash } = thread.message;
+    const recipientEmail = prospect?.email ?? null;
+    const approved = verifyApprovedContent(approvedContentHash, { subject, bodyText, bodyHtml, inReplyTo, recipientEmail });
+    if (!approved.ok || approved.legacy) return {};
+    const human = isHumanThreadReply(parsed, { subject, recipientEmail });
     return human ? { [OUTREACH_HUMAN_THREAD_REPLY_KEY]: true } : {};
   } catch (err) {
     logger.warn({ err, messageId: thread.messageId }, "outreach inbound: could not check whether the reply is the prospect's own");
