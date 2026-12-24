@@ -6,6 +6,7 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { emailRoutes } from "@paperclipai/db";
+import { OUTREACH_HUMAN_THREAD_REPLY_KEY } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { createInboundRouter, extractReferencedMessageIds, type InboundEmailEvent } from "../email/inbound-router.js";
@@ -14,11 +15,14 @@ import {
   classifyDsnSeverity,
   extractOriginalMessageId,
   hasVerifiedAuthentication,
+  isHumanThreadReply,
   parseDeliveryStatusFields,
 } from "./inbound-classify.js";
 import { parseInboundMime, type ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
+import { verifyApprovedContent } from "./approved-content.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
+import { getProspect } from "./prospects.js";
 import { recordEvent } from "./events.js";
 import { addOutreachSuppression } from "./suppressions.js";
 
@@ -50,6 +54,7 @@ interface ThreadMatch {
   companyId: string;
   prospectId: string;
   messageId: string;
+  message: Awaited<ReturnType<typeof getMessagesByRfc822Ids>>[number];
 }
 
 /** Tries each referenced Message-ID (most recent first) against `outreach_messages`, in one batched query. */
@@ -61,9 +66,43 @@ async function resolveByThreading(db: Db, parsed: ParsedInboundMail): Promise<Th
   const byMessageId = new Map(rows.map((r) => [r.messageId, r]));
   for (const candidate of candidates) {
     const message = byMessageId.get(candidate);
-    if (message) return { companyId: message.companyId, prospectId: message.prospectId, messageId: message.id };
+    if (message) {
+      return {
+        companyId: message.companyId,
+        prospectId: message.prospectId,
+        messageId: message.id,
+        message,
+      };
+    }
   }
   return null;
+}
+
+/**
+ * RK9-1368: payload of a threaded reply. The marker takes an earlier hard
+ * bounce of the same message out of the auto-pause rate (`bounces.ts`). A
+ * failed lookup leaves it out and never costs us the reply itself.
+ *
+ * The message row does not hold its recipient, and agent keys can edit a
+ * prospect's address. The approval fingerprint covers the recipient, so it
+ * tells whether the prospect still has the address the message went to; a row
+ * without a fingerprint, or with another address, gets no marker.
+ */
+async function replyPayload(db: Db, thread: ThreadMatch, parsed: ParsedInboundMail): Promise<Record<string, unknown>> {
+  try {
+    const prospect = await getProspect(db, thread.companyId, thread.prospectId);
+    const { subject, bodyText, bodyHtml, inReplyTo, approvedContentHash } = thread.message;
+    const recipientEmail = prospect?.email ?? null;
+    const approved = verifyApprovedContent(approvedContentHash, { subject, bodyText, bodyHtml, inReplyTo, recipientEmail });
+    if (!approved.ok || approved.legacy) return {};
+    const { website } = (prospect?.enrichment ?? {}) as { website?: { url?: unknown } | null };
+    const websiteUrls = [website?.url, prospect?.sourceUrl];
+    const human = isHumanThreadReply(parsed, { subject, recipientEmail, websiteUrls });
+    return human ? { [OUTREACH_HUMAN_THREAD_REPLY_KEY]: true } : {};
+  } catch (err) {
+    logger.warn({ err, messageId: thread.messageId }, "outreach inbound: could not check whether the reply is the prospect's own");
+    return {};
+  }
 }
 
 /**
@@ -300,7 +339,7 @@ export async function processOutreachInboundMail(
         prospectId: thread.prospectId,
         messageId: thread.messageId,
         type: "reply",
-        payload: {},
+        payload: await replyPayload(db, thread, parsed),
       });
       logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "reply" });
       try {

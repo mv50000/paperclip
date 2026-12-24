@@ -12,7 +12,9 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, issues, rk9EmailMessages, outreachEvents, outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
-import { listActivePauses } from "./sender-pauses.js";
+import { logger } from "../../middleware/logger.js";
+import { listPauseBounces, type PauseBounce } from "./bounces.js";
+import { listActivePauses, type OutreachSenderPause } from "./sender-pauses.js";
 import { getOutreachDnsblState, isDnsblListTrustworthy, type OutreachDnsblState } from "./dnsbl.js";
 
 // --- Prometheus /metrics -----------------------------------------------------
@@ -45,6 +47,8 @@ export interface OutreachPrometheusMetrics {
   unsubscribeTotal: number;
   queueDepth: number;
   senderPaused: SenderPausedGauge[];
+  /** RK9-1368: the bounces behind each active `hard_bounce_rate` pause, for the pause alert's text. */
+  pauseBounces: PauseBounce[];
   // RK9-224: an `approved` message the scheduler can never reach — it only
   // promotes messages via an active sequence's join (server/src/services/outreach/scheduler.ts).
   // Should stay at 0 now that drafting always resolves a sequence; a nonzero
@@ -61,6 +65,19 @@ export interface OutreachPrometheusMetrics {
   // — an in-memory tally resets on restart and reports a confident zero.
   // Unknown whether this happens at all; that is what the measurement is for.
   replyUnmatched: number;
+}
+
+/**
+ * RK9-1368: extra text for the pause alert. It must never take the scrape or
+ * the digest down with it: `outreach_sender_paused` is what raises the alert.
+ */
+async function pauseBouncesOrEmpty(db: Db, pauses: OutreachSenderPause[]): Promise<PauseBounce[]> {
+  try {
+    return await listPauseBounces(db, pauses);
+  } catch (err) {
+    logger.warn({ err }, "outreach metrics: could not read the bounces behind a sender pause");
+    return [];
+  }
 }
 
 async function countEventsByType(db: Db, types: string[]) {
@@ -126,6 +143,7 @@ export async function collectOutreachPrometheusMetrics(db: Db): Promise<Outreach
     ]);
 
   const pausedIdentities = new Set(activePauses.map((p) => p.senderIdentity));
+  const pauseBounces = await pauseBouncesOrEmpty(db, activePauses);
 
   return {
     sent: sentRows.map((r) => ({ companyId: r.companyId, senderIdentity: r.senderIdentity, count: Number(r.count) })),
@@ -137,6 +155,7 @@ export async function collectOutreachPrometheusMetrics(db: Db): Promise<Outreach
       senderIdentity: r.senderIdentity,
       paused: pausedIdentities.has(r.senderIdentity) ? 1 : 0,
     })),
+    pauseBounces,
     approvedWithoutSequence: approvedWithoutSequenceRows.map((r) => ({ companyId: r.companyId, count: Number(r.count) })),
     inboundUnrouted: Number(inboundUnroutedRows[0]?.count ?? 0),
     replyUnmatched: Number(replyUnmatchedRows[0]?.count ?? 0),
@@ -186,6 +205,24 @@ export function renderOutreachPrometheusText(metrics: OutreachPrometheusMetrics)
   lines.push("# TYPE outreach_sender_paused gauge");
   for (const r of metrics.senderPaused) {
     lines.push(metricLine("outreach_sender_paused", { sender: r.senderIdentity }, r.paused));
+  }
+
+  // RK9-1368: one series per bounce behind an active bounce pause. Two equal
+  // bounces share a series (value 2): a duplicate would fail the whole scrape.
+  lines.push(
+    "# HELP outreach_sender_pause_bounce Hard bounces behind an active hard_bounce_rate pause, by company and reason (answered=yes: the recipient has replied since, so the bounce was probably false).",
+  );
+  lines.push("# TYPE outreach_sender_pause_bounce gauge");
+  const pauseBounceSeries = new Map<string, { labels: Record<string, string>; count: number }>();
+  for (const b of metrics.pauseBounces) {
+    const labels = { sender: b.senderIdentity, org: b.orgName, reason: b.reason, answered: b.answered ? "yes" : "no" };
+    const key = JSON.stringify(labels);
+    const series = pauseBounceSeries.get(key) ?? { labels, count: 0 };
+    series.count += 1;
+    pauseBounceSeries.set(key, series);
+  }
+  for (const s of pauseBounceSeries.values()) {
+    lines.push(metricLine("outreach_sender_pause_bounce", s.labels, s.count));
   }
 
   // RK9-224: should stay at 0 — see OutreachPrometheusMetrics.approvedWithoutSequence.
@@ -253,6 +290,8 @@ export interface OutreachDigestSenderSummary {
   unsubscribesToday: number;
   effectiveDailyCap: number | null;
   paused: boolean;
+  /** RK9-1368: the bounces behind an active `hard_bounce_rate` pause; empty otherwise. */
+  pauseBounces: Array<Omit<PauseBounce, "senderIdentity">>;
 }
 
 export interface OutreachOpenReply {
@@ -489,6 +528,9 @@ function formatOpenRepliesLine(total: number, oldest: OutreachOpenReply[], now: 
   return `📨 Vastausta odottaa ${total}: ${shown.join(", ")}${more > 0 ? `, +${more}` : ""}`;
 }
 
+/** Telegram caps a message at 4096 characters. */
+const MAX_DIGEST_PAUSE_BOUNCES = 5;
+
 function formatDigestText(
   date: string,
   senders: OutreachDigestSenderSummary[],
@@ -530,6 +572,13 @@ function formatDigestText(
     lines.push(
       `${s.senderIdentity}${status}: lähetetty ${s.sentToday}, bounce ${s.bounceHardToday + s.bounceSoftToday} (${s.bounceHardToday} hard), vastauksia ${s.repliesToday}, unsub ${s.unsubscribesToday}${cap}`,
     );
+    for (const b of s.pauseBounces.slice(0, MAX_DIGEST_PAUSE_BOUNCES)) {
+      const answered = b.answered ? " — vastasi palautuksen jälkeen, joten palautus on luultavasti väärä" : "";
+      lines.push(`  tauon palautus: ${b.orgName}, ${b.reason}${answered}`);
+    }
+    if (s.pauseBounces.length > MAX_DIGEST_PAUSE_BOUNCES) {
+      lines.push(`  tauon palautuksia lisäksi ${s.pauseBounces.length - MAX_DIGEST_PAUSE_BOUNCES}`);
+    }
   }
   if (dnsblLine) lines.push(dnsblLine);
   if (warningLine) lines.push(warningLine);
@@ -567,6 +616,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
   const sequenceRows = await digestSenderIdentities(db);
   const activePauses = await listActivePauses(db);
   const pausedIdentities = new Set(activePauses.map((p) => p.senderIdentity));
+  const pauseBounces = await pauseBouncesOrEmpty(db, activePauses);
   const approvedWithoutSequenceTotal = await countApprovedWithoutSequence(db);
   const inboundUnroutedTotal = await countInboundUnrouted(db);
   const replyUnmatchedToday = await countReplyUnmatchedToday(db, range);
@@ -593,6 +643,9 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
           now,
         ),
         paused: pausedIdentities.has(seq.senderIdentity),
+        pauseBounces: pauseBounces
+          .filter((b) => b.senderIdentity === seq.senderIdentity)
+          .map(({ orgName, reason, answered }) => ({ orgName, reason, answered })),
       };
     }),
   );

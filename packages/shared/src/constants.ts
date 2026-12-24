@@ -1852,6 +1852,15 @@ export const OUTREACH_EVENT_TYPES = [
 ] as const;
 export type OutreachEventType = (typeof OUTREACH_EVENT_TYPES)[number];
 
+/**
+ * RK9-1368: reserved key in a `reply` event's payload. The inbound mail
+ * pipeline sets it to `true` on a prospect's own answer to a message we sent;
+ * such a reply takes an earlier hard bounce of that message out of the
+ * auto-pause rate. `createOutreachEventSchema` refuses the key, so nobody can
+ * switch the pause rule off through the API.
+ */
+export const OUTREACH_HUMAN_THREAD_REPLY_KEY = "humanThreadReply";
+
 export const OUTREACH_SUPPRESSION_REASONS = [
   "unsubscribe",
   "complaint",

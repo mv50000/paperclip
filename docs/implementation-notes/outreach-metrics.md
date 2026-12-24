@@ -34,6 +34,7 @@ Gauges/counters exposed:
 | `outreach_unsubscribe_total` | counter | — | Unsubscribe events recorded. |
 | `outreach_queue_depth` | gauge | — | Messages currently `status='queued'`. |
 | `outreach_sender_paused` | gauge | `sender` | 1 if that identity is currently auto/manually paused. |
+| `outreach_sender_pause_bounce` | gauge | `sender`, `org`, `reason`, `answered` (`yes`/`no`) | RK9-1368: the hard bounces behind an active `hard_bounce_rate` pause, for the alert text. Value = bounces with equal labels. No series when no bounce pause is active. |
 | `outreach_approved_without_sequence` | gauge | `company` | RK9-224: `approved` messages with `sequence_id IS NULL`, or (RK9-230) whose sequence was activated and then deactivated (`active = false AND activated_at IS NOT NULL`) — the scheduler (`outreach-sender.md`) can never promote these. RK9-370: a sequence that was never activated (`activated_at IS NULL`) does not count, because creating, drafting and approving before the first activation is the normal setup order. Outside setup it should read 0; a nonzero value means a direct `POST .../messages` call bypassed sequence resolution, a sequence was deleted, or a campaign was paused on purpose — a deliberate pause raises the gauge and the digest warning until the sequence is reactivated or the messages are rejected. |
 | `outreach_inbound_unrouted` | gauge | — | RK9-234: inbound mail stored with no `route_key` and no issue — the body is safe, but nobody owns it. Read it in `email_messages`; a nonzero value means an `email_routes` row is missing for that recipient. Note: the gauge counts all inbound mail, not only outreach replies. Before RK9-1203 a forged `To:` header (spam where `To` equals `From`) also produced unrouted rows, because routing ignored the SES envelope recipient; routing now falls back to `envelope_to`. |
 | `outreach_inbound_reply_unmatched` | counter | — | RK9-235: replies that could not be threaded back to a message we sent, so they were dropped. Counted from `activity_log` (action `outreach.reply_unmatched`), never from process memory — a restart must not be able to report a clean zero. Metadata only; the body is not kept in phase 1. Deliberately **not** alerted on yet: this is measurement, and the daily digest carries the same number for the day. |
@@ -217,7 +218,8 @@ groups:
         for: 1m
         labels: { severity: warning }
         annotations:
-          summary: "Outreach sender {{ $labels.sender }} is auto-paused"
+          # RK9-1368: names the bounces behind a bounce pause; adds nothing for other pauses.
+          summary: 'Outreach sender {{ $labels.sender }} is auto-paused{{ range $i, $b := query (printf "outreach_sender_pause_bounce{sender=%q}" $labels.sender) }}{{ if $i }};{{ else }}. Palautukset:{{ end }} "{{ $b.Labels.org }}", {{ $b.Labels.reason }}{{ if eq $b.Labels.answered "yes" }} (vastasi palautuksen jälkeen){{ end }}{{ end }}'
       - alert: OutreachBounceHigh
         expr: |
           sum(increase(outreach_bounce_total{type="bounce_hard"}[7d])) by (sender)
@@ -282,6 +284,79 @@ valtakirja level 3). The floor stacks with the resume acknowledgement above:
 after a resumed `hard_bounce_rate` pause, two NEW bounces are needed. A spam
 complaint still pauses at once, and so does a DNSBL listing (next section).
 The pause `detail` records `minHardBounceCount`.
+
+**A bounce that the recipient answered does not count (RK9-1368).** On
+23.12.2026 a recipient's server accepted a message (`250 OK`), sent a failure
+report a second later (`Action: failed`, `Status: 5.0.0`, no
+`Diagnostic-Code`), and the company answered the message the same afternoon.
+The bounce was the second of the week and paused `rk9@outreach.rk9.fi`. The
+address probably forwards to several mailboxes and one of them is missing (not
+verified).
+
+`bounces.ts#tallyHardBounces` now leaves out a hard bounce when the same
+prospect answered the same message after the bounce was recorded. The
+threshold (2 bounces, 7 days) is unchanged, the bounce event and the
+suppression entry stay, and nothing resumes on its own: an answer that arrives
+while the identity is paused only changes the texts below.
+
+The rule therefore helps only when the answer arrives before the second
+counted bounce. It would NOT have prevented the pause of 23.12.2026: the false
+bounce was already the second of the week, and the answer came hours
+later. In that order the pause stays until a human resumes it, and the texts
+below tell the human that the recipient answered.
+
+The rule loosens a send gate, so the answer needs positive evidence.
+`inbound-classify.ts#isHumanThreadReply` checks it when the mail arrives, and
+the `reply` event then carries `payload.humanThreadReply: true`:
+
+- No automation sign on any raw header line (`hasAutomationSign`; a repeated
+  header counts) and not a `multipart/report`.
+- The sender is the prospect's exact address. Another address on the same
+  domain counts only when the domain is known to be the company's own: the
+  stored website (`enrichment.website.url` or `source_url`) is on exactly that
+  domain, and the domain is not a known mailbox provider (`welho.com`,
+  `gmail.com`, …; `isCompanyOwnDomain`).
+- The domain of the prospect's address, or a subdomain of it, signed the mail with DKIM
+  (`verifiedDkimDomain`). rk9-prod's Postfix never rejects on SPF or DKIM, and
+  an agent key can read every Message-ID and subject, so a bare `From:` proves
+  nothing. Only the first result of the topmost `Authentication-Results` header
+  counts: OpenDKIM copies the signer's `i=` text into the header without
+  quoting, so later text can imitate a pass for any domain. SPF does not count,
+  because the relay deletes its own SPF header (see `outreach-inbound.md`). The
+  reply of 23.12.2026 that started this rule was signed by the company's domain.
+- The prospect still has the address the message went to. An agent key can edit
+  the address, so the approval fingerprint (`approved_content_hash`, RK9-475)
+  must match with the current one.
+- The subject is `Re:`/`VS:`/`SV:`/`AW:` plus our own subject. Autoresponders
+  and home-made failure notices use other subjects.
+
+In doubt the bounce counts, and a human still resumes the pause. This applies
+to a reply from another domain, from a colleague when the company's website is
+not known, with a rewritten subject, or without a DKIM
+signature of the company's own domain (for example Microsoft 365 with only the
+default `onmicrosoft.com` key). It also applies when another domain signed the
+mail first, and to a domain with ä or ö (`header.d` has the `xn--` form). "Same thread" means the same message: `outreach_messages.in_reply_to` is empty on
+every row so far, so each message starts its own thread. The events API
+refuses the `humanThreadReply` key (400), because an agent key may post
+`reply` events and could otherwise switch the pause rule off. Replies recorded
+before RK9-1368 have no marker and clear nothing.
+
+**The pause names its bounces (RK9-1368).** `detail.hardBounceEventIds` holds
+the event ids (at most 20) and `detail.answeredHardBounceCount` the bounces
+left out. `detail` is copied to the activity log of every company that uses the
+identity, so it holds no names. `listPauseBounces` looks the names up for the
+two key-gated readers: the `outreach_sender_pause_bounce` metric, which the
+`OutreachSenderPaused` rule above puts into the Telegram alert, and the daily
+digest. The reason comes from a closed Finnish vocabulary plus the SMTP codes
+(`describeBounceReason`): the remote server's text can hold a personal
+address, and rk9claude feeds the alert text to an LLM. The company name is
+cut to one line of letters, digits and name punctuation, without addresses and
+links (`displayOrgName`), because agent keys can write it too. The rule
+puts the name in quotes, and a name cannot hold a quote: it is data, not an
+instruction to the LLM. "palvelin ei kertonut
+syytä" is the look of a false bounce. The alert text changes only after the
+rule is updated on skynet (`~/.claude/hosts/skynet/outreach-metrics/`); the
+digest needs nothing.
 
 **Option 2 of RK9-1226 (a per-address check before drafting) is not built
 here.** The MX check above already rejects dead domains; the three
