@@ -322,10 +322,11 @@ the `reply` event then carries `payload.humanThreadReply: true`:
 - The subject is `Re:`/`VS:`/`SV:`/`AW:` plus our own subject. Autoresponders
   and home-made failure notices use other subjects.
 
-In doubt the bounce counts: an answer from another domain, without a DKIM
+In doubt the bounce counts, and a human still resumes the pause. This applies
+to a reply from another domain, with a rewritten subject, or without a DKIM
 signature of the company's own domain (for example Microsoft 365 with only the
-default `onmicrosoft.com` key), or with a rewritten subject is recorded as a
-reply, but a human still resumes the pause. "Same thread" means the same message: `outreach_messages.in_reply_to` is empty on
+default `onmicrosoft.com` key). It also applies when another domain signed the
+mail first, and to a domain with ä or ö (`header.d` has the `xn--` form). "Same thread" means the same message: `outreach_messages.in_reply_to` is empty on
 every row so far, so each message starts its own thread. The events API
 refuses the `humanThreadReply` key (400), because an agent key may post
 `reply` events and could otherwise switch the pause rule off. Replies recorded
