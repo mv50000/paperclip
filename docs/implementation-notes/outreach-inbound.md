@@ -137,7 +137,10 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
     (`createInboundRouter(db).handleEvent(companyId, event, { tenantResolvedBy: "thread" })`
     from `../email/inbound-router.ts`), which is what durably stores the body.
     The `outreach_events` row records only THAT a reply arrived — its payload
-    is `{}` and always was.
+    is `{}`, or since RK9-1368 `{"humanThreadReply": true}` when the reply is
+    verifiably the prospect's own answer. That marker takes an earlier hard
+    bounce of the same message out of the auto-pause rate (see
+    "A bounce that the recipient answered" in outreach-metrics.md).
 
     > **Correction (RK9-234, 17.9.2026).** This section used to call the
     > handoff "intentionally a no-op" and claim the reply was "fully recorded
@@ -270,6 +273,11 @@ detail in `~/.claude/hosts/rk9-prod/outreach-mta/README.md`):
    *before* those two run, so only our own trusted rk9-prod filters can ever
    write one — an attacker can't forge a pre-baked `spf=pass dkim=pass` header
    into the raw MIME to fake authentication. This closes H1 below.
+   **Known gap (audit I-24, listed as open on 9.11.2026):** the same rule deletes
+   the header of `postfix-policyd-spf-python`, so only the OpenDKIM header
+   reaches Paperclip and `hasVerifiedAuthentication` never passes. RK9-1368
+   therefore reads DKIM alone, from the topmost header: a fix of I-24 must keep
+   the OpenDKIM header on top, or a reply stops clearing its bounce.
 
 ## Adversarial verification (RK9-195, sensitive-diff gate)
 

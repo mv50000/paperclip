@@ -226,6 +226,19 @@ describe("outreach routes", { sequential: true }, () => {
         .send({ prospectId: "11111111-1111-1111-1111-111111111111", type: "reply" }),
     );
     expect(res.status).toBe(201);
+
+    // RK9-1368: the marker that takes a bounce out of the auto-pause rate is
+    // set by the inbound mail pipeline only.
+    mockOutreach.recordEvent.mockClear();
+    res = await requestApp(app, (base) =>
+      request(base).post("/api/companies/company-1/outreach/events").send({
+        prospectId: "11111111-1111-1111-1111-111111111111",
+        type: "reply",
+        payload: { humanThreadReply: true },
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect(mockOutreach.recordEvent).not.toHaveBeenCalled();
   });
 
   it("board actors can record opt-out events", async () => {

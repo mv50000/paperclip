@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   OUTREACH_EVENT_TYPES,
+  OUTREACH_HUMAN_THREAD_REPLY_KEY,
   OUTREACH_LEGAL_BASES,
   OUTREACH_PAUSE_REASONS,
   OUTREACH_PROSPECT_SOURCES,
@@ -221,7 +222,12 @@ export const createOutreachEventSchema = z.object({
   prospectId: z.string().guid(),
   messageId: z.string().guid().optional().nullable(),
   type: z.enum(OUTREACH_EVENT_TYPES),
-  payload: z.record(z.string(), z.unknown()).default({}),
+  payload: z
+    .record(z.string(), z.unknown())
+    .refine((p) => !(OUTREACH_HUMAN_THREAD_REPLY_KEY in p), {
+      message: `${OUTREACH_HUMAN_THREAD_REPLY_KEY} is set by the inbound mail pipeline only`,
+    })
+    .default({}),
   occurredAt: z
     .coerce.date()
     .refine(

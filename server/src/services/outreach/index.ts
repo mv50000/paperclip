@@ -18,6 +18,7 @@ export * from "./inbound-verify.js";
 export * from "./inbound.js";
 export * from "./sender-pauses.js";
 export * from "./auto-pause-logic.js";
+export * from "./bounces.js";
 export * from "./auto-pause.js";
 export * from "./dnsbl.js";
 export * from "./metrics.js";
