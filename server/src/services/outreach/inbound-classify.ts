@@ -132,21 +132,33 @@ export function classifyInboundOutreachMail(input: ClassifyInboundInput): Outrea
   return "reply";
 }
 
-/** Mailbox providers whose domain says nothing about the company: only the exact address matches. */
-const SHARED_MAILBOX_DOMAINS: ReadonlySet<string> = new Set([
+/**
+ * Mailbox providers and operators whose domain says nothing about the company;
+ * their subdomains count too. A second barrier only: the list can never be
+ * complete, so `isCompanyOwnDomain` also needs the company's website.
+ */
+const SHARED_MAILBOX_DOMAINS: readonly string[] = [
   ...OUTREACH_PRIVATE_EMAIL_DOMAINS,
-  "live.com",
-  "yahoo.com",
-  "me.com",
-  "luukku.com",
-  "suomi24.fi",
-  "elisanet.fi",
-  "kolumbus.fi",
-  "saunalahti.fi",
-  "netti.fi",
-  "pp.inet.fi",
-  "phnet.fi",
-]);
+  ...["googlemail.com", "live.com", "msn.com", "yahoo.com", "ymail.com", "me.com", "mac.com", "aol.com"],
+  ...["proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.net", "gmx.de", "mail.com"],
+  ...["hotmail.fi", "outlook.fi", "live.fi", "yahoo.fi", "hotmail.se", "live.se", "yahoo.se", "telia.com"],
+  ...["luukku.com", "suomi24.fi", "elisanet.fi", "kolumbus.fi", "saunalahti.fi", "netti.fi", "inet.fi", "phnet.fi"],
+  ...["welho.com", "dnainternet.net", "surffi.fi", "kotinet.com", "jippii.fi", "sci.fi", "mbnet.fi"],
+];
+
+/**
+ * RK9-1368: is `domain` known to be the company's own, so that a colleague's
+ * address on it speaks for the company? Yes only when the company's website is
+ * on exactly that domain and no mailbox provider owns it (a small company's
+ * page may be at `kolumbus.fi/firma`).
+ */
+function isCompanyOwnDomain(domain: string, websiteUrls: readonly unknown[]): boolean {
+  if (SHARED_MAILBOX_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`))) return false;
+  return websiteUrls.some((url) => {
+    if (typeof url !== "string" || !URL.canParse(url)) return false;
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "") === domain;
+  });
+}
 
 const MAX_SUBJECT_CHARS = 500;
 /** `Re:` and its Finnish (VS), Swedish (SV) and German (AW) forms, repeated or mixed with forward prefixes. */
@@ -233,7 +245,8 @@ export interface HumanThreadReplyInput {
  *  - no automation sign, and not any `multipart/report` (a read receipt, a DSN
  *    with a broken report type);
  *  - the sender is the prospect: same address, or same domain when the domain
- *    is the company's own (an `info@` alias is answered from a personal box);
+ *    is known to be the company's own (an `info@` alias is answered from a
+ *    personal box);
  *  - that domain (or a subdomain of it) signed the mail with DKIM: agent keys
  *    can read the Message-ID and subject of every message, so a bare `From:`
  *    proves nothing;
@@ -243,8 +256,8 @@ export interface HumanThreadReplyInput {
  */
 export function isHumanThreadReply(
   mail: HumanThreadReplyInput,
-  /** `recipientEmail`: the address the message was sent to, or null when that is not known. */
-  sent: { subject: string; recipientEmail: string | null },
+  /** `recipientEmail`: the address the message was sent to, or null when that is not known. `websiteUrls`: the company's website, as stored. */
+  sent: { subject: string; recipientEmail: string | null; websiteUrls: readonly unknown[] },
 ): boolean {
   if (mail.automationSign || mail.contentType.value === "multipart/report") return false;
   if (classifyInbound({ from: mail.from, headers: mail.headers }).automated) return false;
@@ -253,7 +266,7 @@ export function isHumanThreadReply(
   const recipient = sent.recipientEmail?.trim().toLowerCase() ?? "";
   const recipientDomain = addressDomain(recipient);
   if (!from || !recipientDomain) return false;
-  if (from !== recipient && (SHARED_MAILBOX_DOMAINS.has(recipientDomain) || addressDomain(from) !== recipientDomain)) {
+  if (from !== recipient && (addressDomain(from) !== recipientDomain || !isCompanyOwnDomain(recipientDomain, sent.websiteUrls))) {
     return false;
   }
   if (mail.dkimDomain !== recipientDomain && !mail.dkimDomain?.endsWith(`.${recipientDomain}`)) return false;

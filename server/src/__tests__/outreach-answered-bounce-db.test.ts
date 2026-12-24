@@ -160,7 +160,14 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     if (!id) {
       const [p] = await db
         .insert(outreachProspects)
-        .values({ companyId, orgName, email, source: "manual", status: "in_sequence" })
+        .values({
+          companyId,
+          orgName,
+          email,
+          source: "manual",
+          status: "in_sequence",
+          enrichment: { website: { url: `https://www.${email.split("@")[1]}/yhteystiedot` } },
+        })
         .returning();
       id = p.id;
     }
@@ -215,6 +222,33 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     expect(outcome.newlyPaused).toBe(true);
     expect(outcome.decision.detail).toMatchObject({ hardBounceCount: 2, answeredHardBounceCount: 1 });
     expect(outcome.decision.detail.hardBounceEventIds).toHaveLength(2);
+  });
+
+  // The order of 23.12.2026: the false bounce was the second of the week and the answer came hours later.
+  it("an answer after the second bounce does not lift the pause", async () => {
+    const dead = await sendTo("Kuollut Oy", "info@kuollut.example");
+    await receive(dsn(dead.rfc822Id, "smtp; 550 No Such User Here"));
+    expect((await check()).decision.shouldPause).toBe(false);
+
+    const answered = await sendTo("Putki Oy", "info@putki.example");
+    await receive(dsn(answered.rfc822Id));
+    expect((await check()).newlyPaused).toBe(true);
+
+    expect((await receive(reply(answered.rfc822Id))).outcome).toBe("reply_recorded");
+    expect(await check()).toMatchObject({ newlyPaused: false, decision: { shouldPause: true } });
+    expect(await listActivePauses(db)).toMatchObject([{ senderIdentity: IDENTITY }]);
+  });
+
+  it.each([
+    [8, false],
+    [6, true],
+  ])("a bounce from %i days ago counts: %s", async (days, counts) => {
+    const old = await sendTo("Vanha Oy", "info@vanha.example");
+    await receive(dsn(old.rfc822Id));
+    const at = new Date(Date.now() - days * 24 * 3600 * 1000);
+    await db.update(outreachEvents).set({ occurredAt: at, createdAt: at }).where(eq(outreachEvents.prospectId, old.prospectId));
+    await receive(dsn((await sendTo("Uusi Oy", "info@uusi.example")).rfc822Id));
+    expect((await check()).decision.shouldPause).toBe(counts);
   });
 
   it("without the answer the same two bounces pause (control)", async () => {
@@ -274,16 +308,27 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     expect((await check()).decision.detail).toMatchObject({ hardBounceCount: 2, answeredHardBounceCount: 0 });
   });
 
-  it("a prospect on a shared mailbox domain counts only from the exact address", async () => {
-    const a = await sendTo("Gmail Oy", "firma@gmail.com");
+  it.each<[string, string, string | null]>([
+    ["gmail.com", "gmail.com", "https://gmail.com/"],
+    ["an operator domain that also hosts the company's page", "welho.com", "https://www.welho.com/firma"],
+    ["a subdomain of an operator domain", "pp.inet.fi", "https://pp.inet.fi/firma"],
+    ["a domain that is not on the list, without a known website", "tuntematon.example", null],
+    ["a domain that is not on the list, with the website elsewhere", "tuntematon.example", "https://firma.example/"],
+    ["a website address that is not a URL", "tuntematon.example", "tuntematon.example"],
+  ])("only the exact address counts on %s", async (_name, domain, url) => {
+    const a = await sendTo("Firma Oy", `firma@${domain}`);
+    await db
+      .update(outreachProspects)
+      .set({ enrichment: url ? { website: { url } } : {} })
+      .where(eq(outreachProspects.id, a.prospectId));
     const b = await sendTo("Kuollut Oy", "info@kuollut.example");
     await receive(dsn(a.rfc822Id));
     await receive(dsn(b.rfc822Id));
-    await receive(reply(a.rfc822Id, { from: "joku.muu@gmail.com" }));
+    await receive(reply(a.rfc822Id, { from: `stranger@${domain}` }));
     expect((await check()).newlyPaused).toBe(true);
 
     await db.delete(outreachSenderPauses);
-    await receive(reply(a.rfc822Id, { from: "Firma@gmail.com", subject: `VS: ${SUBJECT}` }));
+    await receive(reply(a.rfc822Id, { from: `Firma@${domain}`, subject: `VS: ${SUBJECT}` }));
     expect((await check()).decision.shouldPause).toBe(false);
   });
 

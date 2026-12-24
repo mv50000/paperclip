@@ -299,16 +299,24 @@ threshold (2 bounces, 7 days) is unchanged, the bounce event and the
 suppression entry stay, and nothing resumes on its own: an answer that arrives
 while the identity is paused only changes the texts below.
 
+The rule therefore helps only when the answer arrives before the second
+counted bounce. It would NOT have prevented the pause of 23.12.2026: the false
+bounce was already the second of the week, and the answer came hours
+later. In that order the pause stays until a human resumes it, and the texts
+below tell the human that the recipient answered.
+
 The rule loosens a send gate, so the answer needs positive evidence.
 `inbound-classify.ts#isHumanThreadReply` checks it when the mail arrives, and
 the `reply` event then carries `payload.humanThreadReply: true`:
 
 - No automation sign on any raw header line (`hasAutomationSign`; a repeated
   header counts) and not a `multipart/report`.
-- The sender is the prospect's address, or an address on the same domain. On a
-  shared mailbox domain (gmail.com, elisanet.fi, …) only the exact address
-  counts.
-- That domain, or a subdomain of it, signed the mail with DKIM
+- The sender is the prospect's exact address. Another address on the same
+  domain counts only when the domain is known to be the company's own: the
+  stored website (`enrichment.website.url` or `source_url`) is on exactly that
+  domain, and the domain is not a known mailbox provider (`welho.com`,
+  `gmail.com`, …; `isCompanyOwnDomain`).
+- The domain of the prospect's address, or a subdomain of it, signed the mail with DKIM
   (`verifiedDkimDomain`). rk9-prod's Postfix never rejects on SPF or DKIM, and
   an agent key can read every Message-ID and subject, so a bare `From:` proves
   nothing. Only the first result of the topmost `Authentication-Results` header
@@ -323,7 +331,8 @@ the `reply` event then carries `payload.humanThreadReply: true`:
   and home-made failure notices use other subjects.
 
 In doubt the bounce counts, and a human still resumes the pause. This applies
-to a reply from another domain, with a rewritten subject, or without a DKIM
+to a reply from another domain, from a colleague when the company's website is
+not known, with a rewritten subject, or without a DKIM
 signature of the company's own domain (for example Microsoft 365 with only the
 default `onmicrosoft.com` key). It also applies when another domain signed the
 mail first, and to a domain with ä or ö (`header.d` has the `xn--` form). "Same thread" means the same message: `outreach_messages.in_reply_to` is empty on

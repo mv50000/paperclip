@@ -95,7 +95,9 @@ async function replyPayload(db: Db, thread: ThreadMatch, parsed: ParsedInboundMa
     const recipientEmail = prospect?.email ?? null;
     const approved = verifyApprovedContent(approvedContentHash, { subject, bodyText, bodyHtml, inReplyTo, recipientEmail });
     if (!approved.ok || approved.legacy) return {};
-    const human = isHumanThreadReply(parsed, { subject, recipientEmail });
+    const { website } = (prospect?.enrichment ?? {}) as { website?: { url?: unknown } | null };
+    const websiteUrls = [website?.url, prospect?.sourceUrl];
+    const human = isHumanThreadReply(parsed, { subject, recipientEmail, websiteUrls });
     return human ? { [OUTREACH_HUMAN_THREAD_REPLY_KEY]: true } : {};
   } catch (err) {
     logger.warn({ err, messageId: thread.messageId }, "outreach inbound: could not check whether the reply is the prospect's own");
