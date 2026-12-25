@@ -123,10 +123,22 @@ not a gate reason and never writes a message row — see `outreach-sender.md`.
 
 **Per-template link host (RK9-349, 26.9.2026).** `runQualityGate` takes the
 template `company`, and `allowedLinkHostSuffix` maps it to the one host its
-drafts may link to: `saatavilla` → `saatavilla.fi`, `rk9` → `rk9.fi`. Any
-template not listed (`alli-audit`, `ololla`) keeps the old default
-`saatavilla.fi`, so their behaviour did not change. "At most one link" and
-subdomain matching apply to every template.
+drafts may link to: `saatavilla` → `saatavilla.fi`. `rk9` (RK9-1181) and
+`ololla` (OLL-2048) map to `null`: no link at all, and a bare domain counts as
+a link. A template not listed (`alli-audit`) keeps the old default
+`saatavilla.fi`. "At most one link" and subdomain matching apply to the
+templates that may link.
+
+**No price in the first touch.** `rk9` and `ololla` drafts are rejected as
+`price_mentioned` when the subject or body names a euro amount. `ololla` has a
+stricter check of its own (OLL-2048): any mention of money counts, also inside a
+compound ("välityspalkkio", "kuukausimaksu"), as "free" ("ilmainen",
+"maksuton"), or without a digit ("viisi euroa", "kympin"). Its link check
+likewise rejects every address form, not only the known TLDs. A false hit only
+costs a new draft. The gate runs on AI drafts only: a hand-written or edited
+message is not gated, so the operator's approval stays the last check. The
+delivered mail also carries the unsubscribe and privacy links that the scheduler
+adds after the gate.
 
 ## Cost tracking
 
