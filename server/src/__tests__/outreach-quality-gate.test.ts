@@ -214,6 +214,64 @@ describe("outreach quality gate (RK9-196)", () => {
     expect(gate("Ei hintaa.", "Mökille 2 % malli")).toEqual({ ok: false, reason: "price_mentioned" });
   });
 
+  it("ololla (OLL-2048): rejects fees, spelled-out amounts and unusual address forms", () => {
+    const gate = (bodyText: string, subject?: string) =>
+      runQualityGate({ email: "info@acme.fi", bodyText, subject, suppressed: false, company: "ololla" });
+    for (const text of [
+      "Perimme pienen välityspalkkion varauksesta.",
+      "Myyntikomissio on pieni.",
+      "Varausprovisio on pieni.",
+      "Palvelumaksu on pieni.",
+      "Ota 2 pros. varauksesta.",
+      "Vain kaksi % varauksesta.",
+      "Viiden promillen osuus.",
+      "Viisi euroa varaukselta.",
+      "Se maksaa kympin kuussa.",
+      "Parikymppiä kuussa.",
+      "Satasen vuodessa.",
+      "Alkaen 10/kk.",
+      "20 senttiä yöltä.",
+      "Ei kuukausimaksua.",
+      "Käyttö on ilmaista.",
+      "Se on teille maksuton.",
+      "Kuukausi\u00admaksu puuttuu.",
+    ]) {
+      expect(gate(text), text).toEqual({ ok: false, reason: "price_mentioned" });
+      expect(gate("Ei muuta.", text), text).toEqual({ ok: false, reason: "price_mentioned" });
+    }
+    for (const text of [
+      "Katso ololla.travel",
+      "Katso ololla.ai",
+      "Katso bit.ly/abc",
+      "Katso t.me/ololla",
+      "Kirjoita mv@rk9.ai",
+      "Katso ftp://ololla.travel",
+      "Katso ololla(.)fi",
+      "Katso ololla piste fi",
+      "Katso ololla.\u200bfi",
+      "Varaus tehdään Booking.com-sivulla.",
+    ]) {
+      expect(gate(text), text).toEqual({ ok: false, reason: "disallowed_link" });
+    }
+  });
+
+  it("ololla (OLL-2048): ordinary observations pass", () => {
+    for (const bodyText of [
+      "Mökkinne varataan Bookingin ja Nettimökin kautta.",
+      "Saunan ja veneen saa varata puhelimella klo 9.30–16.",
+      "Rannassa on kaksi venettä. Vieras varaa ja maksaa verkossa.",
+      "Mökit ovat Hintalan kylässä.",
+    ]) {
+      expect(runQualityGate({ email: "info@acme.fi", bodyText, suppressed: false, company: "ololla" }), bodyText).toEqual({ ok: true });
+    }
+  });
+
+  it("the ololla wordings do not change the other templates", () => {
+    for (const company of ["saatavilla", "alli-audit", "rk9", undefined] as const) {
+      expect(runQualityGate({ email: "info@acme.fi", bodyText: "Ei kuukausimaksua. Käyttö on ilmaista.", suppressed: false, company })).toEqual({ ok: true });
+    }
+  });
+
   it("ololla (OLL-2048): the approved message passes", () => {
     const bodyText = [
       "Hei,",

@@ -38,9 +38,10 @@ tavoittele klikkausta, tapaamista eikä kauppaa.
    käyttäjäviestin otetta. Jos otteesta ei löydy selvää havaintoa, jätä virke
    pois.
 3. "Ololla on uusi suomalainen varauspalvelu mökeille. Vieras hakee saunan,
-   rannan tai veneen perusteella, varaa ja maksaa verkossa." Sen jälkeen yksi
-   virke siitä, mitä tämä muuttaisi juuri heillä, ja lopuksi "Yksinoikeutta
-   emme vaadi."
+   rannan tai veneen perusteella, varaa ja maksaa verkossa." Jos kirjoitit
+   havainnon, jatka yhdellä virkkeellä siitä, mitä tämä muuttaisi juuri
+   heillä. Ilman havaintoa jätä virke pois. Lopuksi "Yksinoikeutta emme
+   vaadi."
 4. "Haemme nyt ensimmäisiä kohteita. Kiinnostaisiko teitä olla mukana?"
 
 ## Säännöt (kaikki pakollisia)
@@ -49,9 +50,12 @@ tavoittele klikkausta, tapaamista eikä kauppaa.
   yrittäjälle.
 - Runko on enintään 75 sanaa. Loppurivit ja allekirjoitus eivät kuulu
   sanamäärään.
-- Ei hintaa, euromäärää, prosenttia, komissiota eikä kuukausimaksua.
+- Ei hintaa, euromäärää, prosenttia, komissiota eikä maksuja. Älä myöskään
+  sano, että palvelu on ilmainen tai että jotain maksua ei ole.
+- Ei prosentteja eikä hintoja havainnossakaan.
 - Ei linkkejä eikä verkko-osoitteita, ei myöskään vastaanottajan omaa
-  osoitetta.
+  osoitetta. Kirjoita palvelun nimi ilman päätettä: "Booking", "Nettimökki",
+  "Lomarengas".
 - Älä lupaa varausten määrää, näkyvyyttä, tuloja tai aikataulua.
 - Älä keksi havaintoa. Älä kehu äläkä moiti sivua. Älä sano, että nykyinen
   varaustapa on huono tai vanha.
@@ -64,7 +68,8 @@ tavoittele klikkausta, tapaamista eikä kauppaa.
 ## Otsikko
 
 2–4 sanaa, arkinen. Käytä yrityksen kohteen tai mökkien nimeä, jos se on
-käyttäjäviestin otteessa, muuten yrityksen nimeä. Ei myyntisanoja.
+käyttäjäviestin otteessa, muuten yrityksen nimeä. Jos nimessä on
+verkko-osoitteen pääte (".fi", ".com"), jätä pääte pois. Ei myyntisanoja.
 
 ## Pakolliset loppurivit
 

@@ -42,13 +42,53 @@ export function allowedLinkHostSuffix(company?: OutreachTemplateCompany): string
 const NO_PRICE_TEMPLATES: ReadonlySet<OutreachTemplateCompany> = new Set(["rk9", "ololla"]);
 
 /**
- * OLL-2048: ololla charges a commission, so a percentage is a price too
- * ("2 %", "2%", "2 prosentin komissio", "kaksi prosenttia", "komissio").
+ * OLL-2048: ololla's own, stricter price check, on top of EURO_AMOUNT_RE. The
+ * first touch says nothing about money, so words count as well as amounts:
+ * a commission or fee also inside a compound ("välityspalkkio",
+ * "varauskomissio", "kuukausimaksu"), "free" ("ilmainen", "maksuton"), a
+ * percentage in any form, and an amount without a digit or a currency sign
+ * ("viisi euroa", "kympin", "10/kk"). The template's own "maksaa verkossa" is
+ * allowed. A false hit only costs a new draft; a miss is caught by the operator.
  */
-const COMMISSION_RE = /\d\s*%|prosent\p{L}*|(?<!\p{L})(?:komissio|provisio)\p{L}*/iu;
+const OLOLLA_MONEY_RE = new RegExp(
+  [
+    "[%‰€]",
+    "prosent",
+    "(?<!\\p{L})pros(?!\\p{L})",
+    "promil",
+    "komissio",
+    "provisio",
+    "palkkio",
+    "maksu",
+    "veloit",
+    "(?<!\\p{L})kulu(?:t|ja|itta)(?!\\p{L})",
+    "ilmai[sn]",
+    "hinta(?!la)|hinna|hinno|hintoj",
+    "(?<!\\p{L})euro(?!op)|(?<!\\p{L})eur(?!\\p{L})",
+    "(?<!\\p{L})sent(?:ti|in|it|te)",
+    "kymp(?:pi|pe|in|it)",
+    "(?<!\\p{L})(?:pari)?satas",
+    "\\d\\s*/\\s*(?:kk|kuukausi|vko|viikko|vrk|yö|vuosi|v)(?!\\p{L})",
+  ].join("|"),
+  "iu",
+);
 
-export function containsCommission(text: string): boolean {
-  return COMMISSION_RE.test(text);
+export function mentionsMoney(text: string): boolean {
+  return OLOLLA_MONEY_RE.test(text);
+}
+
+/**
+ * OLL-2048: any address form, not only the TLDs in BARE_DOMAIN_RE: a letter
+ * right after a dot ("ololla.travel", "bit.ly/x", "Booking.com-sivulla"), "@",
+ * "://" and a masked dot ("ololla(.)fi", "ololla piste fi"). A lost space
+ * after a full stop is a hit too, and that draft needs a rewrite anyway.
+ */
+const OLOLLA_ADDRESS_RE = /[\p{L}\d-]\.\p{L}{2,}|@|:\/\/|[([]\s*(?:\.|piste|dot)\s*[)\]]|\spiste\s+(?:fi|com|net|eu)(?!\p{L})/iu;
+/** Zero-width and soft-hyphen characters, which would hide an address or a word from the checks. */
+const INVISIBLE_RE = /[\u00ad\u200b-\u200f\u2060\ufeff]/g;
+
+export function containsAnyAddress(text: string): boolean {
+  return OLOLLA_ADDRESS_RE.test(text);
 }
 
 // A euro amount in any common Finnish form: "1 490 €", "39 €/kk", "39 e/kk",
@@ -151,7 +191,7 @@ export interface QualityGateInput {
 /**
  * Runs the AC-mandated checks in order: missing address, placeholder text,
  * disallowed link (RK9-223), private/free e-mail domain, global suppression, word count, and for
- * the rk9 and ololla templates a euro amount (RK9-1181), for ololla also a commission (OLL-2048). The first
+ * the rk9 and ololla templates a euro amount (RK9-1181), for ololla also any mention of money (OLL-2048). The first
  * failure wins — callers store it verbatim as the message's `reject_reason`
  * so prompt iteration has a concrete signal (RK9-196 AC).
  */
@@ -160,16 +200,19 @@ export function runQualityGate(input: QualityGateInput): QualityGateVerdict {
   if (containsPlaceholderText(input.bodyText)) return { ok: false, reason: "placeholder_text" };
   const noPrice = !!input.company && NO_PRICE_TEMPLATES.has(input.company);
   // RK9-1181: for a no-price template the subject is checked too, and a bare domain counts as a link.
-  const linkText = noPrice && input.subject ? `${input.subject}\n${input.bodyText}` : input.bodyText;
+  const rawText = noPrice && input.subject ? `${input.subject}\n${input.bodyText}` : input.bodyText;
+  const isOlolla = input.company === "ololla";
+  const linkText = isOlolla ? rawText.normalize("NFKC").replace(INVISIBLE_RE, "") : rawText;
   const linkHost = allowedLinkHostSuffix(input.company);
   if (hasDisallowedLink(linkText, linkHost)) return { ok: false, reason: "disallowed_link" };
   if (linkHost === null && containsBareDomain(linkText)) return { ok: false, reason: "disallowed_link" };
+  if (isOlolla && containsAnyAddress(linkText)) return { ok: false, reason: "disallowed_link" };
   if (isPrivateEmailDomain(input.email)) return { ok: false, reason: "private_email_domain" };
   if (input.suppressed) return { ok: false, reason: "suppressed" };
   if (countWords(input.bodyText) > OUTREACH_DRAFT_MAX_WORDS) return { ok: false, reason: "too_long" };
   if (noPrice && containsEuroAmount(linkText)) {
     return { ok: false, reason: "price_mentioned" };
   }
-  if (input.company === "ololla" && containsCommission(linkText)) return { ok: false, reason: "price_mentioned" };
+  if (isOlolla && mentionsMoney(linkText)) return { ok: false, reason: "price_mentioned" };
   return { ok: true };
 }
