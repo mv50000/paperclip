@@ -235,6 +235,21 @@ describe("outreach quality gate (RK9-196)", () => {
       "Käyttö on ilmaista.",
       "Se on teille maksuton.",
       "Kuukausi\u00admaksu puuttuu.",
+      "Se maksaa 19 kuussa.",
+      "Se maksaa satanen vuodessa.",
+      "Vain 20 snt.",
+      "Vain 2 pct.",
+      "Vain $20.",
+      "Maksatte vain toteutuneista varauksista.",
+      "Se maksaa vain, kun varaus syntyy.",
+      "Otamme pienen osuuden varauksesta.",
+      "Laskutamme vain varauksista.",
+      "Ette maksa mitään.",
+      "Ei maksa mitään.",
+      "Kokeilu ei maksa.",
+      "Ei kustannuksia teille.",
+      "Ei aloituskuluja.",
+      "Kulumme ovat pienet.",
     ]) {
       expect(gate(text), text).toEqual({ ok: false, reason: "price_mentioned" });
       expect(gate("Ei muuta.", text), text).toEqual({ ok: false, reason: "price_mentioned" });
@@ -261,6 +276,9 @@ describe("outreach quality gate (RK9-196)", () => {
       "Saunan ja veneen saa varata puhelimella klo 9.30–16.",
       "Rannassa on kaksi venettä. Vieras varaa ja maksaa verkossa.",
       "Mökit ovat Hintalan kylässä.",
+      "Pihapiirin vanhinta mökkiä vuokrataan ympäri vuoden.",
+      "Vieras näkisi vapaat päivät ja maksaisi saman tien.",
+      "Rantaan on sata metriä.",
     ]) {
       expect(runQualityGate({ email: "info@acme.fi", bodyText, suppressed: false, company: "ololla" }), bodyText).toEqual({ ok: true });
     }

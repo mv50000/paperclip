@@ -52,7 +52,10 @@ tavoittele klikkausta, tapaamista eikä kauppaa.
   sanamäärään.
 - Ei hintaa, euromäärää, prosenttia, komissiota eikä maksuja. Älä myöskään
   sano, että palvelu on ilmainen tai että jotain maksua ei ole.
-- Ei prosentteja eikä hintoja havainnossakaan.
+- Ei prosentteja, hintoja eikä sanoja "ilmainen" tai "maksullinen"
+  havainnossakaan.
+- Kun kerrot vieraan maksamisesta, käytä verbiä ("vieras maksaa verkossa"),
+  älä sanaa "maksu".
 - Ei linkkejä eikä verkko-osoitteita, ei myöskään vastaanottajan omaa
   osoitetta. Kirjoita palvelun nimi ilman päätettä: "Booking", "Nettimökki",
   "Lomarengas".
