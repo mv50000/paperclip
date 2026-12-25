@@ -123,10 +123,16 @@ not a gate reason and never writes a message row — see `outreach-sender.md`.
 
 **Per-template link host (RK9-349, 26.9.2026).** `runQualityGate` takes the
 template `company`, and `allowedLinkHostSuffix` maps it to the one host its
-drafts may link to: `saatavilla` → `saatavilla.fi`, `rk9` → `rk9.fi`. Any
-template not listed (`alli-audit`, `ololla`) keeps the old default
-`saatavilla.fi`, so their behaviour did not change. "At most one link" and
-subdomain matching apply to every template.
+drafts may link to: `saatavilla` → `saatavilla.fi`. `rk9` (RK9-1181) and
+`ololla` (OLL-2048) map to `null`: no link at all, and a bare domain counts as
+a link. A template not listed (`alli-audit`) keeps the old default
+`saatavilla.fi`. "At most one link" and subdomain matching apply to the
+templates that may link.
+
+**No price in the first touch.** `rk9` and `ololla` drafts are rejected as
+`price_mentioned` when the subject or body names a euro amount. For `ololla` a
+percentage or the words "komissio" and "provisio" count too, because its price
+is a commission (OLL-2048).
 
 ## Cost tracking
 

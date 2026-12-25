@@ -295,6 +295,30 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     for (const v of [null, undefined, "", "PHP"]) expect(isEndOfLifePhp(v)).toBe(false);
   });
 
+  it("ololla (OLL-2048): forbids links and prices and carries no Saatavilla lines", () => {
+    const msg = buildDraftUserMessage({
+      company: "ololla",
+      orgName: "Korvenkehto Lomamökit Oy",
+      observation: "Hirsimökkejä Pieni-Myhin rannalla.",
+      providers: ["timma"],
+      demoUrl: "https://saatavilla.fi",
+    });
+    expect(msg).toContain("Yrityksen nimi: Korvenkehto Lomamökit Oy");
+    expect(msg).toContain("Hirsimökkejä Pieni-Myhin rannalla.");
+    expect(msg).toContain(RK9_NO_LINK_LINE);
+    expect(msg).toContain(RK9_NO_PRICE_LINE);
+    for (const text of ["saatavilla", "Timma", "ajanvaraus", "VAIHTOVIESTI", "ALOITUSVIESTI"]) expect(msg).not.toContain(text);
+    expect(buildDraftUserMessage({ company: "ololla", orgName: "Acme Oy", observation: null })).toContain("jätä havaintovirke pois");
+  });
+
+  it("ololla (OLL-2048): the template promises neither price sync nor a price", () => {
+    const template = loadTemplate("ololla");
+    const prompt = template.slice(template.indexOf("# Rooli"));
+    expect(prompt).toContain("RK9 AI Oy (Ololla) · Y-tunnus 3612536-6 · Forssa");
+    expect(prompt).toContain('vastaa "ei kiitos"');
+    expect(prompt).not.toMatch(/hinnat pysyvät|\d\s*(?:€|%)|https?:/);
+  });
+
   it("saatavilla user message is unchanged by the rk9 branch", () => {
     const facts = { orgName: "Acme Oy", observation: "x", providers: ["timma"], demoUrl: "https://pt-demo.saatavilla.fi" };
     const expected = [

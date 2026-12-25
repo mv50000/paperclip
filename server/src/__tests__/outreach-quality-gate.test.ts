@@ -64,7 +64,8 @@ describe("outreach quality gate (RK9-196)", () => {
     // RK9-1181: an rk9 first touch carries no link at all
     expect(allowedLinkHostSuffix("rk9")).toBeNull();
     expect(allowedLinkHostSuffix("saatavilla")).toBe("saatavilla.fi");
-    expect(allowedLinkHostSuffix("ololla")).toBe("saatavilla.fi");
+    // OLL-2048: an ololla first touch carries no link either
+    expect(allowedLinkHostSuffix("ololla")).toBeNull();
     expect(allowedLinkHostSuffix("alli-audit")).toBe("saatavilla.fi");
     expect(allowedLinkHostSuffix(undefined)).toBe("saatavilla.fi");
   });
@@ -178,17 +179,64 @@ describe("outreach quality gate (RK9-196)", () => {
     expect(runQualityGate({ email: "info@acme.fi", bodyText: "Katso saatavilla.fi", subject: "acme.fi", suppressed: false, company: "saatavilla" })).toEqual({ ok: true });
   });
 
-  it("the price check applies to rk9 only; saatavilla may name its price", () => {
-    for (const company of ["saatavilla", "ololla", "alli-audit", undefined] as const) {
+  it("the price check applies to rk9 and ololla only; saatavilla may name its price", () => {
+    for (const company of ["saatavilla", "alli-audit", undefined] as const) {
       expect(runQualityGate({ email: "info@acme.fi", bodyText: "Pro 19 €/kk.", suppressed: false, company })).toEqual({ ok: true });
     }
   });
 
   it("saatavilla gate is unchanged when the template is passed explicitly", () => {
-    for (const company of ["saatavilla", "ololla", "alli-audit"] as const) {
+    for (const company of ["saatavilla", "alli-audit"] as const) {
       const gate = (bodyText: string) => runQualityGate({ email: "info@acme.fi", bodyText, suppressed: false, company });
       expect(gate("Katso https://jooga-demo.saatavilla.fi")).toEqual({ ok: true });
       expect(gate("Katso https://rk9.fi/selitys")).toEqual({ ok: false, reason: "disallowed_link" });
+    }
+  });
+
+  it("ololla (OLL-2048): rejects every link and price, in the subject too", () => {
+    const gate = (bodyText: string, subject?: string) =>
+      runQualityGate({ email: "info@acme.fi", bodyText, subject, suppressed: false, company: "ololla" });
+    for (const body of ["Katso https://ololla.fi", "Katso https://saatavilla.fi", "Katso www.ololla.fi", "Katso ololla.fi", "Sivullanne acme.fi"]) {
+      expect(gate(body)).toEqual({ ok: false, reason: "disallowed_link" });
+    }
+    for (const body of [
+      "Kuukausimaksu on 0 €.",
+      "Maksatte 0 e/kk.",
+      "Vain 2 % varauksesta.",
+      "Vain 2% varauksesta.",
+      "Kahden prosentin osuus varauksesta.",
+      "Pieni komissio varauksesta.",
+      "Provisiota ei peritä.",
+    ]) {
+      expect(gate(body)).toEqual({ ok: false, reason: "price_mentioned" });
+    }
+    expect(gate("Ei linkkiä.", "ololla.fi ja mökkinne")).toEqual({ ok: false, reason: "disallowed_link" });
+    expect(gate("Ei hintaa.", "Mökille 2 % malli")).toEqual({ ok: false, reason: "price_mentioned" });
+  });
+
+  it("ololla (OLL-2048): the approved message passes", () => {
+    const bodyText = [
+      "Hei,",
+      "",
+      "etusivullanne hirsimökeistä kysytään sähköpostilla tai puhelimella.",
+      "",
+      "Ololla on uusi suomalainen varauspalvelu mökeille. Vieras hakee saunan, rannan tai veneen perusteella, varaa ja maksaa verkossa. Yksinoikeutta emme vaadi.",
+      "",
+      "Haemme nyt ensimmäisiä kohteita. Kiinnostaisiko teitä olla mukana?",
+      "",
+      'Jos ei kiinnosta, vastaa "ei kiitos", niin en kirjoita uudestaan.',
+      "",
+      "Mikko-Ville Lahti",
+      "RK9 AI Oy (Ololla) · Y-tunnus 3612536-6 · Forssa",
+    ].join("\n");
+    expect(
+      runQualityGate({ email: "info@acme.fi", bodyText, subject: "Korvenkehdon hirsimökit", suppressed: false, company: "ololla" }),
+    ).toEqual({ ok: true });
+  });
+
+  it("the commission check applies to ololla only", () => {
+    for (const company of ["saatavilla", "alli-audit", "rk9", undefined] as const) {
+      expect(runQualityGate({ email: "info@acme.fi", bodyText: "Noin 30 % sivuista.", suppressed: false, company })).toEqual({ ok: true });
     }
   });
 

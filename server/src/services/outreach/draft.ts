@@ -169,6 +169,7 @@ export const RK9_NO_PRICE_LINE = "Älä mainitse hintaa, euromäärää tai kuuk
  */
 export function buildDraftUserMessage(facts: DraftProspectFacts): string {
   if (facts.company === "rk9") return buildRk9UserMessage(facts);
+  if (facts.company === "ololla") return buildOlollaUserMessage(facts);
   const observationLine = facts.observation
     ? `Ote heidän verkkosivultaan (käytä siitä VAIN tarkistettavaa faktaa, älä kerro sivua uudelleen): "${facts.observation}"`
     : "Ei tietoa verkkosivusta — älä keksi havaintoa, pidäydy yleisessä arvolupauksessa.";
@@ -183,6 +184,26 @@ export function buildDraftUserMessage(facts: DraftProspectFacts): string {
     providerLine,
     observationLine,
     demoLine,
+    "",
+    "Vastaa TÄSMÄLLEEN tässä muodossa, ei muuta tekstiä ennen tai jälkeen:",
+    "SUBJECT: <otsikko>",
+    "BODY:",
+    "<viestin runko>",
+  ].join("\n");
+}
+
+/**
+ * OLL-2048: the ololla user turn. No booking-system or demo-link lines: those
+ * are Saatavilla's, and an ololla first touch carries no link and no price.
+ */
+function buildOlollaUserMessage(facts: DraftProspectFacts): string {
+  return [
+    `Yrityksen nimi: ${facts.orgName}`,
+    facts.observation
+      ? `Ote heidän verkkosivultaan (havainto tulee VAIN tästä, älä kerro sivua uudelleen): "${facts.observation}"`
+      : "Ei tietoa verkkosivusta. Älä keksi havaintoa, vaan jätä havaintovirke pois.",
+    RK9_NO_LINK_LINE,
+    RK9_NO_PRICE_LINE,
     "",
     "Vastaa TÄSMÄLLEEN tässä muodossa, ei muuta tekstiä ennen tai jälkeen:",
     "SUBJECT: <otsikko>",
@@ -498,6 +519,7 @@ export async function draftMessageForProspect(
           auditFindings,
         })
       : buildDraftUserMessage({
+          company,
           orgName: prospect.orgName,
           observation: enrichment?.website?.snippet ?? null,
           providers: parseProviders(enrichment?.providers),

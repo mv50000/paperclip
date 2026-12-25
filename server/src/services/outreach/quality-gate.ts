@@ -23,12 +23,14 @@ export type QualityGateReason =
 // a subdomain (segment demo tenants). Anything else (a hallucinated URL, a
 // competitor page, a bare "www.") is rejected verbatim as `disallowed_link`.
 // RK9-349: the allowed host is per template (rk9 -> rk9.fi); templates not
-// listed keep the original default so alli-audit / ololla are unchanged.
+// listed keep the original default so alli-audit is unchanged.
 // RK9-1181: `null` means no link at all — an rk9 first touch carries none.
+// OLL-2048: the same holds for ololla.
 export const OUTREACH_ALLOWED_LINK_HOST_SUFFIX = "saatavilla.fi";
 const ALLOWED_LINK_HOST_SUFFIX_BY_TEMPLATE: Partial<Record<OutreachTemplateCompany, string | null>> = {
   saatavilla: "saatavilla.fi",
   rk9: null,
+  ololla: null,
 };
 
 export function allowedLinkHostSuffix(company?: OutreachTemplateCompany): string | null {
@@ -36,8 +38,18 @@ export function allowedLinkHostSuffix(company?: OutreachTemplateCompany): string
   return OUTREACH_ALLOWED_LINK_HOST_SUFFIX;
 }
 
-/** RK9-1181: templates whose first touch must not name a price (rk9 template v3). */
-const NO_PRICE_TEMPLATES: ReadonlySet<OutreachTemplateCompany> = new Set(["rk9"]);
+/** Templates whose first touch must not name a price: rk9 v3 (RK9-1181) and ololla (OLL-2048). */
+const NO_PRICE_TEMPLATES: ReadonlySet<OutreachTemplateCompany> = new Set(["rk9", "ololla"]);
+
+/**
+ * OLL-2048: ololla charges a commission, so a percentage is a price too
+ * ("2 %", "2%", "2 prosentin komissio", "kaksi prosenttia", "komissio").
+ */
+const COMMISSION_RE = /\d\s*%|prosent\p{L}*|(?<!\p{L})(?:komissio|provisio)\p{L}*/iu;
+
+export function containsCommission(text: string): boolean {
+  return COMMISSION_RE.test(text);
+}
 
 // A euro amount in any common Finnish form: "1 490 €", "39 €/kk", "39 e/kk",
 // "€99", "EUR 1490", "1490e", "1490 euroa", "990 eurosta", "1500-euroinen",
@@ -132,14 +144,14 @@ export interface QualityGateInput {
   suppressed: boolean;
   /** RK9-349: the template that drafted the body; picks the allowed link host (default saatavilla.fi). */
   company?: OutreachTemplateCompany;
-  /** RK9-1181: the subject; for rk9 it is checked for links and prices like the body. */
+  /** RK9-1181: the subject; for rk9 and ololla it is checked for links and prices like the body. */
   subject?: string;
 }
 
 /**
  * Runs the AC-mandated checks in order: missing address, placeholder text,
  * disallowed link (RK9-223), private/free e-mail domain, global suppression, word count, and for
- * the rk9 template a euro amount (RK9-1181). The first
+ * the rk9 and ololla templates a euro amount (RK9-1181), for ololla also a commission (OLL-2048). The first
  * failure wins — callers store it verbatim as the message's `reject_reason`
  * so prompt iteration has a concrete signal (RK9-196 AC).
  */
@@ -147,7 +159,7 @@ export function runQualityGate(input: QualityGateInput): QualityGateVerdict {
   if (!input.email) return { ok: false, reason: "missing_email" };
   if (containsPlaceholderText(input.bodyText)) return { ok: false, reason: "placeholder_text" };
   const noPrice = !!input.company && NO_PRICE_TEMPLATES.has(input.company);
-  // RK9-1181: for rk9 the subject is checked too, and a bare domain counts as a link.
+  // RK9-1181: for a no-price template the subject is checked too, and a bare domain counts as a link.
   const linkText = noPrice && input.subject ? `${input.subject}\n${input.bodyText}` : input.bodyText;
   const linkHost = allowedLinkHostSuffix(input.company);
   if (hasDisallowedLink(linkText, linkHost)) return { ok: false, reason: "disallowed_link" };
@@ -158,5 +170,6 @@ export function runQualityGate(input: QualityGateInput): QualityGateVerdict {
   if (noPrice && containsEuroAmount(linkText)) {
     return { ok: false, reason: "price_mentioned" };
   }
+  if (input.company === "ololla" && containsCommission(linkText)) return { ok: false, reason: "price_mentioned" };
   return { ok: true };
 }
