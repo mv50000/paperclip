@@ -3,7 +3,9 @@
 
 const REDACTED_VALUE = "***REDACTED***";
 const MAX_LISTED_PATHS = 5;
-const LONG_COMMAND_LENGTH = 600;
+// A field scrolls after about 17 lines; a phone fits about 27 characters on one.
+const LONG_COMMAND_LENGTH = 300;
+const LONG_COMMAND_LINES = 12;
 const COMMAND_KEYS = new Set(["command", "args", "extraArgs", "cwd", "url", "method"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -20,6 +22,11 @@ function visibleText(value: unknown): string {
     /[\p{C}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800]|(?! )\p{Zs}/gu,
     (char) => `\\u{${char.codePointAt(0)!.toString(16)}}`,
   );
+}
+
+/** The same escapes for a name that is shown without quotes. */
+export function visibleName(value: string): string {
+  return visibleText(value).slice(1, -1);
 }
 
 /** Paths of values that the server replaced with the redaction marker. */
@@ -48,7 +55,8 @@ function CommandRow({ label, lines }: { label: string; lines: string[] }) {
     <div className="flex items-start gap-2">
       <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs pt-0.5">{label}</span>
       <pre className="min-w-0 flex-1 max-h-72 overflow-auto rounded-md bg-muted px-2 py-1 font-mono text-xs text-foreground whitespace-pre-wrap break-all">
-        {lines.join("\n")}
+        {/* bdo: right-to-left letters must not reorder the text around them */}
+        <bdo dir="ltr">{lines.join("\n")}</bdo>
       </pre>
     </div>
   );
@@ -83,13 +91,14 @@ export function HireAdapterCommand({ payload }: { payload: Record<string, unknow
   }
 
   const length = rows.reduce((sum, row) => sum + row.lines.join("\n").length, 0);
+  const lineCount = rows.reduce((sum, row) => sum + row.lines.length, 0);
   const envNames = isRecord(config.env) ? Object.keys(config.env) : [];
   const otherKeys = Object.keys(config)
     .filter((key) => !COMMAND_KEYS.has(key))
     .map((key) =>
       key === "env" && envNames.length > 0
-        ? `env (${envNames.map((name) => visibleText(name).slice(1, -1)).join(", ")})`
-        : visibleText(key).slice(1, -1),
+        ? `env (${envNames.map((name) => visibleName(name)).join(", ")})`
+        : visibleName(key),
     );
   const redacted = redactedPayloadPaths(payload);
 
@@ -98,9 +107,9 @@ export function HireAdapterCommand({ payload }: { payload: Record<string, unknow
       {rows.map((row) => (
         <CommandRow key={row.label} label={row.label} lines={row.lines} />
       ))}
-      {length > LONG_COMMAND_LENGTH && (
+      {(length > LONG_COMMAND_LENGTH || lineCount > LONG_COMMAND_LINES) && (
         <p className="text-xs text-foreground" data-testid="hire-long-command">
-          The command and its settings are {length} characters long. Scroll to the end of each field before you approve.
+          The command and its settings have {lineCount} lines and {length} characters. Scroll to the end of each field before you approve.
         </p>
       )}
       {otherKeys.length > 0 && (
@@ -120,7 +129,7 @@ export function HireAdapterCommand({ payload }: { payload: Record<string, unknow
             {redacted.length === 1 ? "1 value is hidden" : `${redacted.length} values are hidden`}
           </p>
           <p className="mt-1 wrap-anywhere">
-            {redacted.slice(0, MAX_LISTED_PATHS).map((path) => visibleText(path).slice(1, -1)).join(", ")}
+            {redacted.slice(0, MAX_LISTED_PATHS).map((path) => visibleName(path)).join(", ")}
             {redacted.length > MAX_LISTED_PATHS ? ` and ${redacted.length - MAX_LISTED_PATHS} more` : ""}.
             {" "}Ask the requester what these fields contain before you approve.
           </p>

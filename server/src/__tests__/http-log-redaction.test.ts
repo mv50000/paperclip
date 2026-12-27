@@ -13,18 +13,23 @@ import { createHttpLogger } from "../middleware/logger.js";
 
 describe("HTTP logger redaction", () => {
   // RK9 Custom (RK9-1297)
-  it.each([422, 500])("keeps a refused hire's command arguments out of %i logs", async (status) => {
+  it.each([
+    ["a refusal", (_text: string) => new HttpError(422, "refused")],
+    ["a server HttpError", (text: string) => new HttpError(500, text, { params: text })],
+    ["a failed query", (text: string) => new Error(`Failed query: insert into "approvals"\nparams: ${text}`)],
+  ])("keeps a hire's command arguments out of the log after %s", async (_name, createError) => {
     const chunks: string[] = [];
     const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
     const app = express();
     app.use(express.json());
     app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
-    app.use((_req, _res, next) => next(new HttpError(status, "refused")));
+    app.use((req, _res, next) => next(createError(JSON.stringify(req.body))));
     app.use(errorHandler);
-    await request(app).post("/api/companies/c1/approvals").send({
-      payload: { adapterConfig: { args: ["--header", "Authorization: Bearer args-canary"] } },
-    });
-    expect(chunks.join("")).toContain('"reqBody":"[REDACTED]"');
+    for (const path of ["companies/c1/approvals", "approvals/a1/resubmit", "companies/c1/agent-hires"]) {
+      await request(app).post(`/api/${path}`).send({ payload: { adapterConfig: { args: ["-p", "args-canary"] } } });
+    }
+    expect(chunks).toHaveLength(3);
+    for (const line of chunks) expect(line).toContain('"reqBody":"[REDACTED]"');
     expect(chunks.join("")).not.toContain("args-canary");
   });
   it.each([200, 400, 500])("keeps Slack setup credentials and provider echoes out of %i logs", async status => {

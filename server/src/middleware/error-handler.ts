@@ -8,7 +8,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { captureException } from "../sentry.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
 import { logger } from "./logger.js";
-import { isSecretSensitiveHttpRequest } from "./http-log-policy.js";
+import { hidesHttpErrorText, isSecretSensitiveHttpRequest } from "./http-log-policy.js";
 import {
   collectSensitiveStringValues,
   redactSensitiveValueOccurrences,
@@ -67,7 +67,7 @@ function attachErrorContext(
 }
 
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
-  if (!isSecretSensitiveHttpRequest(req.method, req.originalUrl)) return error;
+  if (!hidesHttpErrorText(req.method, req.originalUrl)) return error;
   const sanitized = new Error("Secret-sensitive request failed");
   // Both `name` and `message` are attacker/provider-controlled properties on
   // JavaScript errors. Do not preserve either on a credential-bearing route.
@@ -169,7 +169,7 @@ export function errorHandler(
       attachErrorContext(
         req,
         res,
-        isSecretSensitiveHttpRequest(req.method, req.originalUrl)
+        hidesHttpErrorText(req.method, req.originalUrl)
           ? { message: reportableError.message, name: reportableError.name }
           : {
               message: err.message,
@@ -270,7 +270,7 @@ export function errorHandler(
   attachErrorContext(
     req,
     res,
-    isSecretSensitiveHttpRequest(req.method, req.originalUrl)
+    hidesHttpErrorText(req.method, req.originalUrl)
       ? { message: reportableError.message, name: reportableError.name }
       : err instanceof Error
         ? { message: err.message, stack: err.stack, name: err.name }

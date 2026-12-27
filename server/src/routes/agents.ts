@@ -4241,11 +4241,14 @@ export function agentRoutes(
     const companyId = req.params.companyId as string;
     await assertCanCreateAgentsForCompany(req, companyId);
     // RK9 Custom (RK9-1297): these fields become the hire approval's payload.
-    // Refuse them before the pending agent is created.
+    // Refuse them before the pending agent is created. The snapshot repeats two
+    // of them, so that an accepted payload also passes a later resubmit.
+    const { adapterConfig: hireConfig, runtimeConfig: hireRuntime, metadata: hireMetadata } = req.body;
     const payloadViolation = approvalPayloadLimitViolation({
-      adapterConfig: req.body.adapterConfig,
-      runtimeConfig: req.body.runtimeConfig,
-      metadata: req.body.metadata,
+      adapterConfig: hireConfig,
+      runtimeConfig: hireRuntime,
+      metadata: hireMetadata,
+      requestedConfigurationSnapshot: { adapterConfig: hireConfig, runtimeConfig: hireRuntime },
     });
     if (payloadViolation) throw unprocessable(payloadViolation, { code: "hire_payload_limit_exceeded" });
     const sourceIssueIds = parseSourceIssueIds(req.body);

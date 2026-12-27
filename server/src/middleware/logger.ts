@@ -3,9 +3,9 @@ import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
 import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
 import {
+  hidesHttpErrorText,
   isApprovalPayloadHttpRequest,
   isPrivateWebhookHttpRequest,
-  isSecretSensitiveHttpRequest,
   isPrivateAgentCommentaryHttpRequest,
   shouldSilenceHttpSuccessLog,
 } from "./http-log-policy.js";
@@ -142,7 +142,7 @@ export function createHttpLogger(baseLogger: Logger) {
     },
     customErrorMessage(req, res, err) {
       if (
-        isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
+        hidesHttpErrorText(req.method, requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -187,7 +187,7 @@ export function createHttpLogger(baseLogger: Logger) {
         const redactBody = (body: unknown) =>
           isApprovalPayloadHttpRequest(requestClassificationUrl(req)) ? "[REDACTED]" : redactSensitive(body);
         if (ctx) {
-          const secretSensitiveRoute = isSecretSensitiveHttpRequest(
+          const secretSensitiveRoute = hidesHttpErrorText(
             req.method,
             requestClassificationUrl(req),
           );

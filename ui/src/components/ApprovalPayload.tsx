@@ -1,5 +1,5 @@
 import { UserPlus, Lightbulb, ShieldAlert, ShieldCheck, Mail, Mic } from "lucide-react";
-import { HireAdapterCommand } from "./HireAdapterCommand";
+import { HireAdapterCommand, visibleName } from "./HireAdapterCommand";
 import { MarkdownBody } from "./MarkdownBody";
 import { formatCents } from "../lib/utils";
 
@@ -119,7 +119,7 @@ export function HireAgentPayload({ payload }: { payload: Record<string, unknown>
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs">Adapter</span>
         <span className="font-mono text-xs bg-muted px-1.5 py-0.5 rounded">
-          {String(payload.adapterType ?? "process")}
+          {visibleName(String(payload.adapterType ?? "process"))}
         </span>
       </div>
       <HireAdapterCommand payload={payload} />

@@ -1,4 +1,6 @@
+import { Writable } from "node:stream";
 import express from "express";
+import pino from "pino";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -9,6 +11,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
+import { createHttpLogger } from "../middleware/logger.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { approvalService } from "../services/approvals.ts";
 
@@ -314,6 +317,21 @@ describeEmbeddedPostgres("hire approval view matches the applied adapterConfig",
     const approved = await request(app).post(`/api/approvals/${deep!.id}/approve`).send({});
     expect(approved.status).toBe(422);
     expect(await hiredAgents(companyId)).toHaveLength(0);
+  });
+
+  it("keeps the payload out of the log when the approval insert fails", async () => {
+    const companyId = await seedCompany();
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express().use(createHttpLogger(pino({}, stream))).use(createApp(companyId));
+    const created = await request(app).post(`/api/companies/${companyId}/approvals`).send({
+      type: "hire_agent",
+      requestedByAgentId: randomUUID(),
+      payload: { name: "H", adapterType: "process", adapterConfig: { command: "a", args: ["-p", "args-canary"] } },
+    });
+    expect(created.status).toBe(500);
+    expect(chunks.join("")).toContain("request failed");
+    expect(chunks.join("")).not.toContain("args-canary");
   });
 
   it.each([

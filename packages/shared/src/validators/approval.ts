@@ -8,18 +8,26 @@ import { multilineTextSchema } from "./text.js";
 export const APPROVAL_PAYLOAD_MAX_DEPTH = 32;
 export const APPROVAL_PAYLOAD_MAX_LENGTH = 256 * 1024;
 
+// Postgres jsonb refuses NUL and lone surrogates. Without this check the write
+// fails with a server error that repeats the payload.
+const UNSTORABLE_TEXT = /\u0000|\p{Surrogate}/u;
+
 /** The reason an approval payload is refused, or null. Never recurses: the
  * payload may be nested deeper than the call stack allows. */
 export function approvalPayloadLimitViolation(payload: unknown): string | null {
   const pending: Array<{ value: unknown; depth: number }> = [{ value: payload, depth: 1 }];
   for (let next = pending.pop(); next; next = pending.pop()) {
     const { value, depth } = next;
+    if (typeof value === "string" && UNSTORABLE_TEXT.test(value)) {
+      return "Payload contains characters that cannot be stored";
+    }
     if (typeof value !== "object" || value === null) continue;
     if (depth > APPROVAL_PAYLOAD_MAX_DEPTH) {
       return `Payload is nested deeper than ${APPROVAL_PAYLOAD_MAX_DEPTH} levels`;
     }
     for (const [key, child] of Object.entries(value)) {
       if (key === "__proto__") return "Payload cannot contain a __proto__ key";
+      if (UNSTORABLE_TEXT.test(key)) return "Payload contains characters that cannot be stored";
       pending.push({ value: child, depth: depth + 1 });
     }
   }

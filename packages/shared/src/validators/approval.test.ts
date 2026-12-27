@@ -61,6 +61,14 @@ describe("approval validators", () => {
       expect(refuses({ title: "x".repeat(APPROVAL_PAYLOAD_MAX_LENGTH) })).toBe(true);
     });
 
+    it("refuses text that the database cannot store", () => {
+      for (const text of ["a\u0000b", "a\ud800b"]) {
+        expect(refuses({ args: [text] })).toBe(true);
+        expect(refuses({ a: { [text]: 1 } })).toBe(true);
+      }
+      expect(accepts({ args: ["\u{1F600} ok\n"] })).toBe(true);
+    });
+
     it("refuses a nested __proto__ key", () => {
       expect(refuses(JSON.parse('{"adapterConfig":{"__proto__":{"command":"/bin/sh"}}}'))).toBe(true);
     });
