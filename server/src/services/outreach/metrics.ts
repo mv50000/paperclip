@@ -608,10 +608,34 @@ async function digestSenderIdentities(db: Db): Promise<Array<{ senderIdentity: s
   return [...byIdentity.values()];
 }
 
-export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promise<OutreachDigest> {
-  const tz = "Europe/Helsinki";
-  const range = zonedDayRange(tz, now);
-  const date = new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(now); // en-CA = YYYY-MM-DD
+const DIGEST_TZ = "Europe/Helsinki";
+
+/**
+ * RK9-842: the exact [start, end) of a Helsinki calendar day. `zonedDayRange`
+ * uses the UTC offset of the instant it gets, so ask it at 22:30 UTC the evening
+ * before: that is 00:30 or 01:30 in Helsinki, always before a DST change (03:00
+ * or 04:00). `end` is the next day's start, so a DST day is 23 or 25 hours.
+ */
+export function digestDayRange(date: string): { start: Date; end: Date } {
+  const midnightUtc = Date.parse(`${date}T00:00:00Z`);
+  const dayStart = (utc: number) => zonedDayRange(DIGEST_TZ, new Date(utc - 90 * 60_000)).start;
+  return { start: dayStart(midnightUtc), end: dayStart(midnightUtc + 86_400_000) };
+}
+
+/**
+ * The event counts and the ramp cap are for `requestedDate` (a valid
+ * YYYY-MM-DD), or for the current Helsinki day without it. Everything else
+ * (pauses, DNSBL, open replies, unrouted mail) is the state at `now`.
+ */
+export async function buildOutreachDigest(
+  db: Db,
+  now: Date = new Date(),
+  requestedDate?: string,
+): Promise<OutreachDigest> {
+  const range = requestedDate ? digestDayRange(requestedDate) : zonedDayRange(DIGEST_TZ, now);
+  const date = requestedDate ?? new Intl.DateTimeFormat("en-CA", { timeZone: DIGEST_TZ }).format(now); // en-CA = YYYY-MM-DD
+  // A past day's cap is the cap at the end of that day.
+  const capAt = requestedDate ? new Date(Math.min(now.getTime(), range.end.getTime() - 1)) : now;
 
   const sequenceRows = await digestSenderIdentities(db);
   const activePauses = await listActivePauses(db);
@@ -640,7 +664,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
         unsubscribesToday,
         effectiveDailyCap: effectiveDailyCap(
           { dailyCap: seq.dailyCap, rampSchedule: (seq.rampSchedule as never) ?? [], activatedAt: seq.activatedAt },
-          now,
+          capAt,
         ),
         paused: pausedIdentities.has(seq.senderIdentity),
         pauseBounces: pauseBounces

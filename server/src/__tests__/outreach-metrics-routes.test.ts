@@ -112,4 +112,29 @@ describe("outreach metrics/digest observability API", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ date: "2026-09-14", senders: [], text: "no senders" });
   });
+
+  it("passes ?date= to the digest, and undefined without it (RK9-842)", async () => {
+    mockMetrics.buildOutreachDigest.mockResolvedValue({ date: "2026-12-05", senders: [], text: "x" });
+    const app = await createApp();
+    const get = (path: string) => request(app).get(path).set("authorization", `Bearer ${API_KEY}`);
+    expect((await get("/api/outreach/digest?date=2026-12-05")).status).toBe(200);
+    expect(mockMetrics.buildOutreachDigest).toHaveBeenLastCalledWith(expect.anything(), expect.any(Date), "2026-12-05");
+    expect((await get("/api/outreach/digest")).status).toBe(200);
+    expect(mockMetrics.buildOutreachDigest).toHaveBeenLastCalledWith(expect.anything(), expect.any(Date), undefined);
+  });
+
+  it.each(["date=", "date=eilen", "date=2026-2-5", "date=2026-02-30", "date=2026-12-05T00:00:00Z", "date=0000-01-01", "date=2026-12-05&date=2026-12-06"])(
+    "400s an invalid ?%s (RK9-842)",
+    async (query) => {
+      const app = await createApp();
+      const res = await request(app).get(`/api/outreach/digest?${query}`).set("authorization", `Bearer ${API_KEY}`);
+      expect(res.status).toBe(400);
+      expect(mockMetrics.buildOutreachDigest).not.toHaveBeenCalled();
+    },
+  );
+
+  it("401s before it validates ?date= (RK9-842)", async () => {
+    const app = await createApp();
+    expect((await request(app).get("/api/outreach/digest?date=eilen")).status).toBe(401);
+  });
 });
