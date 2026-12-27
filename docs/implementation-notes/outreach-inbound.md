@@ -63,8 +63,8 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
      22k+ loop messages before the 24h escalation flood). Dropped and logged,
      nothing written to the DB.
   3. **Unsubscribe** — a `To`/`Cc` local-part is `unsub` **and** its domain is
-     in `OUTREACH_INBOUND_OWN_DOMAINS` (matches `mailto:unsub@${domain}` from
-     `message-format.ts#buildUnsubscribeHeaders`). Fails closed: an
+     in `OUTREACH_INBOUND_OWN_DOMAINS` (matches the `mailto:unsub@${domain}`
+     address that outgoing mail advertised before RK9-272). Fails closed: an
      unconfigured/empty allowlist means this branch never fires — see
      "Adversarial verification" below for why the domain check exists at all.
   4. **Auto-reply/OOO** — reuses `classifyInbound` from
@@ -187,6 +187,52 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
     Still wrapped in try/catch so a handoff failure never loses the
     `recordEvent` write.
 
+## Mail to `unsub@` (RK9-272)
+
+New outreach mail does not advertise `mailto:unsub@<domain>`. Recipients still
+hold about 225 older messages that do, so the address must keep working.
+
+A live test on 20.9.2026 showed that a bare opt-out mail was accepted with 250
+and then dropped. The gate needed `spf=pass` and `dkim=pass`, but the
+`header_checks` rule on rk9-prod deletes the result of our own SPF service
+(audit I-24). The gate also did not compare either result with the `From:`
+domain, so a working SPF header would have let anybody suppress any address by
+signing with a domain of their own (audit I-26).
+
+The rule now:
+
+| Mail | Result |
+|---|---|
+| Has a threading header that matches a sent message | `unsubscribe` event for that prospect |
+| DKIM pass, and the signing domain aligns with the `From:` domain | The address goes to the suppression list |
+| As above, but no prospect has that address | The same, and a review issue: we probably wrote to another address of the same company |
+| Anything else (no signature, another domain, a second `From:`, no sender) | No suppression. A review issue |
+
+- **Alignment** (`isAuthenticatedSender`): `d=` equals the `From:` domain, or
+  one is a subdomain of the other. `d=` comes from `verifiedDkimDomain`, which
+  reads the topmost `Authentication-Results` header only. SPF is not read.
+- **One plain `From:`** (`soleFromAddress`): DKIM signs the lowest `From:`
+  header. A second one above it would show a victim's address under a valid
+  signature of the same mailbox provider.
+- **Review issue** (`opt-out-review.ts`): origin kind
+  `outreach_opt_out_review`, status `todo`, priority `high`, no assignee. It
+  goes to the company whose prospect has the address or the mail domain. If no
+  prospect matches, it goes to the company of the `unsub` row in
+  `email_routes`, and without such a row to the company with the oldest route
+  on our domain. A sender has at most one open issue. After 20 open issues in a
+  company, a request becomes a comment on the newest one, because a forged
+  sender costs nothing. The daily digest lists the open issues.
+
+Known limits:
+
+- A replay passes. Somebody who holds a DKIM-signed mail of the victim can send
+  it again with an extra `Cc: unsub@…`. DMARC has the same limit. The harm is
+  that we stop writing to that address.
+- Senders whose provider signs with its own domain (a Microsoft 365 tenant
+  without DKIM signs as `*.onmicrosoft.com`) always go to a human.
+- If the issue cannot be written, the request is only in the server log, on the
+  error level.
+
 ## Who wakes the operator (RK9-1347)
 
 **The 24 h escalation e-mail does not fire for outreach replies.** This note
@@ -306,9 +352,9 @@ detail in `~/.claude/hosts/rk9-prod/outreach-mta/README.md`):
    into the raw MIME to fake authentication. This closes H1 below.
    **Known gap (audit I-24, listed as open on 9.11.2026):** the same rule deletes
    the header of `postfix-policyd-spf-python`, so only the OpenDKIM header
-   reaches Paperclip and `hasVerifiedAuthentication` never passes. RK9-1368
-   therefore reads DKIM alone, from the topmost header: a fix of I-24 must keep
-   the OpenDKIM header on top, or a reply stops clearing its bounce.
+   reaches Paperclip. RK9-1368 and RK9-272 therefore read DKIM alone, from the
+   topmost header: a fix of I-24 must keep the OpenDKIM header on top, or a reply
+   stops clearing its bounce and a mail opt-out goes to a human.
 
 ## Adversarial verification (RK9-195, sensitive-diff gate)
 
@@ -338,6 +384,8 @@ before merge. Findings and disposition:
   check fails. The threaded `unsub@` path isn't gated the same way — it never
   derives its suppression target from the forgeable `From:` header, it
   requires guessing a real Message-ID already sent to that specific prospect.
+  **Replaced (RK9-272)**: `isAuthenticatedSender` needs an aligned DKIM pass
+  instead, see "Mail to `unsub@`".
 - **H2 (fixed)** — an attacker-controlled `References` header with tens of
   thousands of ids drove `extractReferencedMessageIds`'s O(n²) dedup, then one
   sequential DB query per id — measured at 14.6s of event-loop blocking and
@@ -392,8 +440,8 @@ before merge. Findings and disposition:
   DSN-vs-self-loop fixture above), the `ownDomains`-scoped/fail-closed
   `hasUnsubscribeRecipient` (H1), `Cc`-only self-loop/unsub matches (M2), the
   `References`-header truncation (H2), DSN field parsing/severity,
-  original-Message-ID extraction, `hasVerifiedAuthentication`'s pass/fail/
-  missing-header cases and its two-separate-headers join (RK9-206), and
+  original-Message-ID extraction, `isAuthenticatedSender`'s alignment and
+  `soleFromAddress` cases (RK9-272), and
   `parseInboundMime`'s `Authentication-Results` extraction (RK9-206). Real
   MIME fed through `mailparser`, not mocked.
 - `outreach-inbound-verify.test.ts` — HMAC accept/reject paths, fail-closed

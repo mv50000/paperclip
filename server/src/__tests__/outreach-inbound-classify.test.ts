@@ -5,7 +5,7 @@ import {
   classifyInboundOutreachMail,
   extractOriginalMessageId,
   hasUnsubscribeRecipient,
-  hasVerifiedAuthentication,
+  isAuthenticatedSender,
   isDeliveryStatusNotification,
   isSelfLoop,
   parseDeliveryStatusFields,
@@ -248,53 +248,40 @@ describe("isSelfLoop / hasUnsubscribeRecipient", () => {
   });
 });
 
-describe("hasVerifiedAuthentication (RK9-206)", () => {
-  it("passes when the Authentication-Results header shows both spf=pass and dkim=pass", () => {
-    expect(
-      hasVerifiedAuthentication({
-        "authentication-results": "mail.outreach.rk9.fi; dkim=pass header.i=@example.com; spf=pass smtp.mailfrom=example.com",
-      }),
-    ).toBe(true);
+describe("isAuthenticatedSender on parsed mail (RK9-272)", () => {
+  const pass = (domain: string) =>
+    `Authentication-Results: mail.outreach.rk9.fi;\r\n\tdkim=pass (2048-bit key; unprotected) header.d=${domain} header.i=@${domain} header.b="abc"`;
+  const check = async (...headers: string[]) =>
+    isAuthenticatedSender(await parseInboundMime(raw([...headers, "To: unsub@outreach.rk9.fi", "Subject: unsubscribe", "", "stop"])));
+
+  it.each<[string, string[]]>([
+    ["the author domain signed", [pass("yritys.example"), "From: Matti <Matti@Yritys.example>"]],
+    ["a bare address", [pass("yritys.example"), "From: matti@yritys.example"]],
+    ["a parent domain signed", [pass("yritys.example"), "From: matti@posti.yritys.example"]],
+    ["a subdomain signed", [pass("posti.yritys.example"), "From: matti@yritys.example"]],
+    ["a quoted name that looks like another address", [pass("yritys.example"), 'From: "uhri@muu.example" <matti@yritys.example>']],
+    ["SPF failed", [pass("yritys.example"), "Authentication-Results: mail.outreach.rk9.fi; spf=fail", "From: matti@yritys.example"]],
+  ])("accepts: %s", async (_name, headers) => {
+    expect(await check(...headers)).toBe(true);
   });
 
-  it("is order-independent and case-insensitive", () => {
-    expect(
-      hasVerifiedAuthentication({
-        "authentication-results": "mail.outreach.rk9.fi; SPF=Pass smtp.mailfrom=example.com; DKIM=PASS header.i=@example.com",
-      }),
-    ).toBe(true);
-  });
-
-  it("fails closed when the header is missing entirely", () => {
-    expect(hasVerifiedAuthentication({})).toBe(false);
-  });
-
-  it("fails when only SPF passes", () => {
-    expect(
-      hasVerifiedAuthentication({
-        "authentication-results": "mail.outreach.rk9.fi; spf=pass smtp.mailfrom=example.com; dkim=fail",
-      }),
-    ).toBe(false);
-  });
-
-  it("fails when only DKIM passes", () => {
-    expect(
-      hasVerifiedAuthentication({
-        "authentication-results": "mail.outreach.rk9.fi; spf=fail; dkim=pass header.i=@example.com",
-      }),
-    ).toBe(false);
-  });
-
-  it("handles two separate Authentication-Results headers (one per filter, joined by parseInboundMime)", () => {
-    expect(
-      hasVerifiedAuthentication({
-        "authentication-results": "mail.outreach.rk9.fi; dkim=pass header.i=@example.com | mail.outreach.rk9.fi; spf=pass smtp.mailfrom=example.com",
-      }),
-    ).toBe(true);
-  });
-
-  it("does not match a substring like dkim=passed or spf=passthrough", () => {
-    expect(hasVerifiedAuthentication({ "authentication-results": "dkim=passed; spf=passthrough" })).toBe(false);
+  it.each<[string, string[]]>([
+    ["no result at all", ["From: uhri@yritys.example"]],
+    ["SPF alone", ["Authentication-Results: mail.outreach.rk9.fi; spf=pass smtp.mailfrom=yritys.example", "From: uhri@yritys.example"]],
+    ["a failed signature", ["Authentication-Results: mail.outreach.rk9.fi; dkim=fail header.d=yritys.example", "From: uhri@yritys.example"]],
+    ["another domain signed", [pass("evil.example"), "From: uhri@yritys.example"]],
+    ["a domain that only ends the same way", [pass("evilyritys.example"), "From: uhri@yritys.example"]],
+    ["a sibling subdomain signed", [pass("a.yritys.example"), "From: uhri@b.yritys.example"]],
+    ["an aligned pass below the signer's own", [pass("evil.example"), pass("yritys.example"), "From: uhri@yritys.example"]],
+    ["a second From above the signed one", [pass("gmail.com"), "From: uhri@gmail.com", "From: evil@gmail.com"]],
+    ["a second From below", [pass("gmail.com"), "From: evil@gmail.com", "From: uhri@gmail.com"]],
+    ["two authors in one From", [pass("gmail.com"), "From: uhri@gmail.com, evil@gmail.com"]],
+    ["a bare author before an angle one", [pass("gmail.com"), "From: uhri@gmail.com, <evil@gmail.com>"]],
+    ["a group", [pass("gmail.com"), "From: ryhma: uhri@gmail.com;"]],
+    ["an encoded address", [pass("gmail.com"), "From: =?utf-8?B?VWhyaSA8dWhyaUBnbWFpbC5jb20+?="]],
+    ["no From", [pass("gmail.com")]],
+  ])("rejects: %s", async (_name, headers) => {
+    expect(await check(...headers)).toBe(false);
   });
 });
 

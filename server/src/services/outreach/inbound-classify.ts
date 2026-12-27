@@ -27,7 +27,7 @@ export type OutreachInboundKind =
   | "dsn"
   | "reply";
 
-function addressDomain(addr: string): string {
+export function addressDomain(addr: string): string {
   const at = addr.lastIndexOf("@");
   return at >= 0 ? addr.slice(at + 1).toLowerCase() : "";
 }
@@ -65,8 +65,9 @@ export function isSelfLoop(from: string, to: string[], ownDomains: string[]): bo
 }
 
 /**
- * Matches the `mailto:unsub@${domain}` convention from
- * `message-format.ts#buildUnsubscribeHeaders` — restricted to `ownDomains`
+ * Matches the `mailto:unsub@${domain}` address that outgoing mail advertised
+ * in `List-Unsubscribe` before RK9-272 (new mail has the HTTPS link only, but
+ * recipients still hold the old messages) — restricted to `ownDomains`
  * (RK9-195 verifier H1: `To`/`Cc` are attacker-controlled header content, not
  * a verified envelope recipient, so matching `unsub@` on ANY domain let a
  * forged header trigger a permanent, global, cross-tenant suppression for an
@@ -79,32 +80,39 @@ export function hasUnsubscribeRecipient(recipients: string[], ownDomains: string
   );
 }
 
-const SPF_PASS_RE = /\bspf=pass\b/i;
-const DKIM_PASS_RE = /\bdkim=pass\b/i;
+const SOLE_FROM_RE = /^from:\s*(?:[^<>]*<([^<>()"',;:\s@]+@[a-z0-9.-]+)>|([^<>()"',;:\s@]+@[a-z0-9.-]+))\s*$/i;
 
 /**
- * RK9-206: gates the address-based `unsub@` fallback (no threading header —
- * see `processOutreachInboundMail`'s "unsubscribe" case), which is the one
- * place an unauthenticated `From:` value drives a permanent, global,
- * cross-tenant suppression for whatever address it claims (documented as
- * residual risk H1 in docs/implementation-notes/outreach-inbound.md — closed
- * here now that rk9-prod's Postfix runs SPF + DKIM verification, RK9-206).
- * The threaded path isn't gated: it never derives its target from `From`, it
- * requires guessing a real Message-ID already sent to that prospect.
- *
- * Fails closed: no `Authentication-Results` header at all (SPF/DKIM not
- * deployed, or a filter outage) means "not authenticated", same fail-closed
- * posture as `hasUnsubscribeRecipient`'s `ownDomains` check. Matches literal
- * `spf=pass`/`dkim=pass` per RFC 8601 — both filters are our own trusted
- * rk9-prod Postfix add-ons, not attacker-supplied (any pre-existing
- * `Authentication-Results` header from the wire is stripped by
- * `smtpd_header_checks` before either filter runs — see
- * `~/.claude/hosts/rk9-prod/outreach-mta/README.md`).
+ * RK9-272: the author address, or null when the mail does not name exactly one
+ * in the plain form. A DKIM signature covers the lowest `From:` header only, so
+ * a second one above it would show another author under a valid signature.
  */
-export function hasVerifiedAuthentication(headers: Record<string, string>): boolean {
-  const authResults = headers["authentication-results"];
-  if (!authResults) return false;
-  return SPF_PASS_RE.test(authResults) && DKIM_PASS_RE.test(authResults);
+export function soleFromAddress(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): string | null {
+  const lines = headerLines?.filter(({ key }) => key.toLowerCase() === "from") ?? [];
+  if (lines.length !== 1) return null;
+  const match = lines[0].line.match(SOLE_FROM_RE);
+  return (match?.[1] ?? match?.[2])?.toLowerCase() ?? null;
+}
+
+/**
+ * RK9-272: did the domain in `From:` sign this mail? Gates the address-based
+ * `unsub@` opt-out (no threading header), the one place where a `From:` value
+ * drives a permanent, global, cross-tenant suppression of the address it
+ * claims. The threaded path has no gate: it takes its target from the
+ * Message-ID of a mail that we sent, never from `From:`.
+ *
+ * DMARC semantics with DKIM only: the signing domain (`verifiedDkimDomain`)
+ * equals the author domain, or one is a subdomain of the other. A pass alone
+ * proves nothing, because anybody can sign with a domain of their own. SPF is
+ * not read: rk9-prod deletes its own SPF result (security audit I-24).
+ *
+ * Fails closed. The caller must make a rejected request visible to a human.
+ */
+export function isAuthenticatedSender(mail: { from: string; soleFrom: string | null; dkimDomain: string | null }): boolean {
+  const { soleFrom, dkimDomain } = mail;
+  if (!soleFrom || !dkimDomain || soleFrom !== mail.from.trim().toLowerCase()) return false;
+  const domain = addressDomain(soleFrom);
+  return domain === dkimDomain || domain.endsWith(`.${dkimDomain}`) || dkimDomain.endsWith(`.${domain}`);
 }
 
 export function isDeliveryStatusNotification(contentType: ClassifyInboundInput["contentType"]): boolean {
@@ -146,6 +154,10 @@ const SHARED_MAILBOX_DOMAINS: readonly string[] = [
   ...["welho.com", "dnainternet.net", "surffi.fi", "kotinet.com", "jippii.fi", "sci.fi", "mbnet.fi"],
 ];
 
+export function isSharedMailboxDomain(domain: string): boolean {
+  return SHARED_MAILBOX_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`));
+}
+
 /**
  * RK9-1368: is `domain` known to be the company's own, so that a colleague's
  * address on it speaks for the company? Yes only when the company's website is
@@ -153,7 +165,7 @@ const SHARED_MAILBOX_DOMAINS: readonly string[] = [
  * page may be at `kolumbus.fi/firma`).
  */
 function isCompanyOwnDomain(domain: string, websiteUrls: readonly unknown[]): boolean {
-  if (SHARED_MAILBOX_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`))) return false;
+  if (isSharedMailboxDomain(domain)) return false;
   return websiteUrls.some((url) => {
     if (typeof url !== "string" || !URL.canParse(url)) return false;
     return new URL(url).hostname.toLowerCase().replace(/^www\./, "") === domain;

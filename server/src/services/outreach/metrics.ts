@@ -14,6 +14,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
 import { logger } from "../../middleware/logger.js";
 import { listPauseBounces, type PauseBounce } from "./bounces.js";
+import { OPT_OUT_REVIEW_ORIGIN_KIND } from "./opt-out-review.js";
 import { listActivePauses, type OutreachSenderPause } from "./sender-pauses.js";
 import { getOutreachDnsblState, isDnsblListTrustworthy, type OutreachDnsblState } from "./dnsbl.js";
 
@@ -314,6 +315,8 @@ export interface OutreachDigest {
   openRepliesTotal: number;
   /** The oldest of them, at most `DIGEST_OPEN_REPLIES_SHOWN`: a mail flood must not grow the digest. */
   openReplies: OutreachOpenReply[];
+  /** RK9-272: open issues of opt-out requests that a human must apply, oldest first, across all companies. See `opt-out-review.ts`. */
+  openOptOutReviews: string[];
   /** Ready-to-send Finnish message text — the host cron script's only job is `rk9_telegram_send "$(curl ... | jq -r .text)"`. */
   text: string;
 }
@@ -518,6 +521,27 @@ async function listOpenReplies(db: Db): Promise<{ total: number; oldest: Outreac
 
 const DIGEST_OPEN_REPLIES_SHOWN = 5;
 
+async function listOpenOptOutReviews(db: Db): Promise<string[]> {
+  const rows = await db
+    .select({ identifier: issues.identifier })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND),
+        notInArray(issues.status, ["done", "cancelled"]),
+        visibleIssueCondition(),
+      ),
+    )
+    .orderBy(issues.createdAt);
+  return rows.map((r) => r.identifier ?? "?");
+}
+
+function formatOptOutReviewLine(identifiers: string[]): string | null {
+  if (identifiers.length === 0) return null;
+  const more = identifiers.length - DIGEST_OPEN_REPLIES_SHOWN;
+  return `🛑 Opt-out käsittelemättä ${identifiers.length}: ${identifiers.slice(0, DIGEST_OPEN_REPLIES_SHOWN).join(", ")}${more > 0 ? `, +${more}` : ""}`;
+}
+
 function formatOpenRepliesLine(total: number, oldest: OutreachOpenReply[], now: Date): string | null {
   if (total === 0) return null;
   const shown = oldest.map((r) => {
@@ -539,6 +563,7 @@ function formatDigestText(
   inboundUnroutedTotal: number,
   replyUnmatchedToday: number,
   openRepliesLine: string | null,
+  optOutReviewLine: string | null,
 ): string {
   const warningLine =
     approvedWithoutSequenceTotal > 0
@@ -558,13 +583,14 @@ function formatDigestText(
       : null;
   if (senders.length === 0) {
     const empty = `Outreach-digest ${date}: ei aktiivisia lähettäjiä.`;
-    const lines = [empty, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
+    const lines = [empty, optOutReviewLine, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
       (l): l is string => l !== null,
     );
     return lines.join("\n");
   }
   const lines = [`Outreach-digest ${date}:`];
   // First, because the morning digest cuts this text at 600 characters.
+  if (optOutReviewLine) lines.push(optOutReviewLine);
   if (openRepliesLine) lines.push(openRepliesLine);
   for (const s of senders) {
     const status = s.paused ? " [PAUSELLA]" : "";
@@ -621,6 +647,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
   const inboundUnroutedTotal = await countInboundUnrouted(db);
   const replyUnmatchedToday = await countReplyUnmatchedToday(db, range);
   const openReplies = await listOpenReplies(db);
+  const openOptOutReviews = await listOpenOptOutReviews(db);
 
   const senders: OutreachDigestSenderSummary[] = await Promise.all(
     sequenceRows.map(async (seq) => {
@@ -659,6 +686,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
     replyUnmatchedToday,
     openRepliesTotal: openReplies.total,
     openReplies: openReplies.oldest,
+    openOptOutReviews,
     text: formatDigestText(
       date,
       senders,
@@ -667,6 +695,7 @@ export async function buildOutreachDigest(db: Db, now: Date = new Date()): Promi
       inboundUnroutedTotal,
       replyUnmatchedToday,
       formatOpenRepliesLine(openReplies.total, openReplies.oldest, now),
+      formatOptOutReviewLine(openOptOutReviews),
     ),
   };
 }

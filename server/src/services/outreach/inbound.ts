@@ -14,7 +14,7 @@ import {
   classifyInboundOutreachMail,
   classifyDsnSeverity,
   extractOriginalMessageId,
-  hasVerifiedAuthentication,
+  isAuthenticatedSender,
   isHumanThreadReply,
   parseDeliveryStatusFields,
 } from "./inbound-classify.js";
@@ -22,7 +22,8 @@ import { parseInboundMime, type ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
 import { verifyApprovedContent } from "./approved-content.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
-import { getProspect } from "./prospects.js";
+import { openOptOutReview } from "./opt-out-review.js";
+import { getProspect, isProspectEmail } from "./prospects.js";
 import { recordEvent } from "./events.js";
 import { addOutreachSuppression } from "./suppressions.js";
 
@@ -287,27 +288,35 @@ export async function processOutreachInboundMail(
       // No threading header (typical for a bare `mailto:unsub@` send) — the
       // suppression list is GLOBAL and keyed on the e-mail alone, so a
       // specific prospect/company match isn't required to honour the opt-out.
-      // This `From` is unauthenticated mail-header content — anyone who can
-      // mail `unsub@<our domain>` (a public address, published in every
-      // outgoing message's `List-Unsubscribe` header) could otherwise suppress
-      // an arbitrary address by forging `From` (RK9-195 verifier H1).
-      // `hasUnsubscribeRecipient`'s own-domain restriction only closed the
-      // "unsub@ on ANY domain" amplification (H1's other half) — RK9-206
-      // closes the rest by requiring SPF+DKIM pass from rk9-prod's Postfix
-      // (`hasVerifiedAuthentication`, fail closed on a missing/failed result).
-      if (!parsed.from) return { outcome: "unsubscribe_skipped_no_sender" };
-      if (!hasVerifiedAuthentication(parsed.headers)) {
-        logger.warn(
-          { from: parsed.from, to: parsed.to, cc: parsed.cc },
-          "outreach inbound: skipped unsub@ suppression-by-email, SPF/DKIM did not both pass",
-        );
-        return { outcome: "unsubscribe_skipped_unauthenticated" };
+      // `From` is mail-header content that anyone can forge, and `unsub@` is a
+      // public address (published in the `List-Unsubscribe` header until
+      // RK9-272), so the sender's domain must have signed the mail
+      // (`isAuthenticatedSender`). A request that we do not apply goes to a
+      // human: the sender got a 250 and believes that it succeeded.
+      const { ownDomains } = opts;
+      if (!parsed.from) {
+        const reviewIssueId = await openOptOutReview(db, { parsed, reason: "no_sender", ownDomains });
+        return { outcome: "unsubscribe_skipped_no_sender", detail: { reviewIssueId } };
       }
-      await addOutreachSuppression(db, {
-        email: normalizeEmail(parsed.from),
+      if (!isAuthenticatedSender(parsed)) {
+        logger.warn(
+          { from: parsed.from, to: parsed.to, cc: parsed.cc, dkimDomain: parsed.dkimDomain },
+          "outreach inbound: skipped unsub@ suppression-by-email, no DKIM pass aligned with From",
+        );
+        const reviewIssueId = await openOptOutReview(db, { parsed, reason: "unauthenticated", ownDomains });
+        return { outcome: "unsubscribe_skipped_unauthenticated", detail: { reviewIssueId } };
+      }
+      const email = normalizeEmail(parsed.from);
+      const { created } = await addOutreachSuppression(db, {
+        email,
         reason: "unsubscribe",
         note: "inbound unsub@ mailto (no message threading)",
       });
+      // We wrote to info@, a person answered from their own address: the entry
+      // above stops nothing, so a human must find the address that we used.
+      if (created && !(await isProspectEmail(db, email))) {
+        await openOptOutReview(db, { parsed, reason: "sender_not_a_prospect", ownDomains });
+      }
       return { outcome: "unsubscribed_by_email" };
     }
 

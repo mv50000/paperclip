@@ -533,6 +533,21 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(items[0].envelopeFrom).toBe("active-daemon@acme-oy.fi");
   });
 
+  it("queued mail advertises only this message's one-click link as the opt-out target (RK9-272)", async () => {
+    companyId = await seedCompany();
+    const seq = await seedSequence("opt-out@acme-oy.fi");
+    const prospect = await seedProspect("oo1@acme-oy.fi");
+    const message = await seedMessage(seq.id, prospect.id, "queued");
+
+    const [item] = await listSendQueue(db, { unsubscribeBaseUrl: "https://acme-oy.fi" });
+    const [stored] = await db.select().from(outreachMessages).where(eq(outreachMessages.id, message.id));
+    expect(stored.unsubscribeToken).toBeTruthy();
+    const headerLines = item.raw.split("\r\n\r\n")[0].split("\r\n");
+    expect(headerLines).toContain(`List-Unsubscribe: <https://acme-oy.fi/u/${stored.unsubscribeToken}>`);
+    expect(headerLines).toContain("List-Unsubscribe-Post: List-Unsubscribe=One-Click");
+    expect(item.raw).not.toContain("mailto:");
+  });
+
   it("a paused identity with many queued messages does not starve another identity's newer message out of a small LIMIT", async () => {
     companyId = await seedCompany();
     const pausedSeq = await seedSequence("bulk-paused@acme-oy.fi");

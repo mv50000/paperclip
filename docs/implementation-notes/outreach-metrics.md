@@ -492,6 +492,8 @@ companies) — nonzero adds a `⚠️ N hyväksyttyä viestiä ilman aktiivista 
 to `text`, omitted entirely on a quiet day.
 RK9-1023: `openRepliesTotal` counts and `openReplies` lists (oldest 5) the open reply issues that have no answer yet, and
 `text` shows them on its second line (see outreach-inbound.md).
+RK9-272: `openOptOutReviews` lists the open issues of opt-out requests that a human must apply. `text` shows them before
+the open replies, and the line stays until the issues are closed.
 
 **This repo does not call the Telegram API.** The issue text explicitly names
 `rk9_telegram_send`/`bin/rk9-telegram.lib.sh` — a host-level bash helper that

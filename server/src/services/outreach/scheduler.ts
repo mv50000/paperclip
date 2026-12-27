@@ -389,7 +389,7 @@ export async function listSendQueue(
         messageId,
         inReplyTo: row.message.inReplyTo,
         references: buildReferences(row.message.inReplyTo, null),
-        unsubscribe: buildUnsubscribeHeaders(domain, opts.unsubscribeBaseUrl, unsubscribeToken),
+        unsubscribe: buildUnsubscribeHeaders(opts.unsubscribeBaseUrl, unsubscribeToken),
       }),
     });
   }

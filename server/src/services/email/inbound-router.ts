@@ -220,7 +220,7 @@ export function extractReferencedMessageIds(headers: Record<string, string> | un
  * Sender-controlled text for one markdown table cell. An encoded subject may
  * hold a newline or a `|`, which would add a row that looks like ours (RK9-1023).
  */
-function tableCell(value: string): string {
+export function tableCell(value: string): string {
   return value.replace(/[\s\p{Cc}]+/gu, " ").replace(/[\\|[\]]/g, "\\$&").trim();
 }
 

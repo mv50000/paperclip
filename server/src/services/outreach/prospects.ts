@@ -103,6 +103,12 @@ export async function getProspect(db: Db, companyId: string, id: string) {
   return row ?? null;
 }
 
+/** Does any company have a prospect with this (normalized) address? */
+export async function isProspectEmail(db: Db, email: string): Promise<boolean> {
+  const [row] = await db.select({ id: outreachProspects.id }).from(outreachProspects).where(eq(outreachProspects.email, email)).limit(1);
+  return !!row;
+}
+
 export interface ImportResult {
   imported: number;
   rejected: ImportRejection[];
