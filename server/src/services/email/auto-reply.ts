@@ -10,6 +10,9 @@ import { rk9EmailMessages, emailTemplates } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import type { EmailService } from "./index.js";
 
+/** Marks an auto-reply in `email_outbound_audit.template_key`. The outreach digest reads it (RK9-1367). */
+export const AUTO_REPLY_TEMPLATE_PREFIX = "auto_reply.";
+
 export interface AutoReplyArgs {
   companyId: string;
   inboundMessageId: string;
@@ -70,7 +73,7 @@ export async function maybeSendAutoReply(
     subject,
     bodyMarkdown,
     inReplyToMessageId: args.inboundMessageId,
-    templateKey: `auto_reply.${tpl.key}`,
+    templateKey: `${AUTO_REPLY_TEMPLATE_PREFIX}${tpl.key}`,
   });
 
   if (!result.ok) {

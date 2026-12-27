@@ -40,7 +40,7 @@ function fakeDb() {
   const makeSelectChain = () => {
     const result = selectQueue.shift() ?? [];
     const chain: Record<string, unknown> = {};
-    for (const m of ["from", "where", "orderBy", "limit"]) {
+    for (const m of ["from", "where", "orderBy", "limit", "for"]) {
       chain[m] = () => chain;
     }
     chain.then = (resolve: (v: unknown) => void) => resolve(result);
@@ -272,7 +272,7 @@ describe("inbound reply threading", () => {
     selectQueue.push([config]);
     selectQueue.push([route]);
     selectQueue.push([{ id: "msg-out-1", issueId: "issue-1" }]);
-    selectQueue.push([{ id: "issue-1", assigneeAgentId: AGENT, status: "done" }]);
+    selectQueue.push([]); // the query leaves a closed issue out (real SQL: outreach-reply-issues.test.ts)
     insertReturning.push([{ id: "msg-2" }]);
     insertReturning.push([{ id: "issue-2" }]);
 

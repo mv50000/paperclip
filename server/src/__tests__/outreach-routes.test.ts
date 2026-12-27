@@ -381,16 +381,20 @@ describe("outreach routes", { sequential: true }, () => {
       expect.objectContaining({ email: "a@b.fi", reason: "manual", sourceCompanyId: "company-1" }),
     );
     res = await requestApp(app, (base) =>
-      request(base).post("/api/companies/company-1/outreach/suppressions").send({ email: "a@b.fi" }),
+      request(base)
+        .post("/api/companies/company-1/outreach/suppressions")
+        .send({ email: "a@b.fi", note: "soitti", prospectRefused: true }),
     );
     expect(res.status).toBe(200);
-    // RK9-1023: both posts close the prospect's open reply issues, also when
-    // the address was already listed.
+    // RK9-1023: both posts reach the reply issues, also when the address was
+    // already listed. RK9-1367: `reply-issues.ts` decides if it is a refusal.
     expect(mockCloseRefusedReplyIssues).toHaveBeenCalledTimes(2);
     expect(mockCloseRefusedReplyIssues).toHaveBeenLastCalledWith(expect.anything(), {
       companyId: "company-1",
       email: "a@b.fi",
       reason: "manual",
+      note: "soitti",
+      prospectRefused: true,
       actor: { actorType: "user", actorId: "user-1", agentId: null, runId: null },
     });
     res = await requestApp(app, (base) => request(base).delete("/api/companies/company-1/outreach/suppressions/s1"));

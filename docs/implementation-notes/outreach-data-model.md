@@ -145,7 +145,7 @@ read-only). Every write goes through `validate(schema)` from
 | POST | `messages/:id/approve` | 404 / 409 `invalid_transition` / 409 `prospect_not_contactable` |
 | POST | `messages/:id/reject` | body `{reason}` (stored in `reject_reason`) |
 | GET/POST | `events` | POST records the event and applies the state machine + suppression; returns `{event, prospectStatus, suppressed}`. Agents: informational types only (403 otherwise) |
-| GET/POST | `suppressions` | POST is **board-only**, idempotent: 201 created / 200 already present |
+| GET/POST | `suppressions` | POST is **board-only**, idempotent: 201 created / 200 already present. Optional `prospectRefused` closes the prospect's open reply issues or keeps them open (RK9-1367, see outreach-inbound.md); it never changes the suppression |
 | POST | `suppressions/check` | `{emails[]}` → `{suppressed[]}` |
 
 Malformed path ids return 404 (guarded before the query). List `limit` is
