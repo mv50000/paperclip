@@ -3,9 +3,9 @@
 
 const REDACTED_VALUE = "***REDACTED***";
 const MAX_LISTED_PATHS = 5;
-// A field scrolls after about 17 lines; a phone fits about 27 characters on one.
-const LONG_COMMAND_LENGTH = 300;
-const LONG_COMMAND_LINES = 12;
+// A field scrolls after about 17 rows; a narrow phone fits about 25 characters on a row.
+const LONG_COMMAND_ROWS = 12;
+const NARROW_ROW_LENGTH = 25;
 const COMMAND_KEYS = new Set(["command", "args", "extraArgs", "cwd", "url", "method"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -92,6 +92,9 @@ export function HireAdapterCommand({ payload }: { payload: Record<string, unknow
 
   const length = rows.reduce((sum, row) => sum + row.lines.join("\n").length, 0);
   const lineCount = rows.reduce((sum, row) => sum + row.lines.length, 0);
+  const wrappedRows = rows
+    .flatMap((row) => row.lines)
+    .reduce((sum, line) => sum + Math.ceil(line.length / NARROW_ROW_LENGTH), 0);
   const envNames = isRecord(config.env) ? Object.keys(config.env) : [];
   const otherKeys = Object.keys(config)
     .filter((key) => !COMMAND_KEYS.has(key))
@@ -107,7 +110,7 @@ export function HireAdapterCommand({ payload }: { payload: Record<string, unknow
       {rows.map((row) => (
         <CommandRow key={row.label} label={row.label} lines={row.lines} />
       ))}
-      {(length > LONG_COMMAND_LENGTH || lineCount > LONG_COMMAND_LINES) && (
+      {wrappedRows > LONG_COMMAND_ROWS && (
         <p className="text-xs text-foreground" data-testid="hire-long-command">
           The command and its settings have {lineCount} lines and {length} characters. Scroll to the end of each field before you approve.
         </p>

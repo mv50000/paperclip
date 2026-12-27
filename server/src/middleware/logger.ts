@@ -185,7 +185,7 @@ export function createHttpLogger(baseLogger: Logger) {
         }
         // RK9 Custom (RK9-1297)
         const redactBody = (body: unknown) =>
-          isApprovalPayloadHttpRequest(requestClassificationUrl(req)) ? "[REDACTED]" : redactSensitive(body);
+          isApprovalPayloadHttpRequest(req.method, requestClassificationUrl(req)) ? "[REDACTED]" : redactSensitive(body);
         if (ctx) {
           const secretSensitiveRoute = hidesHttpErrorText(
             req.method,

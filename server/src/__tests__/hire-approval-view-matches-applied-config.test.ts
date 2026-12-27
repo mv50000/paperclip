@@ -319,7 +319,7 @@ describeEmbeddedPostgres("hire approval view matches the applied adapterConfig",
     expect(await hiredAgents(companyId)).toHaveLength(0);
   });
 
-  it("keeps the payload out of the log when the approval insert fails", async () => {
+  it("keeps the payload out of the log when an approval or agent insert fails", async () => {
     const companyId = await seedCompany();
     const chunks: string[] = [];
     const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
@@ -330,7 +330,20 @@ describeEmbeddedPostgres("hire approval view matches the applied adapterConfig",
       payload: { name: "H", adapterType: "process", adapterConfig: { command: "a", args: ["-p", "args-canary"] } },
     });
     expect(created.status).toBe(500);
-    expect(chunks.join("")).toContain("request failed");
+
+    // The budget does not fit the agents table, so the insert at approval fails.
+    const stored = await request(app).post(`/api/companies/${companyId}/approvals`).send({
+      type: "hire_agent",
+      payload: {
+        name: "H",
+        adapterType: "process",
+        adapterConfig: { command: "a", args: ["-p", "args-canary"] },
+        budgetMonthlyCents: 3_000_000_000,
+      },
+    });
+    expect(stored.status).toBe(201);
+    expect((await request(app).post(`/api/approvals/${stored.body.id}/approve`).send({})).status).toBe(500);
+    expect(chunks.join("").match(/500 — request failed/g)).toHaveLength(2);
     expect(chunks.join("")).not.toContain("args-canary");
   });
 

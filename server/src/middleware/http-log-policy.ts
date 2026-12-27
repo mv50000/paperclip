@@ -57,13 +57,14 @@ export function isPrivateAgentCommentaryHttpRequest(url: string | undefined): bo
  * RK9 Custom (RK9-1297): a refused approval or hire carries agent-written
  * commands. A credential inside a plain argument has no sensitive key name, so
  * field redaction cannot find it. A failed database write repeats the payload
- * in its error message too, so the log keeps neither the body nor the error
+ * in its error message too (an approval writes the stored payload to the agent), so the log keeps neither the body nor the error
  * text of these routes. The response of a refusal names the refused paths.
  */
-export function isApprovalPayloadHttpRequest(url: string | undefined): boolean {
-  if (!url) return false;
+export function isApprovalPayloadHttpRequest(method: string | undefined, url: string | undefined): boolean {
+  // A read has no body, and its errors must stay easy to diagnose.
+  if (method?.toUpperCase() !== "POST" || !url) return false;
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
-  return /^\/api\/(?:companies\/[^/]+\/(?:approvals|agent-hires)|approvals\/[^/]+\/resubmit)\/?$/i.test(pathname);
+  return /^\/api\/(?:companies\/[^/]+\/(?:approvals|agent-hires)|approvals\/[^/]+\/(?:resubmit|approve|reject|request-revision))\/?$/i.test(pathname);
 }
 
 /** Provider payloads are private even when a method/signature is rejected. */
@@ -115,7 +116,7 @@ export function isSecretSensitiveHttpRequest(
 
 /** Routes whose error text can repeat request content that a log must not keep. */
 export function hidesHttpErrorText(method: string | undefined, url: string | undefined): boolean {
-  return isSecretSensitiveHttpRequest(method, url) || isApprovalPayloadHttpRequest(url);
+  return isSecretSensitiveHttpRequest(method, url) || isApprovalPayloadHttpRequest(method, url);
 }
 
 export function shouldSilenceHttpSuccessLog(
