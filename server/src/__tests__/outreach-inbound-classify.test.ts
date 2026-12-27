@@ -272,6 +272,21 @@ describe("isAuthenticatedSender on parsed mail (RK9-272)", () => {
     ["another domain signed", [pass("evil.example"), "From: uhri@yritys.example"]],
     ["a domain that only ends the same way", [pass("evilyritys.example"), "From: uhri@yritys.example"]],
     ["a sibling subdomain signed", [pass("a.yritys.example"), "From: uhri@b.yritys.example"]],
+    // OpenDKIM decodes `i=` of the signature and copies it unquoted into the result that we trust.
+    [
+      "an SPF pass written into i=",
+      [
+        "Authentication-Results: mail.outreach.rk9.fi; dkim=pass (2048-bit key) header.d=evil.example header.i=spf=pass@evil.example",
+        "From: uhri@yritys.example",
+      ],
+    ],
+    [
+      "an aligned DKIM pass written into i=",
+      [
+        'Authentication-Results: mail.outreach.rk9.fi; dkim=pass (2048-bit key) header.d=evil.example header.i="x; dkim=pass header.d=yritys.example "@evil.example',
+        "From: uhri@yritys.example",
+      ],
+    ],
     ["an aligned pass below the signer's own", [pass("evil.example"), pass("yritys.example"), "From: uhri@yritys.example"]],
     ["a second From above the signed one", [pass("gmail.com"), "From: uhri@gmail.com", "From: evil@gmail.com"]],
     ["a second From below", [pass("gmail.com"), "From: evil@gmail.com", "From: uhri@gmail.com"]],
