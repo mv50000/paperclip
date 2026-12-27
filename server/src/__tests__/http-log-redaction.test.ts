@@ -25,10 +25,10 @@ describe("HTTP logger redaction", () => {
     app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
     app.use((req, _res, next) => next(createError(JSON.stringify(req.body))));
     app.use(errorHandler);
-    for (const path of ["companies/c1/approvals", "approvals/a1/resubmit", "approvals/a1/approve", "companies/c1/agent-hires"]) {
+    for (const path of ["companies/c1/approvals", "approvals/a1/resubmit", "approvals/a1/approve", "agents/g1/approve", "companies/c1/agent-hires"]) {
       await request(app).post(`/api/${path}`).send({ payload: { adapterConfig: { args: ["-p", "args-canary"] } } });
     }
-    expect(chunks).toHaveLength(4);
+    expect(chunks).toHaveLength(5);
     for (const line of chunks) expect(line).toContain('"reqBody":"[REDACTED]"');
     expect(chunks.join("")).not.toContain("args-canary");
   });

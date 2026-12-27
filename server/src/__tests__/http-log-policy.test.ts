@@ -196,13 +196,14 @@ describe("shouldSilenceHttpSuccessLog", () => {
       "/API/companies/c1/Agent-Hires/?x=1",
       "http://host.invalid/api/approvals/a1/resubmit",
       "/api/approvals/a1/approve",
+      "/api/agents/g1/approve",
       "/api/approvals/a1/reject",
       "/api/approvals/a1/request-revision",
     ]) {
       expect(isApprovalPayloadHttpRequest("POST", path)).toBe(true);
       expect(isApprovalPayloadHttpRequest("GET", path)).toBe(false);
     }
-    for (const path of [undefined, "/api/approvals/a1/comments", "/api/companies/c1/issues"]) {
+    for (const path of [undefined, "/api/agents/g1/pause", "/api/approvals/a1/comments", "/api/companies/c1/issues"]) {
       expect(isApprovalPayloadHttpRequest("POST", path)).toBe(false);
     }
   });

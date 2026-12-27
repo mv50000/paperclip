@@ -64,7 +64,7 @@ export function isApprovalPayloadHttpRequest(method: string | undefined, url: st
   // A read has no body, and its errors must stay easy to diagnose.
   if (method?.toUpperCase() !== "POST" || !url) return false;
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
-  return /^\/api\/(?:companies\/[^/]+\/(?:approvals|agent-hires)|approvals\/[^/]+\/(?:resubmit|approve|reject|request-revision))\/?$/i.test(pathname);
+  return /^\/api\/(?:companies\/[^/]+\/(?:approvals|agent-hires)|agents\/[^/]+\/approve|approvals\/[^/]+\/(?:resubmit|approve|reject|request-revision))\/?$/i.test(pathname);
 }
 
 /** Provider payloads are private even when a method/signature is rejected. */
