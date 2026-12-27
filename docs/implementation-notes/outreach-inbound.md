@@ -226,12 +226,18 @@ The rule now:
   company that has a prospect with the address, on its mail domain or on a
   parent of that domain gets one. If no prospect matches, the issue goes to the
   company of the `unsub` row in `email_routes`, and without such a row to the
-  company with the oldest route on our domain. A sender, or a prospect's mail
-  domain, has at most one open issue per company.
+  company with the oldest route on our domain. No issue opens when every
+  prospect address that the request can mean is on the suppression list already.
+- **One issue per prospect.** A company has at most two open issues for one
+  prospect address or one prospect mail domain: one for authenticated requests
+  and one for the others, so a forged request never covers a real one. The key
+  comes from our prospect, not from the sender's text (`prospectFingerprint`),
+  because a sender can invent addresses and subdomains without end. Another
+  sender or subject becomes a comment (at most 200). A plain repeat adds nothing.
 - **Flood limit.** A forged sender costs nothing. After 20 open issues of
-  unknown senders, the next ones share one issue as comments (at most 200). A
-  sender that matches a prospect always gets an issue, and the daily digest
-  lists it first.
+  unknown senders, the next ones share one issue as comments. That limit does
+  not apply to a sender that matches a prospect, and the daily digest lists
+  those issues first.
 
 Known limits:
 
@@ -241,7 +247,7 @@ Known limits:
 - Senders whose provider signs with its own domain (a Microsoft 365 tenant
   without DKIM signs as `*.onmicrosoft.com`) always go to a human.
 - If the issue cannot be written, the request is only in the server log, on the
-  error level.
+  error level. The same is true after 200 comments on one issue.
 
 ## Who wakes the operator (RK9-1347)
 

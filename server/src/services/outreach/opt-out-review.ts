@@ -1,7 +1,7 @@
 // RK9-272: an opt-out request to `unsub@` that the server could not apply by
 // itself becomes an issue for a human. The mail was accepted with 250, so the
 // sender believes that the request succeeded; a log line alone would lose it.
-import { and, count, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, emailRoutes, issueComments, issues, outreachProspects } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -22,8 +22,8 @@ export const OPT_OUT_REVIEW_ORIGIN_KIND = "outreach_opt_out_review";
  * issue as comments. A sender that matches a prospect always gets an issue.
  */
 export const MAX_OPEN_UNKNOWN_SENDER_REVIEWS = 20;
-/** Past this many comments the shared issue takes no more; the server log still has each request. */
-const MAX_SHARED_REVIEW_COMMENTS = 200;
+/** Past this many comments an issue takes no more; the server log still has each request. */
+const MAX_REVIEW_COMMENTS = 200;
 const SHARED_FINGERPRINT = "shared";
 
 const MAX_PROSPECTS_SHOWN = 5;
@@ -65,8 +65,7 @@ async function findRelatedProspects(db: Db, email: string): Promise<ProspectMatc
         ? eq(outreachProspects.email, email)
         : inArray(sql`split_part(${outreachProspects.email}, '@', 2)`, domains),
     )
-    .orderBy(desc(sql`${outreachProspects.email} = ${email}`), desc(outreachProspects.updatedAt))
-    .limit(50);
+    .orderBy(desc(sql`${outreachProspects.email} = ${email}`), desc(outreachProspects.updatedAt));
 }
 
 /** The `unsub` route of our domain names the owner; without one, the company with the oldest route does. */
@@ -92,6 +91,9 @@ function cell(value: string): string {
   return `\`${plain || "-"}\``;
 }
 
+const senderRow = (parsed: ParsedInboundMail) => `| Lähettäjä | ${cell(parsed.from || "(puuttuu)")} |`;
+const subjectRow = (parsed: ParsedInboundMail) => `| Aihe | ${cell(parsed.subject || "(ei aihetta)")} |`;
+
 function describeRequest(reason: OptOutReviewReason, parsed: ParsedInboundMail, prospects: ProspectMatch[]): string {
   const shown = prospects.slice(0, MAX_PROSPECTS_SHOWN).map((p) => `${cell(p.email ?? "")} (${cell(p.orgName)})`);
   const more = prospects.length - shown.length;
@@ -100,8 +102,8 @@ function describeRequest(reason: OptOutReviewReason, parsed: ParsedInboundMail, 
     "",
     "| Kenttä | Arvo (lähettäjän kirjoittama, epäluotettava) |",
     "|---|---|",
-    `| Lähettäjä | ${cell(parsed.from || "(puuttuu)")} |`,
-    `| Aihe | ${cell(parsed.subject || "(ei aihetta)")} |`,
+    senderRow(parsed),
+    subjectRow(parsed),
     `| Message-ID | ${cell(parsed.messageId ?? "(puuttuu)")} |`,
     `| Saapui | ${new Date().toISOString()} |`,
     "",
@@ -130,6 +132,20 @@ function buildDescription(details: string, hasProspects: boolean): string {
   ].join("\n");
 }
 
+/**
+ * What an open issue is about. It comes from our own prospect, never from the
+ * sender's text alone, so that invented senders cannot open issues without end:
+ * the prospect's address, or else the prospect's mail domain (the most specific
+ * one). An authenticated request has its own issue and never sits behind a
+ * forged one. Null for a sender that matches no prospect.
+ */
+function prospectFingerprint(email: string, reason: OptOutReviewReason, prospects: ProspectMatch[]): string | null {
+  if (prospects.length === 0) return null;
+  if (prospects.some((p) => p.email === email)) return `${reason}:${email}`;
+  const domains = prospects.map((p) => addressDomain(p.email ?? ""));
+  return `${reason}:@${domains.reduce((best, domain) => (domain.length > best.length ? domain : best))}`;
+}
+
 async function openInCompany(
   db: Db,
   companyId: string,
@@ -137,16 +153,19 @@ async function openInCompany(
 ): Promise<string> {
   const { email, parsed, reason, prospects } = input;
   const known = prospects.length > 0;
-  // One open issue per prospect address, else one per prospect's mail domain:
-  // an invented local part must not open a new one each time.
-  const fingerprint = !known || prospects.some((p) => p.email === email) ? email : `@${addressDomain(email)}`;
+  const fingerprint = prospectFingerprint(email, reason, prospects) ?? email;
   const details = describeRequest(reason, parsed, prospects);
 
   const result = await db.transaction(async (tx) => {
     // Serializes concurrent requests, so that one sender cannot open two issues.
     await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
     const open = await tx
-      .select({ id: issues.id, fingerprint: issues.originFingerprint, originId: issues.originId })
+      .select({
+        id: issues.id,
+        fingerprint: issues.originFingerprint,
+        originId: issues.originId,
+        description: issues.description,
+      })
       .from(issues)
       .where(
         and(
@@ -157,21 +176,24 @@ async function openInCompany(
         ),
       );
     const same = email ? open.find((issue) => issue.fingerprint === fingerprint) : undefined;
-    if (same) return { issueId: same.id, created: false };
-
     const unknownOpen = open.filter((issue) => issue.originId === null).length;
-    const shared = !email || (!known && unknownOpen >= MAX_OPEN_UNKNOWN_SENDER_REVIEWS);
-    const sharedIssue = shared ? open.find((issue) => issue.fingerprint === SHARED_FINGERPRINT) : undefined;
-    if (sharedIssue) {
-      const [{ comments }] = await tx
-        .select({ comments: count() })
+    const shared = !same && (!email || (!known && unknownOpen >= MAX_OPEN_UNKNOWN_SENDER_REVIEWS));
+    const existing = same ?? (shared ? open.find((issue) => issue.fingerprint === SHARED_FINGERPRINT) : undefined);
+    if (existing) {
+      // Another sender or subject is a new fact for the human; a plain repeat is not.
+      const comments = await tx
+        .select({ body: issueComments.body })
         .from(issueComments)
-        .where(eq(issueComments.issueId, sharedIssue.id));
-      if (comments < MAX_SHARED_REVIEW_COMMENTS) {
-        await tx.insert(issueComments).values({ companyId, issueId: sharedIssue.id, body: details });
-        await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, sharedIssue.id));
+        .where(eq(issueComments.issueId, existing.id));
+      const facts = [REASON_TEXT[reason], senderRow(parsed), subjectRow(parsed)];
+      const repeat =
+        email !== "" &&
+        [existing.description ?? "", ...comments.map((c) => c.body)].some((text) => facts.every((fact) => text.includes(fact)));
+      if (!repeat && comments.length < MAX_REVIEW_COMMENTS) {
+        await tx.insert(issueComments).values({ companyId, issueId: existing.id, body: details });
+        await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, existing.id));
       }
-      return { issueId: sharedIssue.id, created: false };
+      return { issueId: existing.id, created: false };
     }
 
     const { issueNumber, identifier } = await allocateIssueIdentifier(tx, companyId);
@@ -223,8 +245,11 @@ export async function openOptOutReview(
   const { parsed, reason, ownDomains } = input;
   const email = normalizeEmail(parsed.from);
   const issueIds: string[] = [];
+  const logFailure = (err: unknown, companyId?: string) =>
+    logger.error({ err, companyId, from: parsed.from, reason }, "outreach inbound: could not open the opt-out review issue");
   try {
-    // The address that we write to is already on the list: nothing is left to do.
+    // Two cases with nothing left to do: the sender is a prospect and is on the
+    // list already, or every prospect that the request can mean is.
     if (
       reason === "unauthenticated" &&
       (await findOutreachSuppressed(db, [email])).size > 0 &&
@@ -232,7 +257,10 @@ export async function openOptOutReview(
     ) {
       return issueIds;
     }
-    const related = await findRelatedProspects(db, email);
+    const matches = await findRelatedProspects(db, email);
+    const listed = await findOutreachSuppressed(db, matches.flatMap((p) => (p.email ? [p.email] : [])));
+    const related = matches.filter((p) => !p.email || !listed.has(p.email));
+    if (matches.length > 0 && related.length === 0) return issueIds;
     const companyIds = new Set(related.map((p) => p.companyId));
     if (companyIds.size === 0) {
       const fallback = await resolveFallbackCompany(db, ownDomains);
@@ -246,10 +274,14 @@ export async function openOptOutReview(
     }
     for (const companyId of companyIds) {
       const prospects = related.filter((p) => p.companyId === companyId);
-      issueIds.push(await openInCompany(db, companyId, { email, parsed, reason, prospects }));
+      try {
+        issueIds.push(await openInCompany(db, companyId, { email, parsed, reason, prospects }));
+      } catch (err) {
+        logFailure(err, companyId);
+      }
     }
   } catch (err) {
-    logger.error({ err, from: parsed.from, reason }, "outreach inbound: could not open the opt-out review issue");
+    logFailure(err);
   }
   return issueIds;
 }

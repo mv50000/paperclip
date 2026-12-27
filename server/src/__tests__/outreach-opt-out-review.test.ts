@@ -170,19 +170,60 @@ describe("mail opt-out to unsub@", () => {
     expect((await buildOutreachDigest(db)).text).toContain(`Opt-out käsittelemättä 22: ${own.identifier},`);
   });
 
-  it("invented local parts on a prospect's domain share one issue", async () => {
-    for (let i = 0; i < 4; i += 1) await send(`a${i}@putki.example`);
+  it("invented senders on a prospect's domain and its subdomains share one issue and do not hide another prospect", async () => {
+    await db.insert(outreachProspects).values({ companyId: rk9, orgName: "Aito Oy", email: "info@aito.example", source: "test" });
+    for (let i = 0; i < 25; i += 1) await send(`x${i}@${i % 2 ? `s${i}.` : ""}putki.example`);
+    await send("info@aito.example");
+    const rows = await reviews();
+    expect(rows).toHaveLength(2);
+    expect((await buildOutreachDigest(db)).text).toContain(rows.find((r) => r.title.includes("info@aito.example"))!.identifier!);
+  });
+
+  it("a signed request does not sit behind a forged one from the same domain", async () => {
+    await send("vale@putki.example");
+    await send("liisa@putki.example", { signedBy: "putki.example" });
+    const signed = (await reviews()).filter((issue) => issue.description!.includes("Lähettäjä todennettiin"));
+    expect(signed).toHaveLength(1);
+    expect(signed[0].title).toContain("liisa@putki.example");
+  });
+
+  it("another sender or subject on an open issue leaves a comment, a plain repeat does not", async () => {
+    await send("liisa@putki.example");
+    await send("liisa@putki.example");
+    expect(await db.select().from(issueComments)).toHaveLength(0);
+    await send("liisa@putki.example", { subject: "poista myos info@" });
+    await send("matti@putki.example");
+    await send("matti@putki.example");
+    const bodies = (await db.select().from(issueComments)).map((c) => c.body);
+    expect(bodies).toHaveLength(2);
+    expect(bodies.join()).toContain("poista myos info@");
+    expect(bodies.join()).toContain("matti@putki.example");
     expect(await reviews()).toHaveLength(1);
   });
 
   it.each([
     ["signed", "putki.example"],
     ["unsigned", undefined],
-  ])("a colleague's %s repeat opens a new issue after the first one was closed", async (_name, signedBy) => {
+  ])("a colleague's %s repeat opens a new issue while our address is still open, and none after it is listed", async (_name, signedBy) => {
+    const openCount = async () => (await reviews()).filter((issue) => issue.status === "todo").length;
     await send("matti@putki.example", { signedBy: "putki.example" });
     await db.update(issues).set({ status: "done" });
     await send("matti@putki.example", { signedBy });
-    expect((await reviews()).filter((issue) => issue.status === "todo")).toHaveLength(1);
+    expect(await openCount()).toBe(1);
+
+    await db.insert(outreachSuppressions).values({ email: "info@putki.example", reason: "unsubscribe" });
+    await db.update(issues).set({ status: "done" });
+    await send("matti@putki.example", { signedBy });
+    expect(await openCount()).toBe(0);
+  });
+
+  it("does not miss a company behind many prospects of another one on the domain", async () => {
+    await db.insert(outreachProspects).values({ companyId: saa, orgName: "Putki SAA", email: "saa@putki.example", source: "test", updatedAt: new Date("2026-01-01T00:00:00Z") });
+    await db.insert(outreachProspects).values(
+      Array.from({ length: 55 }, (_, i) => ({ companyId: rk9, orgName: `P${i}`, email: `p${i}@putki.example`, source: "test" })),
+    );
+    await send("matti@putki.example");
+    expect((await reviews()).map((r) => r.companyId).sort()).toEqual([rk9, saa].sort());
   });
 
   it("finds the prospect on the parent domain, in every company that has one", async () => {
