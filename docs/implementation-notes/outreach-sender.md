@@ -94,6 +94,12 @@ failure is logged, never surfaced to the prospect. `List-Unsubscribe` /
 (`message-format.ts#buildUnsubscribeHeaders`) so a compliant mail client can
 unsubscribe without ever visiting the link.
 
+The HTTPS link is the only target in `List-Unsubscribe` since RK9-272. Before
+that, the header also had `mailto:unsub@<domain>`, which depends on the sender's
+mail authentication: see "Mail to `unsub@`" in
+[outreach-inbound.md](outreach-inbound.md). The recipient has three working
+channels: the header link, the link in the footer, and a reply to the message.
+
 ## What's out of scope here
 
 - Actually installing the daemon + Postfix relay on rk9-prod (ops step, not

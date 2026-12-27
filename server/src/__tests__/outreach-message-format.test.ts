@@ -30,14 +30,14 @@ describe("generateMessageId", () => {
 });
 
 describe("buildUnsubscribeHeaders", () => {
-  it("builds a mailto + https List-Unsubscribe pair per RFC 8058", () => {
-    const headers = buildUnsubscribeHeaders("saatavilla.fi", "https://paperclip.rk9.fi/", "tok123");
-    expect(headers.listUnsubscribe).toBe("<mailto:unsub@saatavilla.fi>, <https://paperclip.rk9.fi/u/tok123>");
+  it("advertises the RFC 8058 one-click link as the only opt-out target (RK9-272)", () => {
+    const headers = buildUnsubscribeHeaders("https://paperclip.rk9.fi/", "tok123");
+    expect(headers.listUnsubscribe).toBe("<https://paperclip.rk9.fi/u/tok123>");
     expect(headers.listUnsubscribePost).toBe("List-Unsubscribe=One-Click");
   });
 
   it("strips a trailing slash from the base URL", () => {
-    const headers = buildUnsubscribeHeaders("example.fi", "https://paperclip.rk9.fi///", "tok");
+    const headers = buildUnsubscribeHeaders("https://paperclip.rk9.fi///", "tok");
     expect(headers.listUnsubscribe).toContain("<https://paperclip.rk9.fi/u/tok>");
   });
 });
@@ -51,7 +51,7 @@ describe("buildReferences", () => {
   });
 });
 
-const UNSUB = { listUnsubscribe: "<mailto:unsub@x.fi>, <https://x.fi/u/tok>", listUnsubscribePost: "List-Unsubscribe=One-Click" };
+const UNSUB = { listUnsubscribe: "<https://x.fi/u/tok>", listUnsubscribePost: "List-Unsubscribe=One-Click" };
 
 describe("buildRawEmail", () => {
   it("builds a plain-text message with the required headers", () => {
@@ -68,7 +68,7 @@ describe("buildRawEmail", () => {
     expect(raw).toContain("To: prospect@example.fi");
     expect(raw).toContain("Subject: Hei");
     expect(raw).toContain("Message-ID: <abc@x.fi>");
-    expect(raw).toContain("List-Unsubscribe: <mailto:unsub@x.fi>, <https://x.fi/u/tok>");
+    expect(raw).toContain("List-Unsubscribe: <https://x.fi/u/tok>");
     expect(raw).toContain("List-Unsubscribe-Post: List-Unsubscribe=One-Click");
     expect(raw).toContain('Content-Type: text/plain; charset="utf-8"');
     expect(raw).not.toContain("multipart/alternative");
@@ -168,7 +168,7 @@ describe("compliance footer (RK9-198)", () => {
 
   it("buildUnsubscribeUrl matches the List-Unsubscribe https target", () => {
     expect(input.unsubscribeUrl).toBe("https://paperclip.rk9.fi/u/tok123");
-    expect(buildUnsubscribeHeaders("outreach.rk9.fi", "https://paperclip.rk9.fi/", "tok123").listUnsubscribe).toContain(input.unsubscribeUrl);
+    expect(buildUnsubscribeHeaders("https://paperclip.rk9.fi/", "tok123").listUnsubscribe).toContain(input.unsubscribeUrl);
   });
 
   it("puts the one-click URL, the reply opt-out and the privacy URL in the text body", () => {
@@ -201,7 +201,7 @@ describe("compliance footer (RK9-198)", () => {
       subject: "t",
       bodyText: body.bodyText,
       messageId: "<id@outreach.rk9.fi>",
-      unsubscribe: buildUnsubscribeHeaders("outreach.rk9.fi", "https://paperclip.rk9.fi", "tok123"),
+      unsubscribe: buildUnsubscribeHeaders("https://paperclip.rk9.fi", "tok123"),
     });
     const [headers, ...rest] = raw.split("\r\n\r\n");
     expect(headers).not.toContain("Jos et halua");

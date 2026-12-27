@@ -6,7 +6,7 @@
 // `InboundEmailEvent` pipeline.
 
 import { simpleParser, type AddressObject } from "mailparser";
-import { hasAutomationSign, verifiedDkimDomain } from "./inbound-classify.js";
+import { hasAutomationSign, soleFromAddress, verifiedDkimDomain } from "./inbound-classify.js";
 
 export interface ParsedInboundMail {
   from: string;
@@ -29,6 +29,8 @@ export interface ParsedInboundMail {
   automationSign: boolean;
   /** RK9-1368: `verifiedDkimDomain`. `headers` joins every `Authentication-Results`, and a sender can imitate a result inside one. */
   dkimDomain: string | null;
+  /** RK9-272: `soleFromAddress`. `from` is the first address of the last `From:` header. */
+  soleFrom: string | null;
 }
 
 function allAddresses(addr: AddressObject | AddressObject[] | undefined): string[] {
@@ -88,8 +90,8 @@ export async function parseInboundMime(rawMime: Buffer): Promise<ParsedInboundMa
   // `Authentication-Results` legitimately repeats (one per verifying filter —
   // OpenDKIM and the SPF policy service each add their own), unlike the
   // single-occurrence headers above — mailparser returns an array once a
-  // header key repeats. Join every occurrence so the fail-closed pass check
-  // in inbound-classify.ts sees results from all filters, not just the last.
+  // header key repeats. Join every occurrence. For the record only: a sender
+  // can imitate a result in here, so a trust decision reads `dkimDomain`.
   const authResults = rawHeaders.get("authentication-results");
   const authResultsValues = Array.isArray(authResults)
     ? authResults.filter((v): v is string => typeof v === "string")
@@ -138,5 +140,6 @@ export async function parseInboundMime(rawMime: Buffer): Promise<ParsedInboundMa
     contentType,
     automationSign: hasAutomationSign(parsed.headerLines),
     dkimDomain: verifiedDkimDomain(parsed.headerLines),
+    soleFrom: soleFromAddress(parsed.headerLines),
   };
 }

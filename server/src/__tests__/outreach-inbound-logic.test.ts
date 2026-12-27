@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mockMessages = vi.hoisted(() => ({ getMessageByRfc822Id: vi.fn(), getMessagesByRfc822Ids: vi.fn() }));
 const mockEvents = vi.hoisted(() => ({ recordEvent: vi.fn() }));
 const mockSuppressions = vi.hoisted(() => ({ addOutreachSuppression: vi.fn() }));
+const mockOptOutReview = vi.hoisted(() => ({ openOptOutReview: vi.fn() }));
 const mockInboundRouter = vi.hoisted(() => ({
   createInboundRouter: vi.fn(),
   extractReferencedMessageIds: vi.fn(),
@@ -13,6 +14,7 @@ const mockActivityLog = vi.hoisted(() => ({ logActivity: vi.fn() }));
 vi.mock("../services/outreach/messages.js", () => mockMessages);
 vi.mock("../services/outreach/events.js", () => mockEvents);
 vi.mock("../services/outreach/suppressions.js", () => mockSuppressions);
+vi.mock("../services/outreach/opt-out-review.js", () => mockOptOutReview);
 vi.mock("../services/email/inbound-router.js", () => mockInboundRouter);
 vi.mock("../middleware/logger.js", () => mockLogger);
 vi.mock("../services/activity-log.js", () => mockActivityLog);
@@ -27,7 +29,9 @@ const OWN_DOMAINS = { ownDomains: ["outreach.rk9.fi"] };
 let routeRows: Array<{ companyId: string }> = [];
 function fakeDb(): any {
   return {
-    select: () => ({ from: () => ({ where: () => Promise.resolve(routeRows) }) }),
+    select: () => ({
+      from: () => ({ where: () => Object.assign(Promise.resolve(routeRows), { limit: () => Promise.resolve(routeRows) }) }),
+    }),
   };
 }
 
@@ -73,15 +77,14 @@ const UNSUB_RAW = rawMime([
   "stop",
 ]);
 
-// RK9-206: the address-based (no-threading) unsub@ fallback requires a
-// passing Authentication-Results header — this fixture carries one so the
-// "falls back to a global suppression" test below still exercises that path.
+// RK9-272: the address-based (no-threading) unsub@ fallback requires a DKIM
+// pass aligned with `From:`. No SPF result: rk9-prod never delivers one.
 const UNSUB_AUTHENTICATED_RAW = rawMime([
   "From: prospect@example.com",
   "To: unsub@outreach.rk9.fi",
   "Subject: unsubscribe",
   "Message-ID: <unsub-2@example.com>",
-  "Authentication-Results: mail.outreach.rk9.fi; dkim=pass header.i=@example.com; spf=pass smtp.mailfrom=example.com",
+  "Authentication-Results: mail.outreach.rk9.fi; dkim=pass header.d=example.com header.i=@example.com",
   "",
   "stop",
 ]);
@@ -258,7 +261,7 @@ describe("processOutreachInboundMail", () => {
     expect(mockSuppressions.addOutreachSuppression).not.toHaveBeenCalled();
   });
 
-  it("falls back to a global suppression-by-email when unsub@ has no threading header and SPF+DKIM both pass", async () => {
+  it("falls back to a global suppression-by-email when unsub@ has no threading header and an aligned DKIM pass (RK9-272)", async () => {
     mockInboundRouter.extractReferencedMessageIds.mockReturnValue([]);
     mockSuppressions.addOutreachSuppression.mockResolvedValue({ entry: {}, created: true });
 
@@ -281,11 +284,11 @@ describe("processOutreachInboundMail", () => {
     expect(mockSuppressions.addOutreachSuppression).not.toHaveBeenCalled();
     expect(mockLogger.logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ from: "prospect@example.com" }),
-      expect.stringContaining("SPF/DKIM did not both pass"),
+      expect.stringContaining("no DKIM pass aligned with From"),
     );
   });
 
-  it("skips the address-based suppression when only one of SPF/DKIM passes (RK9-206, fail closed)", async () => {
+  it("skips the address-based suppression when DKIM fails, although SPF passes (fail closed)", async () => {
     mockInboundRouter.extractReferencedMessageIds.mockReturnValue([]);
 
     const result = await processOutreachInboundMail(fakeDb(), UNSUB_FAILED_AUTH_RAW, OWN_DOMAINS);

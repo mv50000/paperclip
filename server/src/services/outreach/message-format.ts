@@ -20,23 +20,22 @@ export interface UnsubscribeHeaders {
 }
 
 /**
- * RFC 8058 one-click unsubscribe headers. `unsubscribeBaseUrl` is the public
- * origin serving `GET/POST /u/:token` (Caddy in front of Paperclip or
- * rk9-prod); `domain` is the sender identity's own domain, used for the
- * `mailto:` fallback most clients show alongside the link.
+ * Public opt-out link of one message. `unsubscribeBaseUrl` is the origin that
+ * serves `GET/POST /u/:token` (Caddy in front of Paperclip or rk9-prod).
  */
 export function buildUnsubscribeUrl(unsubscribeBaseUrl: string, token: string): string {
   return `${unsubscribeBaseUrl.replace(/\/+$/, "")}/u/${token}`;
 }
 
-export function buildUnsubscribeHeaders(
-  domain: string,
-  unsubscribeBaseUrl: string,
-  token: string,
-): UnsubscribeHeaders {
-  const url = buildUnsubscribeUrl(unsubscribeBaseUrl, token);
+/**
+ * RFC 8058 one-click unsubscribe headers. The HTTPS link is the only target on
+ * purpose (RK9-272). Do not add a `mailto:unsub@` entry back: a mail opt-out
+ * works only when the sender's domain signed it with DKIM, and the client shows
+ * success for the others too, although they wait for a human.
+ */
+export function buildUnsubscribeHeaders(unsubscribeBaseUrl: string, token: string): UnsubscribeHeaders {
   return {
-    listUnsubscribe: `<mailto:unsub@${domain}>, <${url}>`,
+    listUnsubscribe: `<${buildUnsubscribeUrl(unsubscribeBaseUrl, token)}>`,
     listUnsubscribePost: "List-Unsubscribe=One-Click",
   };
 }
