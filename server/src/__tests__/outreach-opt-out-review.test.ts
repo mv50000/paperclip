@@ -16,7 +16,7 @@ import {
 } from "@paperclipai/db";
 import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
 import { buildOutreachDigest } from "../services/outreach/metrics.ts";
-import { MAX_OPEN_OPT_OUT_REVIEWS, OPT_OUT_REVIEW_ORIGIN_KIND } from "../services/outreach/opt-out-review.ts";
+import { MAX_OPEN_UNKNOWN_SENDER_REVIEWS, OPT_OUT_REVIEW_ORIGIN_KIND } from "../services/outreach/opt-out-review.ts";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
 
 const DOMAIN = "outreach.rk9.fi";
@@ -100,7 +100,7 @@ describe("mail opt-out to unsub@", () => {
     expect(rest).toHaveLength(0);
     expect(issue).toMatchObject({ companyId: rk9, status: "todo", priority: "high", assigneeAgentId: null });
     expect(issue.identifier).toMatch(/^RKN-\d+$/);
-    expect(issue.description).toContain("Putki Oy (info@putki.example)");
+    expect(issue.description).toContain("`info@putki.example` (`Putki Oy`)");
 
     const digest = await buildOutreachDigest(db);
     expect(digest.text).toContain(`Opt-out käsittelemättä 1: ${issue.identifier}`);
@@ -154,12 +154,50 @@ describe("mail opt-out to unsub@", () => {
     expect(await db.select().from(issueComments)).toHaveLength(1);
   });
 
-  it("past the limit, a request becomes a comment instead of an issue", async () => {
-    for (let i = 0; i < MAX_OPEN_OPT_OUT_REVIEWS + 2; i += 1) await send(`a${i}@tuntematon.example`);
-    expect(await reviews()).toHaveLength(MAX_OPEN_OPT_OUT_REVIEWS);
+  it("a flood of unknown senders fills one shared issue and never hides a prospect", async () => {
+    for (let i = 0; i < MAX_OPEN_UNKNOWN_SENDER_REVIEWS + 3; i += 1) await send(`a${i}@tuntematon.example`);
+    expect(await reviews()).toHaveLength(MAX_OPEN_UNKNOWN_SENDER_REVIEWS + 1);
     const comments = await db.select().from(issueComments);
     expect(comments).toHaveLength(2);
-    expect(comments.map((c) => c.body).join()).toContain(`a${MAX_OPEN_OPT_OUT_REVIEWS}@tuntematon.example`);
+    const shared = (await reviews()).find((issue) => issue.id === comments[0].issueId)!;
+    expect(shared.title).toContain("tuntemattomia lähettäjiä");
+    expect(shared.companyId).toBe(saa);
+
+    await db.insert(outreachProspects).values({ companyId: saa, orgName: "Kampaamo", email: "info@kampaamo.example", source: "test" });
+    await send("info@kampaamo.example");
+    const own = (await reviews()).find((issue) => issue.title.includes("info@kampaamo.example"))!;
+    expect(own.companyId).toBe(saa);
+    expect((await buildOutreachDigest(db)).text).toContain(`Opt-out käsittelemättä 22: ${own.identifier},`);
+  });
+
+  it("invented local parts on a prospect's domain share one issue", async () => {
+    for (let i = 0; i < 4; i += 1) await send(`a${i}@putki.example`);
+    expect(await reviews()).toHaveLength(1);
+  });
+
+  it.each([
+    ["signed", "putki.example"],
+    ["unsigned", undefined],
+  ])("a colleague's %s repeat opens a new issue after the first one was closed", async (_name, signedBy) => {
+    await send("matti@putki.example", { signedBy: "putki.example" });
+    await db.update(issues).set({ status: "done" });
+    await send("matti@putki.example", { signedBy });
+    expect((await reviews()).filter((issue) => issue.status === "todo")).toHaveLength(1);
+  });
+
+  it("finds the prospect on the parent domain, in every company that has one", async () => {
+    await db.insert(outreachProspects).values({ companyId: saa, orgName: "Putki Forssa", email: "forssa@putki.example", source: "test" });
+    await send("matti@posti.putki.example");
+    const rows = await reviews();
+    expect(rows.map((r) => r.companyId).sort()).toEqual([rk9, saa].sort());
+    expect(rows.find((r) => r.companyId === rk9)!.description).not.toContain("forssa@putki.example");
+  });
+
+  it("keeps sender markup out of the title and inert in the description", async () => {
+    await send('"@CEO <img src=x> https://evil.example `x`"@junk.example');
+    const [issue] = await reviews();
+    expect(issue.title).not.toContain("evil");
+    expect(issue.description).not.toContain("`x`");
   });
 
   it("does not let the subject add a table row", async () => {

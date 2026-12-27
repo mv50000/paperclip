@@ -214,14 +214,24 @@ The rule now:
 - **One plain `From:`** (`soleFromAddress`): DKIM signs the lowest `From:`
   header. A second one above it would show a victim's address under a valid
   signature of the same mailbox provider.
+- **Header name.** `verifiedDkimDomain` accepts only the exact spelling
+  `Authentication-Results:`. The rule on rk9-prod is
+  `/^Authentication-Results:/i`, and in a Postfix pcre table the `i` flag turns
+  case-insensitivity **off**. A forged `authentication-results:` therefore
+  reaches Paperclip. On unsigned mail it is the topmost result, because
+  OpenDKIM adds a header only when there is a signature. Keep the check in the
+  code strict after the relay rule is repaired, too.
 - **Review issue** (`opt-out-review.ts`): origin kind
-  `outreach_opt_out_review`, status `todo`, priority `high`, no assignee. It
-  goes to the company whose prospect has the address or the mail domain. If no
-  prospect matches, it goes to the company of the `unsub` row in
-  `email_routes`, and without such a row to the company with the oldest route
-  on our domain. A sender has at most one open issue. After 20 open issues in a
-  company, a request becomes a comment on the newest one, because a forged
-  sender costs nothing. The daily digest lists the open issues.
+  `outreach_opt_out_review`, status `todo`, priority `high`, no assignee. Each
+  company that has a prospect with the address, on its mail domain or on a
+  parent of that domain gets one. If no prospect matches, the issue goes to the
+  company of the `unsub` row in `email_routes`, and without such a row to the
+  company with the oldest route on our domain. A sender, or a prospect's mail
+  domain, has at most one open issue per company.
+- **Flood limit.** A forged sender costs nothing. After 20 open issues of
+  unknown senders, the next ones share one issue as comments (at most 200). A
+  sender that matches a prospect always gets an issue, and the daily digest
+  lists it first.
 
 Known limits:
 
@@ -455,7 +465,7 @@ before merge. Findings and disposition:
   foreign/unconfigured domain never reaching `addOutreachSuppression` (H1),
   a discarded `recordEvent` failure getting logged (L1), and the
   address-based unsub@ fallback skipping `addOutreachSuppression` when
-  `Authentication-Results` is missing or SPF/DKIM don't both pass (RK9-206).
+  the sender has no aligned DKIM pass (RK9-272).
 - `outreach-inbound-route.test.ts` — HTTP layer: 401 on bad signature (before
   any parsing) with a generic body (L2), 413 over 5 MB, 200 that echoes the
   classifier outcome, 200 (never a retry-triggering 5xx) when processing

@@ -280,8 +280,24 @@ describe("isAuthenticatedSender on parsed mail (RK9-272)", () => {
     ["a group", [pass("gmail.com"), "From: ryhma: uhri@gmail.com;"]],
     ["an encoded address", [pass("gmail.com"), "From: =?utf-8?B?VWhyaSA8dWhyaUBnbWFpbC5jb20+?="]],
     ["no From", [pass("gmail.com")]],
+    ["a forged lower-case result", [pass("gmail.com").replace("Authentication-Results", "authentication-results"), "From: uhri@gmail.com"]],
+    ["a forged upper-case result", [pass("gmail.com").replace("Authentication-Results", "AUTHENTICATION-RESULTS"), "From: uhri@gmail.com"]],
+    ["a forged result with a space before the colon", [pass("gmail.com").replace("Results:", "Results :"), "From: uhri@gmail.com"]],
   ])("rejects: %s", async (_name, headers) => {
     expect(await check(...headers)).toBe(false);
+  });
+});
+
+describe("soleFromAddress cost (RK9-272)", () => {
+  it.each([
+    ["spaces", " ".repeat(100_000) + "x"],
+    ["folded spaces", `${" ".repeat(900)}\r\n`.repeat(100) + " x"],
+    ["letters", "a".repeat(100_000)],
+  ])("does not backtrack on a From line of 100 KB: %s", async (_name, value) => {
+    const started = performance.now();
+    const parsed = await parseInboundMime(raw([`From: ${value}`, "To: unsub@outreach.rk9.fi", "", "x"]));
+    expect(parsed.soleFrom).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 

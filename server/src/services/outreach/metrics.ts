@@ -315,7 +315,7 @@ export interface OutreachDigest {
   openRepliesTotal: number;
   /** The oldest of them, at most `DIGEST_OPEN_REPLIES_SHOWN`: a mail flood must not grow the digest. */
   openReplies: OutreachOpenReply[];
-  /** RK9-272: open issues of opt-out requests that a human must apply, oldest first, across all companies. See `opt-out-review.ts`. */
+  /** RK9-272: open issues of opt-out requests that a human must apply, across all companies. Known prospects first, then oldest first. See `opt-out-review.ts`. */
   openOptOutReviews: string[];
   /** Ready-to-send Finnish message text — the host cron script's only job is `rk9_telegram_send "$(curl ... | jq -r .text)"`. */
   text: string;
@@ -532,7 +532,8 @@ async function listOpenOptOutReviews(db: Db): Promise<string[]> {
         visibleIssueCondition(),
       ),
     )
-    .orderBy(issues.createdAt);
+    // A sender that matches a prospect first: spam from strangers must not hide it.
+    .orderBy(sql`${issues.originId} is null`, issues.createdAt);
   return rows.map((r) => r.identifier ?? "?");
 }
 

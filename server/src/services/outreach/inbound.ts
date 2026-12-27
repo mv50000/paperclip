@@ -295,26 +295,27 @@ export async function processOutreachInboundMail(
       // human: the sender got a 250 and believes that it succeeded.
       const { ownDomains } = opts;
       if (!parsed.from) {
-        const reviewIssueId = await openOptOutReview(db, { parsed, reason: "no_sender", ownDomains });
-        return { outcome: "unsubscribe_skipped_no_sender", detail: { reviewIssueId } };
+        const reviewIssueIds = await openOptOutReview(db, { parsed, reason: "no_sender", ownDomains });
+        return { outcome: "unsubscribe_skipped_no_sender", detail: { reviewIssueIds } };
       }
       if (!isAuthenticatedSender(parsed)) {
         logger.warn(
           { from: parsed.from, to: parsed.to, cc: parsed.cc, dkimDomain: parsed.dkimDomain },
           "outreach inbound: skipped unsub@ suppression-by-email, no DKIM pass aligned with From",
         );
-        const reviewIssueId = await openOptOutReview(db, { parsed, reason: "unauthenticated", ownDomains });
-        return { outcome: "unsubscribe_skipped_unauthenticated", detail: { reviewIssueId } };
+        const reviewIssueIds = await openOptOutReview(db, { parsed, reason: "unauthenticated", ownDomains });
+        return { outcome: "unsubscribe_skipped_unauthenticated", detail: { reviewIssueIds } };
       }
       const email = normalizeEmail(parsed.from);
-      const { created } = await addOutreachSuppression(db, {
+      await addOutreachSuppression(db, {
         email,
         reason: "unsubscribe",
         note: "inbound unsub@ mailto (no message threading)",
       });
       // We wrote to info@, a person answered from their own address: the entry
       // above stops nothing, so a human must find the address that we used.
-      if (created && !(await isProspectEmail(db, email))) {
+      // Runs for a repeated request too: the first issue may be closed already.
+      if (!(await isProspectEmail(db, email))) {
         await openOptOutReview(db, { parsed, reason: "sender_not_a_prospect", ownDomains });
       }
       return { outcome: "unsubscribed_by_email" };

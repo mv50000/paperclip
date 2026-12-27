@@ -80,7 +80,9 @@ export function hasUnsubscribeRecipient(recipients: string[], ownDomains: string
   );
 }
 
-const SOLE_FROM_RE = /^from:\s*(?:[^<>]*<([^<>()"',;:\s@]+@[a-z0-9.-]+)>|([^<>()"',;:\s@]+@[a-z0-9.-]+))\s*$/i;
+const MAX_FROM_LINE_CHARS = 1000;
+/** For a trimmed value. Two adjacent quantifiers that both take whitespace would backtrack in O(n^2). */
+const SOLE_FROM_RE = /^(?:[^<>]*<([^<>()"',;:\s@]+@[a-z0-9.-]+)>|([^<>()"',;:\s@]+@[a-z0-9.-]+))$/i;
 
 /**
  * RK9-272: the author address, or null when the mail does not name exactly one
@@ -89,8 +91,9 @@ const SOLE_FROM_RE = /^from:\s*(?:[^<>]*<([^<>()"',;:\s@]+@[a-z0-9.-]+)>|([^<>()
  */
 export function soleFromAddress(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): string | null {
   const lines = headerLines?.filter(({ key }) => key.toLowerCase() === "from") ?? [];
-  if (lines.length !== 1) return null;
-  const match = lines[0].line.match(SOLE_FROM_RE);
+  if (lines.length !== 1 || lines[0].line.length > MAX_FROM_LINE_CHARS) return null;
+  const { line } = lines[0];
+  const match = line.slice(line.indexOf(":") + 1).trim().match(SOLE_FROM_RE);
   return (match?.[1] ?? match?.[2])?.toLowerCase() ?? null;
 }
 
@@ -216,7 +219,7 @@ export function hasAutomationSign(headerLines: ReadonlyArray<{ key: string; line
 }
 
 const DKIM_PASS_LINE_RE =
-  /^authentication-results:\s*[a-z0-9.-]+;\s*dkim=pass\s+(?:\([^()]*\)\s+)?header\.d=([a-z0-9.-]+)(?=\s|$)/i;
+  /^Authentication-Results:\s*[a-zA-Z0-9.-]+;\s*dkim=pass\s+(?:\([^()]*\)\s+)?header\.d=([a-zA-Z0-9.-]+)(?=\s|$)/;
 
 /**
  * RK9-1368: the domain whose DKIM key signed this mail (`d=`), or null.
@@ -228,6 +231,11 @@ const DKIM_PASS_LINE_RE =
  * own result. Nothing a sender controls stands before the first `header.d`,
  * and `d=` itself is the domain whose key was checked. The price: a mail that
  * another domain signed first gives that domain.
+ *
+ * The header name must have exactly the spelling that OpenDKIM writes
+ * (RK9-272). The relay deletes a sender's own header in that spelling only (the
+ * `i` flag of a Postfix pcre table turns case-insensitivity OFF), and OpenDKIM
+ * writes nothing for unsigned mail, so another spelling on top is a forgery.
  *
  * SPF is not read: the relay deletes its own SPF header (security audit I-24),
  * and `smtp.mailfrom` can be imitated in the same way.
