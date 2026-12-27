@@ -227,10 +227,11 @@ The rule now:
   parent of that domain gets one. If no prospect matches, the issue goes to the
   company of the `unsub` row in `email_routes`, and without such a row to the
   company with the oldest route on our domain. No issue opens when every
-  prospect address that the request can mean is on the suppression list already.
+  prospect that this lookup finds is on the suppression list already. An active
+  prospect on a subdomain of the sender's domain is not found.
 - **One issue per prospect.** A company has at most two open issues for one
   prospect address or one prospect mail domain: one for authenticated requests
-  and one for the others, so a forged request never covers a real one. The key
+  and one for the others, so a forged request never covers an authenticated one. The key
   comes from our prospect, not from the sender's text (`prospectFingerprint`),
   because a sender can invent addresses and subdomains without end. Another
   sender or subject becomes a comment (at most 200). A plain repeat adds nothing.
