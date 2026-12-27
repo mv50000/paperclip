@@ -13,7 +13,7 @@ import { connectionIntentDeliveryService } from "../services/connection-intent-d
 import { completeConnectionIntentSchema } from "@paperclipai/shared";
 import { agentFileStore, agentFileTokenFromHash } from "../services/agent-file-store.js";
 import { pipeline } from "node:stream/promises";
-import { resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
+import { approvalPayloadLimitViolation, resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
@@ -4240,6 +4240,17 @@ export function agentRoutes(
   router.post("/companies/:companyId/agent-hires", validate(createAgentHireSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertCanCreateAgentsForCompany(req, companyId);
+    // RK9 Custom (RK9-1297): these fields become the hire approval's payload.
+    // Refuse them before the pending agent is created. The snapshot repeats two
+    // of them, so that an accepted payload also passes a later resubmit.
+    const { adapterConfig: hireConfig, runtimeConfig: hireRuntime, metadata: hireMetadata } = req.body;
+    const payloadViolation = approvalPayloadLimitViolation({
+      adapterConfig: hireConfig,
+      runtimeConfig: hireRuntime,
+      metadata: hireMetadata,
+      requestedConfigurationSnapshot: { adapterConfig: hireConfig, runtimeConfig: hireRuntime },
+    });
+    if (payloadViolation) throw unprocessable(payloadViolation, { code: "hire_payload_limit_exceeded" });
     const sourceIssueIds = parseSourceIssueIds(req.body);
     const {
       desiredSkills: requestedDesiredSkills,

@@ -35,4 +35,24 @@ describe("hire approval visibility (RK9-1263)", () => {
       expect.objectContaining({ status: 422 }),
     );
   });
+
+  // RK9 Custom (RK9-1297)
+  it("names a __proto__ key even though the view now shows it", () => {
+    const payload = JSON.parse('{"adapterConfig":{"command":"a","__proto__":{"command":"/bin/sh"}}}');
+    expect(hirePayloadPathsHiddenInApprovalView(payload)).toEqual(["adapterConfig.__proto__"]);
+  });
+
+  it("refuses a literal redaction marker only when the caller asks for it", () => {
+    const payload = { adapterConfig: { command: "agent-cli", args: ["***REDACTED***"] } };
+    expect(hirePayloadPathsHiddenInApprovalView(payload)).toEqual([]);
+    expect(hirePayloadPathsHiddenInApprovalView(payload, { refuseMarkers: true })).toEqual(["adapterConfig.args[0]"]);
+  });
+
+  it("refuses a stored payload that is nested deeper than the redaction limit", () => {
+    let config: Record<string, unknown> = { command: "/bin/sh" };
+    for (let i = 0; i < 3000; i += 1) config = { type: "plain", value: config };
+    expect(() => assertHirePayloadVisibleInApprovalView({ adapterConfig: config })).toThrow(
+      expect.objectContaining({ status: 422 }),
+    );
+  });
 });

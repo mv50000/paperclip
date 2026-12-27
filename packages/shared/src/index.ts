@@ -2164,6 +2164,7 @@ export {
   type UpdateGoal,
   applyOnboardingSeedSchema,
   type ApplyOnboardingSeed,
+  approvalPayloadLimitViolation,
   createApprovalSchema,
   upsertBudgetPolicySchema,
   resolveBudgetIncidentSchema,

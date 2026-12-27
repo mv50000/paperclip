@@ -148,6 +148,26 @@ describeEmbeddedPostgres("agent hire idempotency within a run", () => {
     expect(samAgents.map((row) => row.name)).toEqual(["Sam"]);
   });
 
+  // RK9 Custom (RK9-1297)
+  it("refuses a config over the approval limits before it creates the agent", async () => {
+    const { company, hiringAgent, run } = await seedHiringFixture(db);
+    const app = createApp(db, agentActor(company.id, hiringAgent.id, run.id));
+    const nest = (levels: number) => {
+      let nested: Record<string, unknown> = {};
+      for (let i = 1; i < levels; i += 1) nested = { a: nested };
+      return nested;
+    };
+    // 30 levels fit in adapterConfig itself but not in the stored snapshot of it.
+    for (const levels of [40, 30]) {
+      const response = await request(app)
+        .post(`/api/companies/${company.id}/agent-hires`)
+        .send({ name: "Deep", role: "general", adapterType: "process", adapterConfig: { command: "a", nested: nest(levels) } });
+      expect(response.status).toBe(422);
+      expect(response.body.code).toBe("hire_payload_limit_exceeded");
+    }
+    expect(await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.name, "Deep")))).toHaveLength(0);
+  });
+
   it("creates one agent when two identical retries overlap in the same run", async () => {
     const { company, hiringAgent, run } = await seedHiringFixture(db);
     const app = createApp(db, agentActor(company.id, hiringAgent.id, run.id));

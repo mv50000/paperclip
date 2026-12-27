@@ -1,4 +1,6 @@
+import { Writable } from "node:stream";
 import express from "express";
+import pino from "pino";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -9,6 +11,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
+import { createHttpLogger } from "../middleware/logger.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { approvalService } from "../services/approvals.ts";
 
@@ -290,5 +293,71 @@ describeEmbeddedPostgres("hire approval view matches the applied adapterConfig",
     const hired = await hiredAgents(companyId);
     expect(hired).toHaveLength(1);
     expect(hired[0]!.adapterConfig).toEqual(viewed.body.payload.adapterConfig);
+  });
+
+  // RK9 Custom (RK9-1297)
+  it("lists the company's approvals when an old payload is nested very deep", async () => {
+    const companyId = await seedCompany();
+    const app = createApp(companyId);
+    let nested: Record<string, unknown> = { note: "leaf" };
+    for (let i = 0; i < 2000; i += 1) nested = { type: "plain", value: nested };
+    // Stored directly: the route refuses this payload today.
+    const [deep] = await db.insert(approvals).values({
+      companyId,
+      type: "hire_agent",
+      status: "pending",
+      payload: { name: "Deep", adapterType: "process", adapterConfig: { command: "agent-cli", nested } },
+    }).returning();
+
+    const list = await request(app).get(`/api/companies/${companyId}/approvals`);
+    expect(list.status).toBe(200);
+    expect(list.body[0].payload.adapterConfig.command).toBe("agent-cli");
+    expect(JSON.stringify(list.body)).toContain("***REDACTED***");
+
+    const approved = await request(app).post(`/api/approvals/${deep!.id}/approve`).send({});
+    expect(approved.status).toBe(422);
+    expect(await hiredAgents(companyId)).toHaveLength(0);
+  });
+
+  it("keeps the payload out of the log when an approval or agent insert fails", async () => {
+    const companyId = await seedCompany();
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express().use(createHttpLogger(pino({}, stream))).use(createApp(companyId));
+    const created = await request(app).post(`/api/companies/${companyId}/approvals`).send({
+      type: "hire_agent",
+      requestedByAgentId: randomUUID(),
+      payload: { name: "H", adapterType: "process", adapterConfig: { command: "a", args: ["-p", "args-canary"] } },
+    });
+    expect(created.status).toBe(500);
+
+    // The budget does not fit the agents table, so the insert at approval fails.
+    const stored = await request(app).post(`/api/companies/${companyId}/approvals`).send({
+      type: "hire_agent",
+      payload: {
+        name: "H",
+        adapterType: "process",
+        adapterConfig: { command: "a", args: ["-p", "args-canary"] },
+        budgetMonthlyCents: 3_000_000_000,
+      },
+    });
+    expect(stored.status).toBe(201);
+    expect((await request(app).post(`/api/approvals/${stored.body.id}/approve`).send({})).status).toBe(500);
+    expect(chunks.join("").match(/500 — request failed/g)).toHaveLength(2);
+    expect(chunks.join("")).not.toContain("args-canary");
+  });
+
+  it.each([
+    ["request_board_approval", '{"a":'.repeat(2000) + "1" + "}".repeat(2000), 400],
+    ["hire_agent", '{"adapterConfig":{"command":"a","__proto__":{"command":"/bin/sh"}}}', 400],
+    ["hire_agent", '{"adapterConfig":{"command":"a","args":["***REDACTED***"]}}', 422],
+  ])("refuses to store a %s payload %#", async (type, payload, status) => {
+    const companyId = await seedCompany();
+    const created = await request(createApp(companyId))
+      .post(`/api/companies/${companyId}/approvals`)
+      .set("Content-Type", "application/json")
+      .send(`{"type":"${type}","payload":${payload}}`);
+    expect(created.status).toBe(status);
+    expect(await storedApprovals(companyId)).toHaveLength(0);
   });
 });

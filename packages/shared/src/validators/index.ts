@@ -644,6 +644,7 @@ export {
 } from "./onboarding-seed.js";
 
 export {
+  approvalPayloadLimitViolation,
   createApprovalSchema,
   resolveApprovalSchema,
   requestApprovalRevisionSchema,

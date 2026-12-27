@@ -1,4 +1,5 @@
 import { UserPlus, Lightbulb, ShieldAlert, ShieldCheck, Mail, Mic } from "lucide-react";
+import { HireAdapterCommand, visibleName } from "./HireAdapterCommand";
 import { MarkdownBody } from "./MarkdownBody";
 import { formatCents } from "../lib/utils";
 
@@ -114,14 +115,14 @@ export function HireAgentPayload({ payload }: { payload: Record<string, unknown>
           <span className="text-muted-foreground">{String(payload.capabilities)}</span>
         </div>
       )}
-      {!!payload.adapterType && (
-        <div className="flex items-center gap-2">
-          <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs">Adapter</span>
-          <span className="font-mono text-xs bg-muted px-1.5 py-0.5 rounded">
-            {String(payload.adapterType)}
-          </span>
-        </div>
-      )}
+      {/* RK9 Custom (RK9-1297): the server hires on "process" when the type is missing */}
+      <div className="flex items-center gap-2">
+        <span className="text-muted-foreground w-20 sm:w-24 shrink-0 text-xs">Adapter</span>
+        <span className="font-mono text-xs bg-muted px-1.5 py-0.5 rounded">
+          {visibleName(String(payload.adapterType ?? "process"))}
+        </span>
+      </div>
+      <HireAdapterCommand payload={payload} />
       <SkillList values={payload.desiredSkills} />
     </div>
   );

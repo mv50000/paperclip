@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { unprocessable } from "../errors.js";
-import { redactEventPayload } from "../redaction.js";
+import {
+  MAX_REDACTION_DEPTH,
+  REDACTED_EVENT_VALUE,
+  redactEventPayload,
+} from "../redaction.js";
 
 const MAX_REPORTED_PATHS = 10;
 
@@ -50,6 +54,34 @@ function collectChangedPaths(
 }
 
 /**
+ * RK9 Custom (RK9-1297): paths that the view shows as stored but that still
+ * mislead the approver. A `__proto__` key can turn into inherited config when
+ * the hire is applied. With `refuseMarkers`, a literal redaction marker is
+ * refused too, because it looks like a value that the view hid.
+ */
+function collectMisleadingPaths(
+  value: unknown,
+  path: string,
+  depth: number,
+  refuseMarkers: boolean,
+  out: string[],
+): void {
+  // Anything deeper is already reported as a difference from the view.
+  if (out.length >= MAX_REPORTED_PATHS || depth > MAX_REDACTION_DEPTH) return;
+  if (refuseMarkers && typeof value === "string" && value.includes(REDACTED_EVENT_VALUE)) {
+    out.push(path);
+    return;
+  }
+  if (!isRecordLike(value)) return;
+  for (const [key, child] of Object.entries(value)) {
+    const childPath = formatPath(path, key, Array.isArray(value));
+    if (key === "__proto__") out.push(childPath);
+    else collectMisleadingPaths(child, childPath, depth + 1, refuseMarkers, out);
+    if (out.length >= MAX_REPORTED_PATHS) return;
+  }
+}
+
+/**
  * Paths of a stored hire payload that the approval view would not show as
  * stored.
  *
@@ -61,22 +93,27 @@ function collectChangedPaths(
  */
 export function hirePayloadPathsHiddenInApprovalView(
   payload: Record<string, unknown>,
+  options: { refuseMarkers?: boolean } = {},
 ): string[] {
   const shown = redactEventPayload(payload) ?? {};
   const out: string[] = [];
   collectChangedPaths(payload, shown, "", out);
-  return out;
+  collectMisleadingPaths(payload, "", 1, options.refuseMarkers ?? false, out);
+  return [...new Set(out)];
 }
 
 /**
  * Fail closed when the approval view of a hire payload would differ from the
  * payload that the approval applies. Secret values belong in `secret_ref`
- * bindings, which the view shows unchanged.
+ * bindings, which the view shows unchanged. `refuseMarkers` is for payloads
+ * that a caller submits; the server's own hire path stores redacted copies, so
+ * the check at approval time must accept a marker.
  */
 export function assertHirePayloadVisibleInApprovalView(
   payload: Record<string, unknown>,
+  options: { refuseMarkers?: boolean } = {},
 ): void {
-  const paths = hirePayloadPathsHiddenInApprovalView(payload);
+  const paths = hirePayloadPathsHiddenInApprovalView(payload, options);
   if (paths.length === 0) return;
   throw unprocessable(
     "The hire approval payload contains values that the approval view would redact or hide, so the approver could not see what runs. " +

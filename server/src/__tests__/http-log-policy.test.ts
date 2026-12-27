@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isApprovalPayloadHttpRequest,
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
   shouldSilenceHttpSuccessLog,
@@ -186,5 +187,24 @@ describe("shouldSilenceHttpSuccessLog", () => {
         404,
       ),
     ).toBe(false);
+  });
+
+  // RK9 Custom (RK9-1297)
+  it("covers the routes that take an approval payload", () => {
+    for (const path of [
+      "/api/companies/c1/approvals",
+      "/API/companies/c1/Agent-Hires/?x=1",
+      "http://host.invalid/api/approvals/a1/resubmit",
+      "/api/approvals/a1/approve",
+      "/api/agents/g1/approve",
+      "/api/approvals/a1/reject",
+      "/api/approvals/a1/request-revision",
+    ]) {
+      expect(isApprovalPayloadHttpRequest("POST", path)).toBe(true);
+      expect(isApprovalPayloadHttpRequest("GET", path)).toBe(false);
+    }
+    for (const path of [undefined, "/api/agents/g1/pause", "/api/approvals/a1/comments", "/api/companies/c1/issues"]) {
+      expect(isApprovalPayloadHttpRequest("POST", path)).toBe(false);
+    }
   });
 });
