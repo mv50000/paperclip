@@ -15,7 +15,7 @@
 // Secrets are cached in memory for 5 minutes so a webhook flood doesn't hit
 // the DB on every request.
 
-import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -373,11 +373,6 @@ export function createInboundRouter(
     // parked in backlog for periodic human triage.
     const junk = classifyInbound({ from, headers: data.headers });
 
-    // Threading: if this message references a prior message we already hold
-    // (our outbound reply's SES message-id, or an earlier inbound's MIME
-    // Message-ID), link it onto that issue instead of opening a duplicate.
-    const thread = await findThreadParent(companyId, data.headers, outreachProspectId);
-
     type TxOutcome =
       | { kind: "ignored" }
       /** Persisted, but no route exists to open an issue or assign an owner. */
@@ -414,8 +409,6 @@ export function createInboundRouter(
           status: "received",
           classification: junk.automated ? "automated" : null,
           receivedAt: new Date(event.created_at ?? Date.now()),
-          issueId: thread?.issue.id ?? null,
-          inReplyToId: thread?.parentMessageId ?? null,
         })
         .onConflictDoNothing({
           target: [rk9EmailMessages.companyId, rk9EmailMessages.providerMessageId],
@@ -426,7 +419,18 @@ export function createInboundRouter(
         return { kind: "ignored" };
       }
 
+      // Threading: if this message references a prior message we already hold
+      // (our outbound reply's SES message-id, or an earlier inbound's MIME
+      // Message-ID), link it onto that issue instead of opening a duplicate.
+      // After the insert, which locks the route's agent row: an agent deletion
+      // locks the agent before its issues, and the other order can deadlock.
+      const thread = await findThreadParent(tx, companyId, data.headers, outreachProspectId);
+
       if (thread) {
+        await tx
+          .update(rk9EmailMessages)
+          .set({ issueId: thread.issue.id, inReplyToId: thread.parentMessageId })
+          .where(eq(rk9EmailMessages.id, persisted.id));
         // Reply on an existing thread: no new issue, no auto-reply. Leave a
         // metadata-only comment so the assignee finds the new body.
         await tx.insert(issueComments).values({
@@ -599,8 +603,13 @@ export function createInboundRouter(
    * RK9-1023: an outreach reply joins only an issue of its own prospect. The
    * sender writes the References header, so without this a reply could land on
    * another prospect's issue and be closed when that prospect refuses.
+   *
+   * RK9-1367: runs in the transaction that stores the message, and locks the
+   * issue. A close that runs at the same time either finishes first, and the
+   * message opens a fresh issue, or waits until the message is on the issue.
    */
   async function findThreadParent(
+    tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
     companyId: string,
     headers: Record<string, string> | undefined,
     outreachProspectId: string | null,
@@ -614,7 +623,7 @@ export function createInboundRouter(
     const locals = inner.map((s) => s.split("@")[0]).filter((s) => s.length > 0);
     const providerCandidates = [...new Set([...inner, ...locals])];
 
-    const rows = await db
+    const rows = await tx
       .select({
         id: rk9EmailMessages.id,
         issueId: rk9EmailMessages.issueId,
@@ -631,7 +640,7 @@ export function createInboundRouter(
           outreachProspectId
             ? inArray(
                 rk9EmailMessages.issueId,
-                db
+                tx
                   .select({ id: issues.id })
                   .from(issues)
                   .where(and(eq(issues.companyId, companyId), eq(issues.originId, outreachProspectId))),
@@ -644,17 +653,25 @@ export function createInboundRouter(
     const parent = rows[0];
     if (!parent?.issueId) return null;
 
-    const [issue] = await db
+    const [issue] = await tx
       .select({
         id: issues.id,
         assigneeAgentId: issues.assigneeAgentId,
         status: issues.status,
       })
       .from(issues)
-      // RK9 Custom (RK9-701): a reply to a hidden issue's thread is not matched to that issue.
-      .where(and(eq(issues.id, parent.issueId), visibleIssueCondition()));
+      .where(
+        and(
+          eq(issues.id, parent.issueId),
+          // In the query, so that Postgres checks it again after a lock wait
+          // and an issue that is already closed is never locked.
+          notInArray(issues.status, ["done", "cancelled"]),
+          // RK9 Custom (RK9-701): a reply to a hidden issue's thread is not matched to that issue.
+          visibleIssueCondition(),
+        ),
+      )
+      .for("no key update");
     if (!issue) return null;
-    if (issue.status === "done" || issue.status === "cancelled") return null;
 
     return { issue, parentMessageId: parent.id };
   }

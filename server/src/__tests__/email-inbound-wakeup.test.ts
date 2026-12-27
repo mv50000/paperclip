@@ -40,7 +40,7 @@ function fakeDb() {
   const makeSelectChain = () => {
     const result = selectQueue.shift() ?? [];
     const chain: Record<string, unknown> = {};
-    for (const m of ["from", "where", "orderBy", "limit"]) {
+    for (const m of ["from", "where", "orderBy", "limit", "for"]) {
       chain[m] = () => chain;
     }
     chain.then = (resolve: (v: unknown) => void) => resolve(result);
@@ -233,7 +233,7 @@ describe("inbound reply threading", () => {
   }
 
   it("links a referenced reply onto the existing issue and wakes its assignee", async () => {
-    const { db, selectQueue, inserts, insertReturning } = fakeDb();
+    const { db, selectQueue, inserts, insertReturning, updates } = fakeDb();
     selectQueue.push([config]);
     selectQueue.push([route]);
     // findThreadParent: parent message lookup, then its issue
@@ -251,9 +251,8 @@ describe("inbound reply threading", () => {
     expect(comment?.values.issueId).toBe("issue-1");
     expect(String(comment?.values.body)).not.toContain("Tarvitsen apua");
     // The linked message rides the thread.
-    const msg = inserts.find((i) => i.table === rk9EmailMessages);
-    expect(msg?.values.issueId).toBe("issue-1");
-    expect(msg?.values.inReplyToId).toBe("msg-out-1");
+    const link = updates.find((u) => u.table === rk9EmailMessages);
+    expect(link?.set).toEqual({ issueId: "issue-1", inReplyToId: "msg-out-1" });
 
     await flushImmediates();
     expect(mockMaybeSendAutoReply).not.toHaveBeenCalled();
@@ -272,7 +271,7 @@ describe("inbound reply threading", () => {
     selectQueue.push([config]);
     selectQueue.push([route]);
     selectQueue.push([{ id: "msg-out-1", issueId: "issue-1" }]);
-    selectQueue.push([{ id: "issue-1", assigneeAgentId: AGENT, status: "done" }]);
+    selectQueue.push([]); // the query leaves a closed issue out (real SQL: outreach-reply-issues.test.ts)
     insertReturning.push([{ id: "msg-2" }]);
     insertReturning.push([{ id: "issue-2" }]);
 

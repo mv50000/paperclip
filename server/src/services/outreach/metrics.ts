@@ -10,6 +10,7 @@
 import { and, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, issues, rk9EmailMessages, outreachEvents, outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
+import { AUTO_REPLY_TEMPLATE_PREFIX } from "../email/auto-reply.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
 import { logger } from "../../middleware/logger.js";
@@ -460,9 +461,10 @@ async function countReplyUnmatchedToday(db: Db, range: { start: Date; end: Date 
 
 /**
  * RK9-1023: outreach replies that still wait for a human. An issue leaves the
- * list when it is closed (a refusal closes it, see `reply-issues.ts`) or when a
- * message went out to the prospect after their latest one. The issue is the
- * source of truth, so this needs no state of its own.
+ * list when it is closed (a refusal closes it, see `reply-issues.ts`), when an
+ * answer in the issue's own thread went out after the prospect's latest message
+ * (RK9-1367), or when a new outreach message did. The issue is the source of
+ * truth, so this needs no state of its own.
  */
 async function listOpenReplies(db: Db): Promise<{ total: number; oldest: OutreachOpenReply[] }> {
   const receivedAt = sql`coalesce(${rk9EmailMessages.receivedAt}, ${rk9EmailMessages.createdAt})`;
@@ -502,6 +504,16 @@ async function listOpenReplies(db: Db): Promise<{ total: number; oldest: Outreac
             select 1 from rk9_email_messages answer, unnest(answer.to_addresses) recipient
             where answer.company_id = ${issues.companyId} and answer.direction = 'outbound'
               and answer.status <> 'bounced'
+              and answer.in_reply_to_id in (
+                select parent.id from rk9_email_messages parent where parent.issue_id = ${issues.id}
+              )
+              -- An auto-reply is in the thread too, but nobody answered.
+              and not exists (
+                select 1 from email_outbound_audit audit
+                where audit.company_id = answer.company_id
+                  and audit.provider_message_id = answer.provider_message_id
+                  and starts_with(audit.template_key, ${AUTO_REPLY_TEMPLATE_PREFIX})
+              )
               and coalesce(answer.sent_at, answer.created_at) > ${latest}
               and ${bareAddress(sql`recipient`)} in (${outreachProspects.email}, ${bareAddress(latestSender)})
           ) and not exists (

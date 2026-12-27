@@ -13,16 +13,35 @@ import { issueService } from "../issues.js";
 import { normalizeEmail } from "./logic.js";
 
 /**
- * A bounce says that the address is dead, not that the person said no: an
- * open question from them still needs a human.
+ * Reasons that say by themselves that the person said no. A bounce means a dead
+ * address, and `manual` can mean anything (RK9-1367): an open question from the
+ * prospect still needs a human.
  */
-const REFUSAL_REASONS: ReadonlySet<OutreachSuppressionReason> = new Set(["manual", "unsubscribe", "complaint"]);
+const REFUSAL_REASONS: ReadonlySet<OutreachSuppressionReason> = new Set(["unsubscribe", "complaint"]);
+
+/**
+ * `rk9-reply-watch` posts each refusal as `manual` and signs the note like
+ * this. Remove the check when the watcher sends `prospectRefused` (RK9-1365).
+ */
+const REPLY_WATCH_NOTE_SUFFIX = "(rk9-reply-watch)";
+
+const CLOSED_COMMENT =
+  "Suljettu automaattisesti: prospekti kieltäytyi, ja osoite on estolistalla. Avaa tiketti uudelleen, jos viesti vaatii silti vastauksen.";
 
 export interface CloseRefusedReplyIssuesInput {
   companyId: string;
   email: string;
   reason: OutreachSuppressionReason;
+  note?: string | null;
+  /** The caller's own word on whether the prospect said no. It wins over the reason. */
+  prospectRefused?: boolean | null;
   actor: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId">;
+}
+
+function isRefusal({ reason, note, prospectRefused }: CloseRefusedReplyIssuesInput): boolean {
+  if (typeof prospectRefused === "boolean") return prospectRefused;
+  if (REFUSAL_REASONS.has(reason)) return true;
+  return reason === "manual" && (note ?? "").trimEnd().endsWith(REPLY_WATCH_NOTE_SUFFIX);
 }
 
 /**
@@ -31,7 +50,7 @@ export interface CloseRefusedReplyIssuesInput {
  * An issue that could not be closed stays open and visible in the digest.
  */
 export async function closeRefusedReplyIssues(db: Db, input: CloseRefusedReplyIssuesInput): Promise<string[]> {
-  if (!REFUSAL_REASONS.has(input.reason)) return [];
+  if (!isRefusal(input)) return [];
   const { companyId, actor } = input;
   const closed: string[] = [];
   try {
@@ -63,11 +82,10 @@ export async function closeRefusedReplyIssues(db: Db, input: CloseRefusedReplyIs
         });
         if (!updated) continue;
         closed.push(issue.id);
-        await db.insert(issueComments).values({
-          companyId,
-          issueId: issue.id,
-          body: "Suljettu automaattisesti: prospekti kieltäytyi, ja osoite on estolistalla. Avaa tiketti uudelleen, jos viesti vaatii silti vastauksen.",
-        });
+        const [comment] = await db
+          .insert(issueComments)
+          .values({ companyId, issueId: issue.id, body: CLOSED_COMMENT })
+          .returning({ id: issueComments.id });
         await logActivity(db, {
           ...actor,
           companyId,
@@ -82,8 +100,26 @@ export async function closeRefusedReplyIssues(db: Db, input: CloseRefusedReplyIs
             _previous: { status: issue.status },
           },
         });
+        await logActivity(db, {
+          ...actor,
+          companyId,
+          action: "issue.comment_added",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            commentId: comment.id,
+            bodySnippet: CLOSED_COMMENT.slice(0, 120),
+            identifier: issue.identifier,
+            source: "outreach.refusal",
+          },
+        });
       } catch (err) {
-        logger.warn({ err, companyId, issueId: issue.id }, "outreach refusal: could not close the reply issue");
+        logger.warn(
+          { err, companyId, issueId: issue.id },
+          closed.includes(issue.id)
+            ? "outreach refusal: closed the reply issue, but its comment or activity log entry failed"
+            : "outreach refusal: could not close the reply issue",
+        );
       }
     }
   } catch (err) {

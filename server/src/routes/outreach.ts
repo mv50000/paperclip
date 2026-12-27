@@ -589,6 +589,8 @@ export function outreachRoutes(db: Db) {
         companyId,
         email: req.body.email,
         reason: req.body.reason,
+        note: req.body.note,
+        prospectRefused: req.body.prospectRefused,
         actor: { actorType, actorId, agentId, runId },
       });
       res.status(result.created ? 201 : 200).json(result.entry);

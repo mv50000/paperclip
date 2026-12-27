@@ -303,18 +303,34 @@ retire the watcher, give outreach replies their own escalation first.
 - **Link.** The issue's `origin_id` is the prospect id, and the description
   links to the prospect. The id comes from the thread match, never from the
   sender address. A reply joins an existing issue only if that issue belongs to
-  the same prospect. Otherwise it opens its own.
-- **Refusal.** `POST /companies/:companyId/outreach/suppressions` marks the
-  prospect's open reply issues in that company `done`
-  (`outreach/reply-issues.ts`). `rk9-reply-watch` already makes that call for a
-  refusal. A `bounce_*` reason closes nothing: a dead address is not a refusal.
-  A failure here is logged and never fails the opt-out.
+  the same prospect. Otherwise it opens its own. The router looks the issue up
+  in the transaction that stores the message and locks it (RK9-1367), so a
+  reply never joins an issue that was closed at the same moment.
+- **Refusal.** `POST /companies/:companyId/outreach/suppressions` with a
+  refusal marks the prospect's open reply issues in that company `done`
+  (`outreach/reply-issues.ts`). The close and its comment are both in the
+  activity log. A failure here is logged and never fails the opt-out.
+- **What is a refusal (RK9-1367).** The suppression itself never depends on
+  this: the address is on the list in every case.
+
+  | Request | Reply issues |
+  |---|---|
+  | `prospectRefused: true` | close |
+  | `prospectRefused: false` | stay open |
+  | unset or `null`, reason `unsubscribe` or `complaint` | close |
+  | unset, reason `manual`, note ends with `(rk9-reply-watch)` | close |
+  | unset, any other `manual`, `bounce_hard` or `legal_request` | stay open |
+
+  The note row exists because `rk9-reply-watch` posts every refusal as
+  `manual`. When it sends `prospectRefused: true` (RK9-1365), remove the row.
 - **Everything else stays open** and is on one line of the outreach digest
   (`📨 Vastausta odottaa 2: RK9-1401 (3 pv), …`), which the morning digest
-  includes. The line drops an issue when it is closed, or when a message went
-  to the prospect after their latest one. A bounced support-desk answer does not count. This
-  is a line in an existing message, not a second alert path: the watcher still
-  does the waking.
+  includes. The line drops an issue when it is closed, or when an answer went
+  to the prospect after their latest message. An e-mail is an answer only if it
+  is in the issue's own thread: `in_reply_to_id` points at a message of the
+  issue (RK9-1367). A bounced e-mail and an auto-reply do not count. A new
+  outreach message to the prospect also counts. This is a line in an existing
+  message, not a second alert path: the watcher still does the waking.
 
 Known limits:
 
@@ -323,7 +339,14 @@ Known limits:
   (15 min, longer while the POST is being retried) is closed with it. The
   watcher still sends its Telegram message about that reply.
 - `rk9-reply-watch` skips the POST when the address is already listed, so a
-  second refusal from the same address leaves its issue open.
+  second refusal from the same address leaves its issue open (RK9-1365).
+- An answer that is sent as a new e-mail, not as a reply, does not drop the
+  issue from the digest. Close the issue by hand. The same holds for an answer
+  from a mail client outside Paperclip.
+- `POST …/email/reply` answers `unknown_route_key` for an outreach reply when
+  the company has no `outreach` route on its own sending domain. Use
+  `POST …/email/send` with `inReplyToMessageId` and a route key of that domain.
+  Without `inReplyToMessageId` the answer is not in the thread.
 
 ## Config
 
