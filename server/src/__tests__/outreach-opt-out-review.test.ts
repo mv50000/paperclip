@@ -273,6 +273,17 @@ describe("mail opt-out to unsub@", () => {
     expect(await suppressed()).toEqual(["info@putki.example"]);
   });
 
+  it("opens an issue for a signed sender's first request, although every prospect that we find is listed", async () => {
+    await suppress("info@putki.example");
+    await addProspect("info@myynti.putki.example");
+    for (let i = 0; i < 2; i += 1) {
+      await send("matti@posti.putki.example", { signedBy: "putki.example" });
+      expect(await reviews()).toHaveLength(1);
+      await db.update(issues).set({ status: "done" });
+    }
+    expect((await reviews())[0].description).toContain("jo estolistalla");
+  });
+
   it("logs a request that it skips because the sender and the prospects are listed", async () => {
     const info = vi.spyOn(logger, "info");
     try {
@@ -319,6 +330,36 @@ describe("mail opt-out to unsub@", () => {
     await addProspect("tuki@putki.example", "Putki Tuki");
     await send("liisa@putki.example");
     expect((await commentBodies()).join()).toContain("tuki@putki.example");
+  });
+
+  it("names an old prospect that gets its address later, also when another one leaves the list", async () => {
+    const [old] = await db
+      .insert(outreachProspects)
+      .values({ companyId: rk9, orgName: "Vanha Oy", email: null, source: "test", createdAt: new Date("2026-01-01T00:00:00Z") })
+      .returning();
+    for (let i = 0; i < 7; i += 1) await addProspect(`p${i}@putki.example`);
+    await send("liisa@putki.example");
+    await suppress("info@putki.example");
+    await db.update(outreachProspects).set({ email: "vanha@putki.example", updatedAt: new Date() }).where(eq(outreachProspects.id, old.id));
+    await send("liisa@putki.example");
+    await send("liisa@putki.example");
+    const bodies = await commentBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain("`vanha@putki.example` (`Vanha Oy`)");
+  });
+
+  it("logs a request that does not fit in a full issue", async () => {
+    await send(null);
+    const [issue] = await reviews();
+    await db.insert(issueComments).values(Array.from({ length: 200 }, () => ({ companyId: issue.companyId, issueId: issue.id, body: "x" })));
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      await send(null);
+      expect(warn.mock.calls.filter((call) => String(call[1]).includes("only in this log"))).toHaveLength(1);
+      expect(await commentBodies()).toHaveLength(200);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("tells the human to read the comments", async () => {

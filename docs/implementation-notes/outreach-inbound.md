@@ -228,12 +228,11 @@ The rule now:
   company of the `unsub` row in `email_routes`, and without such a row to the
   company with the oldest route on our domain.
 - **No issue** (RK9-1391) opens in two cases only: the sender is a prospect and
-  is on the suppression list, or the sender and every prospect that the lookup
-  finds are on it. The server log has a line for each skip. An unauthenticated
-  sender who is not on the list always gets an issue. When every prospect found
-  is on the list, the issue marks them `jo estolistalla`. A signed sender is on
-  the list by then, so a signed request can still miss an active prospect on a
-  sibling domain (`posti.yritys.fi` and `myynti.yritys.fi`).
+  is on the suppression list, or the sender was on it before this mail and every
+  prospect that the lookup finds is on it. The server log has a line for each
+  skip. When every prospect found is on the list, the issue marks them `jo
+  estolistalla`. The lookup does not find a sibling domain (`posti.yritys.fi`
+  and `myynti.yritys.fi`), so the human must search for one.
 - **One issue per prospect.** A company has at most two open issues for one
   prospect address or one prospect mail domain: one for authenticated requests
   and one for the others, so a forged request never covers an authenticated one. The key
@@ -241,7 +240,9 @@ The rule now:
   because a sender can invent addresses and subdomains without end. If every
   prospect is on a subdomain of the sender's domain, the key is the sender's
   domain, which is a parent of a prospect's domain. Another sender, subject or
-  list of prospects becomes a comment (at most 200). A plain repeat adds nothing.
+  set of prospects becomes a comment (at most 200). A plain repeat adds nothing.
+  The text names 5 prospects, so it also has a hash of the whole set
+  (`Prospektiluettelon tunniste`) for this comparison.
 - **An issue that a human closes at the same moment** gets no comment: the code
   locks the issue, checks the status again and opens a new issue (RK9-1391).
 - **Flood limit.** A forged sender costs nothing. After 20 open issues of
@@ -257,7 +258,11 @@ Known limits:
 - Senders whose provider signs with its own domain (a Microsoft 365 tenant
   without DKIM signs as `*.onmicrosoft.com`) always go to a human.
 - If the issue cannot be written, the request is only in the server log, on the
-  error level. The same is true after 200 comments on one issue.
+  error level. After 200 comments on one issue, it is there on the warn level.
+- A public suffix as the sender's domain (`x@co.uk`) matches the prospects of
+  unrelated companies under it. The result is one open issue per company.
+- On a domain where every prospect is listed, a forged mail from an unlisted
+  address opens a new issue after each close.
 
 ## Who wakes the operator (RK9-1347)
 
