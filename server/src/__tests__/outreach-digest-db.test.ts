@@ -13,7 +13,7 @@ import {
   outreachMessages,
   outreachEvents,
 } from "@paperclipai/db";
-import { buildOutreachDigest } from "../services/outreach/metrics.ts";
+import { buildOutreachDigest, digestDayRange } from "../services/outreach/metrics.ts";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
 
 describe("buildOutreachDigest against a real database", () => {
@@ -47,6 +47,10 @@ describe("buildOutreachDigest against a real database", () => {
       dailyCap: 5,
       active: true,
       activatedAt: new Date("2026-09-15T06:00:00Z"),
+      rampSchedule: [
+        { fromDay: 0, dailyCap: 2 },
+        { fromDay: 2, dailyCap: 4 },
+      ],
     });
     const messageId = randomUUID();
     await db.insert(outreachMessages).values({
@@ -81,5 +85,35 @@ describe("buildOutreachDigest against a real database", () => {
     expect(sender?.sentToday).toBe(1);
     expect(sender?.repliesToday).toBe(1);
     expect(digest.text).toContain(senderIdentity);
+  });
+
+  it("reports the requested day instead of the current one (RK9-842)", async () => {
+    const digest = await buildOutreachDigest(db, now, "2026-09-16");
+
+    expect(digest.date).toBe("2026-09-16");
+    expect(digest.text.split("\n")[0]).toBe("Outreach-digest 2026-09-16:");
+    const sender = digest.senders.find((s) => s.senderIdentity === senderIdentity);
+    expect(sender?.sentToday).toBe(0);
+    expect(sender?.repliesToday).toBe(1);
+    // The ramp cap of that day, not today's.
+    expect(sender?.effectiveDailyCap).toBe(2);
+  });
+
+  it("gives the same digest for today's date as without a date (RK9-842)", async () => {
+    expect(await buildOutreachDigest(db, now, "2026-09-17")).toEqual(await buildOutreachDigest(db, now));
+  });
+});
+
+describe("digestDayRange (RK9-842)", () => {
+  it.each([
+    ["2026-12-05", "2026-12-04T22:00:00.000Z", "2026-12-05T22:00:00.000Z"],
+    ["2026-07-01", "2026-06-30T21:00:00.000Z", "2026-07-01T21:00:00.000Z"],
+    // DST starts: 23 hours.
+    ["2026-03-29", "2026-03-28T22:00:00.000Z", "2026-03-29T21:00:00.000Z"],
+    // DST ends: 25 hours.
+    ["2026-10-25", "2026-10-24T21:00:00.000Z", "2026-10-25T22:00:00.000Z"],
+  ])("%s is the exact Helsinki day", (date, start, end) => {
+    const range = digestDayRange(date);
+    expect([range.start.toISOString(), range.end.toISOString()]).toEqual([start, end]);
   });
 });

@@ -898,6 +898,8 @@ export {
   type ReportOutreachSendResult,
   type PauseOutreachSender,
   type ResumeOutreachSender,
+  outreachDigestQuerySchema,
+  type OutreachDigestQuery,
 } from "./outreach.js";
 
 export {

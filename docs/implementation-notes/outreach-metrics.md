@@ -494,6 +494,12 @@ RK9-1023: `openRepliesTotal` counts and `openReplies` lists (oldest 5) the open 
 `text` shows them on its second line (see outreach-inbound.md).
 RK9-272: `openOptOutReviews` lists the open issues of opt-out requests that a human must apply. `text` shows them before
 the open replies, and the line stays until the issues are closed.
+RK9-842: optional `?date=YYYY-MM-DD` (Europe/Helsinki) returns the sent/bounce/reply/unsubscribe
+counts, `replyUnmatchedToday` and the ramp cap for that day, and `text` starts with
+`Outreach-digest <date>:`. Pauses, DNSBL, open replies and the other totals are always
+the current state. An invalid value returns 400.
+The cap is recomputed from the sequence's present `dailyCap`, `rampSchedule` and `activatedAt`, not
+read from history: a day before the latest activation shows the full `dailyCap`.
 
 **This repo does not call the Telegram API.** The issue text explicitly names
 `rk9_telegram_send`/`bin/rk9-telegram.lib.sh` — a host-level bash helper that

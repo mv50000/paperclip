@@ -277,3 +277,17 @@ export type PauseOutreachSender = z.infer<typeof pauseOutreachSenderSchema>;
 
 export const resumeOutreachSenderSchema = z.object({}).passthrough().optional();
 export type ResumeOutreachSender = z.infer<typeof resumeOutreachSenderSchema>;
+
+// RK9-842: `GET /api/outreach/digest?date=`. A Europe/Helsinki calendar day.
+// Only years 2000-2099: Postgres rejects the timestamps of year 0.
+export const outreachDigestQuerySchema = z.object({
+  date: z
+    .string()
+    .regex(/^20\d{2}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD")
+    .refine((value) => {
+      const parsed = new Date(`${value}T00:00:00.000Z`);
+      return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+    }, "date must be a valid calendar date")
+    .optional(),
+});
+export type OutreachDigestQuery = z.infer<typeof outreachDigestQuerySchema>;

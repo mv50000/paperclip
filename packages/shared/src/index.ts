@@ -2740,6 +2740,7 @@ export {
   reportOutreachSendResultSchema,
   pauseOutreachSenderSchema,
   resumeOutreachSenderSchema,
+  outreachDigestQuerySchema,
   type CreateOutreachProspect,
   type UpdateOutreachProspect,
   type ImportOutreachProspects,
@@ -2758,6 +2759,7 @@ export {
   type ReportOutreachSendResult,
   type PauseOutreachSender,
   type ResumeOutreachSender,
+  type OutreachDigestQuery,
 } from "./validators/index.js";
 export type { AdapterRegistryEntry } from "./types/adapter-registry.js";
 export type {

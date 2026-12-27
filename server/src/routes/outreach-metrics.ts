@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { Router, type RequestHandler } from "express";
 import type { Db } from "@paperclipai/db";
+import { outreachDigestQuerySchema } from "@paperclipai/shared";
 import { unauthorized } from "../errors.js";
 import { collectOutreachPrometheusMetrics, renderOutreachPrometheusText, buildOutreachDigest } from "../services/outreach/metrics.js";
 
@@ -48,11 +49,14 @@ export function outreachPrometheusMetricsRoutes(db: Db, opts: { apiKey: string |
  * `/metrics`. The host-side daily cron (see
  * docs/implementation-notes/outreach-metrics.md) fetches this once at 08:00
  * Europe/Helsinki and passes the `text` field straight to `rk9_telegram_send`.
+ * RK9-842: optional `?date=YYYY-MM-DD` (Europe/Helsinki) reports that day
+ * instead of the current one; an invalid value is a 400.
  */
 export function outreachDigestRoutes(db: Db, opts: { apiKey: string | undefined }) {
   const router = Router();
-  router.get("/outreach/digest", requireKey(opts.apiKey), async (_req, res) => {
-    res.json(await buildOutreachDigest(db));
+  router.get("/outreach/digest", requireKey(opts.apiKey), async (req, res) => {
+    const { date } = outreachDigestQuerySchema.parse(req.query);
+    res.json(await buildOutreachDigest(db, new Date(), date));
   });
   return router;
 }
