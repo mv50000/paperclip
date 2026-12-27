@@ -223,18 +223,28 @@ The rule now:
   code strict after the relay rule is repaired, too.
 - **Review issue** (`opt-out-review.ts`): origin kind
   `outreach_opt_out_review`, status `todo`, priority `high`, no assignee. Each
-  company that has a prospect with the address, on its mail domain or on a
-  parent of that domain gets one. If no prospect matches, the issue goes to the
+  company that has a prospect with the address, on its mail domain, on a parent
+  of that domain or on a subdomain of it gets one. If no prospect matches, the issue goes to the
   company of the `unsub` row in `email_routes`, and without such a row to the
-  company with the oldest route on our domain. No issue opens when every
-  prospect that this lookup finds is on the suppression list already. An active
-  prospect on a subdomain of the sender's domain is not found.
+  company with the oldest route on our domain.
+- **No issue** (RK9-1391) opens in two cases only: the sender is a prospect and
+  is on the suppression list, or the sender was on it before this mail and every
+  prospect that the lookup finds is on it. The server log has a line for each
+  skip. When every prospect found is on the list, the issue marks them `jo
+  estolistalla`. The lookup does not find a sibling domain (`posti.yritys.fi`
+  and `myynti.yritys.fi`), so the human must search for one.
 - **One issue per prospect.** A company has at most two open issues for one
   prospect address or one prospect mail domain: one for authenticated requests
   and one for the others, so a forged request never covers an authenticated one. The key
   comes from our prospect, not from the sender's text (`prospectFingerprint`),
-  because a sender can invent addresses and subdomains without end. Another
-  sender or subject becomes a comment (at most 200). A plain repeat adds nothing.
+  because a sender can invent addresses and subdomains without end. If every
+  prospect is on a subdomain of the sender's domain, the key is the sender's
+  domain, which is a parent of a prospect's domain. Another sender, subject or
+  set of prospects becomes a comment (at most 200). A plain repeat adds nothing.
+  The text names 5 prospects, so it also has a hash of the whole set
+  (`Prospektiluettelon tunniste`) for this comparison.
+- **An issue that a human closes at the same moment** gets no comment: the code
+  locks the issue, checks the status again and opens a new issue (RK9-1391).
 - **Flood limit.** A forged sender costs nothing. After 20 open issues of
   unknown senders, the next ones share one issue as comments. That limit does
   not apply to a sender that matches a prospect, and the daily digest lists
@@ -248,7 +258,11 @@ Known limits:
 - Senders whose provider signs with its own domain (a Microsoft 365 tenant
   without DKIM signs as `*.onmicrosoft.com`) always go to a human.
 - If the issue cannot be written, the request is only in the server log, on the
-  error level. The same is true after 200 comments on one issue.
+  error level. After 200 comments on one issue, it is there on the warn level.
+- A public suffix as the sender's domain (`x@co.uk`) matches the prospects of
+  unrelated companies under it. The result is one open issue per company.
+- On a domain where every prospect is listed, a forged mail from an unlisted
+  address opens a new issue after each close.
 
 ## Who wakes the operator (RK9-1347)
 

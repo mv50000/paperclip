@@ -2,8 +2,8 @@
 // domain signed it) or becomes an issue for a human. It never disappears.
 // Real Postgres: the issue numbering and the open-issue limit are SQL.
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
 import {
   activityLog,
   companies,
@@ -14,6 +14,7 @@ import {
   outreachProspects,
   outreachSuppressions,
 } from "@paperclipai/db";
+import { logger } from "../middleware/logger.ts";
 import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
 import { buildOutreachDigest } from "../services/outreach/metrics.ts";
 import { MAX_OPEN_UNKNOWN_SENDER_REVIEWS, OPT_OUT_REVIEW_ORIGIN_KIND } from "../services/outreach/opt-out-review.ts";
@@ -232,6 +233,178 @@ describe("mail opt-out to unsub@", () => {
     const rows = await reviews();
     expect(rows.map((r) => r.companyId).sort()).toEqual([rk9, saa].sort());
     expect(rows.find((r) => r.companyId === rk9)!.description).not.toContain("forssa@putki.example");
+  });
+
+  const addProspect = (email: string, orgName = "Uusi Oy", companyId = rk9) =>
+    db.insert(outreachProspects).values({ companyId, orgName, email, source: "test" });
+  const suppress = (email: string) => db.insert(outreachSuppressions).values({ email, reason: "unsubscribe" });
+  const commentBodies = async () => (await db.select().from(issueComments)).map((c) => c.body);
+
+  it("finds the active prospect on a subdomain of the sender's domain when the one on the domain is listed", async () => {
+    await suppress("info@putki.example");
+    await addProspect("info@myynti.putki.example", "Putki Myynti");
+    await addProspect("info@eiputki.example", "Toinen Oy");
+    await send("matti@putki.example");
+    const [issue, ...rest] = await reviews();
+    expect(rest).toHaveLength(0);
+    expect(issue.companyId).toBe(rk9);
+    expect(issue.description).toContain("`info@myynti.putki.example` (`Putki Myynti`)");
+    expect(issue.description).not.toContain("`info@putki.example`");
+    expect(issue.description).not.toContain("eiputki");
+    expect(await suppressed()).toEqual(["info@putki.example"]);
+  });
+
+  it("does not read a wildcard in the sender's domain", async () => {
+    await addProspect("info@myynti.putki.example");
+    await send("matti@p_tki.example");
+    expect((await reviews())[0].description).toContain("ei löytynyt");
+  });
+
+  it("opens an issue for an unsigned sender who is not listed, although every prospect that we find is", async () => {
+    await suppress("info@putki.example");
+    await send("matti@posti.putki.example");
+    await send("matti@posti.putki.example");
+    const [issue, ...rest] = await reviews();
+    expect(rest).toHaveLength(0);
+    expect(issue.companyId).toBe(rk9);
+    expect(issue.description).toContain("`info@putki.example` (`Putki Oy`, jo estolistalla)");
+    expect(issue.description).toContain("Etsi prospekteista osoite");
+    expect(await commentBodies()).toHaveLength(0);
+    expect(await suppressed()).toEqual(["info@putki.example"]);
+  });
+
+  it("opens an issue for a signed sender's first request, although every prospect that we find is listed", async () => {
+    await suppress("info@putki.example");
+    await addProspect("info@myynti.putki.example");
+    for (let i = 0; i < 2; i += 1) {
+      await send("matti@posti.putki.example", { signedBy: "putki.example" });
+      expect(await reviews()).toHaveLength(1);
+      await db.update(issues).set({ status: "done" });
+    }
+    expect((await reviews())[0].description).toContain("jo estolistalla");
+  });
+
+  it("logs a request that it skips because the sender and the prospects are listed", async () => {
+    const info = vi.spyOn(logger, "info");
+    try {
+      await suppress("info@putki.example");
+      await suppress("matti@putki.example");
+      await send("matti@putki.example");
+      await send("info@putki.example");
+      expect(await reviews()).toHaveLength(0);
+      const skips = info.mock.calls.filter((call) => String(call[1]).includes("needs no review issue"));
+      expect(skips.map(([fields]) => (fields as unknown as { from: string }).from)).toEqual(["matti@putki.example", "info@putki.example"]);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("invented senders above a prospect's subdomains share one issue", async () => {
+    await addProspect("info@a.tytar.example");
+    await addProspect("info@b.tytar.example");
+    await send("x1@tytar.example");
+    await db.update(outreachProspects).set({ updatedAt: new Date() }).where(eq(outreachProspects.email, "info@a.tytar.example"));
+    await send("x2@tytar.example");
+    expect(await reviews()).toHaveLength(1);
+  });
+
+  it("a repeat leaves a comment when the domain has a new prospect, and only then", async () => {
+    await addProspect("myynti@putki.example", "Putki Myynti");
+    await send("liisa@putki.example");
+    await db.update(outreachProspects).set({ updatedAt: new Date() }).where(eq(outreachProspects.email, "info@putki.example"));
+    await send("liisa@putki.example");
+    expect(await commentBodies()).toHaveLength(0);
+
+    await addProspect("tuki@putki.example", "Putki Tuki");
+    await send("liisa@putki.example");
+    await send("liisa@putki.example");
+    const bodies = await commentBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain("`tuki@putki.example` (`Putki Tuki`)");
+    expect(await reviews()).toHaveLength(1);
+  });
+
+  it("names a new prospect in the comment although the domain has more than fit on the line", async () => {
+    for (let i = 0; i < 7; i += 1) await addProspect(`p${i}@putki.example`);
+    await send("liisa@putki.example");
+    await addProspect("tuki@putki.example", "Putki Tuki");
+    await send("liisa@putki.example");
+    expect((await commentBodies()).join()).toContain("tuki@putki.example");
+  });
+
+  it("names an old prospect that gets its address later, also when another one leaves the list", async () => {
+    const [old] = await db
+      .insert(outreachProspects)
+      .values({ companyId: rk9, orgName: "Vanha Oy", email: null, source: "test", createdAt: new Date("2026-01-01T00:00:00Z") })
+      .returning();
+    for (let i = 0; i < 7; i += 1) await addProspect(`p${i}@putki.example`);
+    await send("liisa@putki.example");
+    await suppress("info@putki.example");
+    await db.update(outreachProspects).set({ email: "vanha@putki.example", updatedAt: new Date() }).where(eq(outreachProspects.id, old.id));
+    await send("liisa@putki.example");
+    await send("liisa@putki.example");
+    const bodies = await commentBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain("`vanha@putki.example` (`Vanha Oy`)");
+  });
+
+  it("logs a request that does not fit in a full issue", async () => {
+    await send(null);
+    const [issue] = await reviews();
+    await db.insert(issueComments).values(Array.from({ length: 200 }, () => ({ companyId: issue.companyId, issueId: issue.id, body: "x" })));
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      await send(null);
+      expect(warn.mock.calls.filter((call) => String(call[1]).includes("only in this log"))).toHaveLength(1);
+      expect(await commentBodies()).toHaveLength(200);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("tells the human to read the comments", async () => {
+    await send("info@putki.example");
+    expect((await reviews())[0].description).toMatch(/## Mitä tehdä\n\n1\. Lue myös kommentit\./);
+  });
+
+  it("a request that arrives while a human closes the issue opens a new one", async () => {
+    await send("liisa@putki.example");
+    const [first] = await reviews();
+    let request!: ReturnType<typeof send>;
+    await db.transaction(async (tx) => {
+      await tx.update(issues).set({ status: "done" }).where(eq(issues.id, first.id));
+      request = send("matti@putki.example");
+      await vi.waitFor(
+        async () => {
+          const waiting = await db.execute(
+            sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+          );
+          expect(Array.from(waiting)).toHaveLength(1);
+        },
+        { timeout: 10_000, interval: 20 },
+      );
+    });
+    await request;
+    expect(await commentBodies()).toHaveLength(0);
+    const open = (await reviews()).filter((issue) => issue.status === "todo");
+    expect(open).toHaveLength(1);
+    expect(open[0].description).toContain("matti@putki.example");
+  });
+
+  it("does not report an open issue as lost when only the activity log fails", async () => {
+    const error = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    await db.execute(sql`alter table activity_log add constraint test_refuse check (action <> 'issue.created') not valid`);
+    try {
+      const result = await send("info@putki.example");
+      const [issue] = await reviews();
+      expect(result.detail).toEqual({ reviewIssueIds: [issue.id] });
+      expect(error.mock.calls.map((call) => String(call[1]))).toEqual([
+        "outreach inbound: the opt-out review issue is open, but its activity log entry failed",
+      ]);
+    } finally {
+      await db.execute(sql`alter table activity_log drop constraint test_refuse`);
+      error.mockRestore();
+    }
   });
 
   it("keeps sender markup out of the title and inert in the description", async () => {

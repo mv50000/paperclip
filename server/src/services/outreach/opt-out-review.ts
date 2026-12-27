@@ -1,7 +1,8 @@
 // RK9-272: an opt-out request to `unsub@` that the server could not apply by
 // itself becomes an issue for a human. The mail was accepted with 250, so the
 // sender believes that the request succeeded; a log line alone would lose it.
-import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, emailRoutes, issueComments, issues, outreachProspects } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -22,7 +23,7 @@ export const OPT_OUT_REVIEW_ORIGIN_KIND = "outreach_opt_out_review";
  * issue as comments. A sender that matches a prospect always gets an issue.
  */
 export const MAX_OPEN_UNKNOWN_SENDER_REVIEWS = 20;
-/** Past this many comments an issue takes no more; the server log still has each request. */
+/** Past this many comments an issue takes no more; the server log has each request after that. */
 const MAX_REVIEW_COMMENTS = 200;
 const SHARED_FINGERPRINT = "shared";
 
@@ -40,19 +41,29 @@ const REASON_TEXT: Record<OptOutReviewReason, string> = {
     "Lähettäjä todennettiin ja lisättiin estolistalle, mutta osoite ei ole kenenkään prospektin osoite. Olemme luultavasti kirjoittaneet toiseen osoitteeseen, joka EI ole estolistalla.",
 };
 
-type ProspectMatch = { id: string; companyId: string; orgName: string; email: string | null };
+type ProspectMatch = {
+  id: string;
+  companyId: string;
+  orgName: string;
+  email: string | null;
+  /** The address is on the suppression list already. */
+  listed: boolean;
+};
 
 /**
- * Prospects with the sender's address, on the sender's mail domain, or on a
- * parent of it (`matti@posti.yritys.fi` answers for `info@yritys.fi`). The
- * exact address comes first.
+ * Prospects with the sender's address, on the sender's mail domain, on a parent
+ * of it (`matti@posti.yritys.fi` answers for `info@yritys.fi`) or on a subdomain
+ * of it. The exact address comes first, then the one that changed last.
  */
 async function findRelatedProspects(db: Db, email: string): Promise<ProspectMatch[]> {
   const domain = addressDomain(email);
   if (!domain) return [];
   const labels = domain.split(".").slice(-6);
   const domains = labels.slice(0, -1).map((_, i) => labels.slice(i).join("."));
-  return db
+  const prospectDomain = sql`split_part(${outreachProspects.email}, '@', 2)`;
+  // Not LIKE: the sender can write its wildcards in the domain.
+  const subdomainSuffix = `.${domain}`;
+  const rows = await db
     .select({
       id: outreachProspects.id,
       companyId: outreachProspects.companyId,
@@ -63,9 +74,14 @@ async function findRelatedProspects(db: Db, email: string): Promise<ProspectMatc
     .where(
       isSharedMailboxDomain(domain) || domains.length === 0
         ? eq(outreachProspects.email, email)
-        : inArray(sql`split_part(${outreachProspects.email}, '@', 2)`, domains),
+        : or(
+            inArray(prospectDomain, domains),
+            sql`right(${prospectDomain}, length(${subdomainSuffix}::text)) = ${subdomainSuffix}`,
+          ),
     )
     .orderBy(desc(sql`${outreachProspects.email} = ${email}`), desc(outreachProspects.updatedAt));
+  const listed = await findOutreachSuppressed(db, rows.flatMap((p) => (p.email ? [p.email] : [])));
+  return rows.map((p) => ({ ...p, listed: p.email !== null && listed.has(p.email) }));
 }
 
 /** The `unsub` route of our domain names the owner; without one, the company with the oldest route does. */
@@ -94,9 +110,30 @@ function cell(value: string): string {
 const senderRow = (parsed: ParsedInboundMail) => `| Lähettäjä | ${cell(parsed.from || "(puuttuu)")} |`;
 const subjectRow = (parsed: ParsedInboundMail) => `| Aihe | ${cell(parsed.subject || "(ei aihetta)")} |`;
 
-function describeRequest(reason: OptOutReviewReason, parsed: ParsedInboundMail, prospects: ProspectMatch[]): string {
-  const shown = prospects.slice(0, MAX_PROSPECTS_SHOWN).map((p) => `${cell(p.email ?? "")} (${cell(p.orgName)})`);
-  const more = prospects.length - shown.length;
+const prospectItem = (p: ProspectMatch) =>
+  `${cell(p.email ?? "")} (${cell(p.orgName)}${p.listed ? ", jo estolistalla" : ""})`;
+
+/**
+ * Identifies the whole set of prospects in the issue text, so that the repeat
+ * check also sees a change among those that the text does not name.
+ */
+function prospectSetLine(prospects: ProspectMatch[]): string {
+  const set = prospects.map((p) => `${p.id} ${p.email} ${p.listed}`).sort();
+  const hash = createHash("sha256").update(set.join("\n")).digest("hex").slice(0, 16);
+  return `Prospektiluettelon tunniste: \`${hash}\` (${prospects.length} kpl)`;
+}
+
+/** `earlier`: the texts that the issue has already. Prospects that they do not name come first. */
+function describeRequest(
+  reason: OptOutReviewReason,
+  parsed: ParsedInboundMail,
+  prospects: ProspectMatch[],
+  earlier: string[] = [],
+): string {
+  const items = prospects.map(prospectItem);
+  const isNamed = (item: string) => earlier.some((text) => text.includes(item));
+  const shown = [...items.filter((item) => !isNamed(item)), ...items.filter(isNamed)].slice(0, MAX_PROSPECTS_SHOWN);
+  const more = items.length - shown.length;
   return [
     REASON_TEXT[reason],
     "",
@@ -107,15 +144,19 @@ function describeRequest(reason: OptOutReviewReason, parsed: ParsedInboundMail, 
     `| Message-ID | ${cell(parsed.messageId ?? "(puuttuu)")} |`,
     `| Saapui | ${new Date().toISOString()} |`,
     "",
-    shown.length > 0
-      ? `Prospektit samalla osoitteella tai verkkotunnuksella: ${shown.join(", ")}${more > 0 ? `, +${more}` : ""}`
-      : "Prospektia samalla osoitteella tai verkkotunnuksella ei löytynyt.",
+    ...(shown.length > 0
+      ? [
+          `Prospektit samalla osoitteella tai verkkotunnuksella: ${shown.join(", ")}${more > 0 ? `, +${more}` : ""}`,
+          "",
+          prospectSetLine(prospects),
+        ]
+      : ["Prospektia samalla osoitteella tai verkkotunnuksella ei löytynyt."]),
   ].join("\n");
 }
 
-function buildDescription(details: string, hasProspects: boolean): string {
-  const step = hasProspects
-    ? "Lisää estolistalle ne yllä luetellut prospektien osoitteet, joita pyyntö koskee"
+function buildDescription(details: string, hasOpenProspects: boolean): string {
+  const step = hasOpenProspects
+    ? "Lisää estolistalle ne tässä ja kommenteissa luetellut prospektien osoitteet, joita pyyntö koskee"
     : "Etsi prospekteista osoite, jota pyyntö voi koskea (nimi, aihe, yritys). Jos se löytyy, lisää se estolistalle";
   return [
     "# Opt-out-pyyntö, joka vaatii käsittelyn käsin",
@@ -124,9 +165,10 @@ function buildDescription(details: string, hasProspects: boolean): string {
     "",
     "## Mitä tehdä",
     "",
-    `1. ${step}: \`POST /api/companies/{companyId}/outreach/suppressions\`, runko \`{"email": "...", "reason": "unsubscribe"}\`. Estolista on pysyvä.`,
-    "2. Älä lisää osoitetta, joka ei ole prospektin. Jos mikään ei täsmää, viesti on luultavasti roskapostia.",
-    "3. Sulje tiketti.",
+    "1. Lue myös kommentit. Tiketti kokoaa useita pyyntöjä, ja aito pyyntö voi olla kommentissa, vaikka ensimmäinen pyyntö olisi väärennetty.",
+    `2. ${step}: \`POST /api/companies/{companyId}/outreach/suppressions\`, runko \`{"email": "...", "reason": "unsubscribe"}\`. Estolista on pysyvä.`,
+    "3. Älä lisää osoitetta, joka ei ole prospektin. Jos mikään ei täsmää, viesti on luultavasti roskapostia.",
+    "4. Sulje tiketti.",
     "",
     "Viestin runkoa ei tallenneta.",
   ].join("\n");
@@ -135,15 +177,20 @@ function buildDescription(details: string, hasProspects: boolean): string {
 /**
  * What an open issue is about. It comes from our own prospect, never from the
  * sender's text alone, so that invented senders cannot open issues without end:
- * the prospect's address, or else the prospect's mail domain (the most specific
- * one). An authenticated request has its own issue and never sits behind a
+ * the prospect's address, or else the prospect's mail domain that covers the
+ * sender (the most specific one), or else, when every prospect is on a subdomain
+ * of the sender's domain, that domain. An authenticated request has its own issue and never sits behind a
  * forged one. Null for a sender that matches no prospect.
  */
 function prospectFingerprint(email: string, reason: OptOutReviewReason, prospects: ProspectMatch[]): string | null {
   if (prospects.length === 0) return null;
   if (prospects.some((p) => p.email === email)) return `${reason}:${email}`;
-  const domains = prospects.map((p) => addressDomain(p.email ?? ""));
-  return `${reason}:@${domains.reduce((best, domain) => (domain.length > best.length ? domain : best))}`;
+  const senderDomain = addressDomain(email);
+  const covering = prospects
+    .map((p) => addressDomain(p.email ?? ""))
+    .filter((domain) => senderDomain === domain || senderDomain.endsWith(`.${domain}`));
+  const key = covering.reduce((best, domain) => (domain.length > best.length ? domain : best), "");
+  return `${reason}:@${key || senderDomain}`;
 }
 
 async function openInCompany(
@@ -154,7 +201,13 @@ async function openInCompany(
   const { email, parsed, reason, prospects } = input;
   const known = prospects.length > 0;
   const fingerprint = prospectFingerprint(email, reason, prospects) ?? email;
-  const details = describeRequest(reason, parsed, prospects);
+
+  const stillOpen = and(
+    eq(issues.companyId, companyId),
+    eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND),
+    notInArray(issues.status, ["done", "cancelled"]),
+    visibleIssueCondition(),
+  );
 
   const result = await db.transaction(async (tx) => {
     // Serializes concurrent requests, so that one sender cannot open two issues.
@@ -164,33 +217,44 @@ async function openInCompany(
         id: issues.id,
         fingerprint: issues.originFingerprint,
         originId: issues.originId,
-        description: issues.description,
       })
       .from(issues)
-      .where(
-        and(
-          eq(issues.companyId, companyId),
-          eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND),
-          notInArray(issues.status, ["done", "cancelled"]),
-          visibleIssueCondition(),
-        ),
-      );
+      .where(stillOpen);
     const same = email ? open.find((issue) => issue.fingerprint === fingerprint) : undefined;
     const unknownOpen = open.filter((issue) => issue.originId === null).length;
     const shared = !same && (!email || (!known && unknownOpen >= MAX_OPEN_UNKNOWN_SENDER_REVIEWS));
-    const existing = same ?? (shared ? open.find((issue) => issue.fingerprint === SHARED_FINGERPRINT) : undefined);
+    const candidate = same ?? (shared ? open.find((issue) => issue.fingerprint === SHARED_FINGERPRINT) : undefined);
+    // A human may be closing the issue right now. The lock waits for that and
+    // checks the status again, so that no request ends up on a closed issue.
+    const [existing] = candidate
+      ? await tx
+          .select({ id: issues.id, description: issues.description })
+          .from(issues)
+          .where(and(eq(issues.id, candidate.id), stillOpen))
+          .for("no key update")
+      : [];
     if (existing) {
-      // Another sender or subject is a new fact for the human; a plain repeat is not.
+      // Another sender, subject or set of prospects is a new fact for the human; a plain repeat is not.
       const comments = await tx
         .select({ body: issueComments.body })
         .from(issueComments)
         .where(eq(issueComments.issueId, existing.id));
-      const facts = [REASON_TEXT[reason], senderRow(parsed), subjectRow(parsed)];
+      const facts = [REASON_TEXT[reason], senderRow(parsed), subjectRow(parsed), ...(known ? [prospectSetLine(prospects)] : [])];
+      const texts = [existing.description ?? "", ...comments.map((c) => c.body)];
       const repeat =
         email !== "" &&
-        [existing.description ?? "", ...comments.map((c) => c.body)].some((text) => facts.every((fact) => text.includes(fact)));
-      if (!repeat && comments.length < MAX_REVIEW_COMMENTS) {
-        await tx.insert(issueComments).values({ companyId, issueId: existing.id, body: details });
+        texts.some((text) => {
+          const lines = new Set(text.split("\n"));
+          return facts.every((fact) => lines.has(fact));
+        });
+      if (!repeat && comments.length >= MAX_REVIEW_COMMENTS) {
+        logger.warn(
+          { companyId, issueId: existing.id, from: parsed.from, subject: parsed.subject.slice(0, MAX_CELL_CHARS), reason },
+          "outreach inbound: opt-out request is only in this log, its review issue has the maximum number of comments",
+        );
+      } else if (!repeat) {
+        const body = describeRequest(reason, parsed, prospects, texts);
+        await tx.insert(issueComments).values({ companyId, issueId: existing.id, body });
         await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, existing.id));
       }
       return { issueId: existing.id, created: false };
@@ -207,7 +271,7 @@ async function openInCompany(
         title: shared
           ? "🛑 Opt-out käsin: tuntemattomia lähettäjiä, katso myös kommentit"
           : `🛑 Opt-out käsin: ${sender}`,
-        description: buildDescription(details, known),
+        description: buildDescription(describeRequest(reason, parsed, prospects), prospects.some((p) => !p.listed)),
         status: "todo",
         priority: "high",
         originKind: OPT_OUT_REVIEW_ORIGIN_KIND,
@@ -219,15 +283,23 @@ async function openInCompany(
   });
 
   if (result.created) {
-    await logActivity(db, {
-      companyId,
-      actorType: "system",
-      actorId: "outreach-inbound",
-      action: "issue.created",
-      entityType: "issue",
-      entityId: result.issueId,
-      details: { source: "outreach.opt_out_review", reason },
-    });
+    try {
+      await logActivity(db, {
+        companyId,
+        actorType: "system",
+        actorId: "outreach-inbound",
+        action: "issue.created",
+        entityType: "issue",
+        entityId: result.issueId,
+        details: { source: "outreach.opt_out_review", reason },
+      });
+    } catch (err) {
+      // The issue is committed: the caller must not report the request as lost.
+      logger.error(
+        { err, companyId, issueId: result.issueId, reason },
+        "outreach inbound: the opt-out review issue is open, but its activity log entry failed",
+      );
+    }
   }
   return result.issueId;
 }
@@ -236,11 +308,12 @@ async function openInCompany(
  * Opens a review issue in each company that has a matching prospect, or in the
  * fallback company. Never throws: the relay has no retry for a processing
  * error, so a failure here is logged as an error with the sender in it.
- * Returns the issues that hold the request.
+ * Returns the issues of the request. `senderJustListed`: this same mail put the
+ * sender on the suppression list, so that entry does not settle the request.
  */
 export async function openOptOutReview(
   db: Db,
-  input: { parsed: ParsedInboundMail; reason: OptOutReviewReason; ownDomains: string[] },
+  input: { parsed: ParsedInboundMail; reason: OptOutReviewReason; ownDomains: string[]; senderJustListed?: boolean },
 ): Promise<string[]> {
   const { parsed, reason, ownDomains } = input;
   const email = normalizeEmail(parsed.from);
@@ -248,19 +321,23 @@ export async function openOptOutReview(
   const logFailure = (err: unknown, companyId?: string) =>
     logger.error({ err, companyId, from: parsed.from, reason }, "outreach inbound: could not open the opt-out review issue");
   try {
-    // Two cases with nothing left to do: the sender is a prospect and is on the
-    // list already, or every prospect that the request can mean is.
-    if (
-      reason === "unauthenticated" &&
-      (await findOutreachSuppressed(db, [email])).size > 0 &&
-      (await isProspectEmail(db, email))
-    ) {
+    const logSkip = (why: string) =>
+      logger.info({ from: parsed.from, reason, why }, "outreach inbound: opt-out request needs no review issue");
+    const senderListed = !input.senderJustListed && (await findOutreachSuppressed(db, [email])).size > 0;
+    if (reason === "unauthenticated" && senderListed && (await isProspectEmail(db, email))) {
+      logSkip("the sender is a prospect and is on the suppression list");
       return issueIds;
     }
     const matches = await findRelatedProspects(db, email);
-    const listed = await findOutreachSuppressed(db, matches.flatMap((p) => (p.email ? [p.email] : [])));
-    const related = matches.filter((p) => !p.email || !listed.has(p.email));
-    if (matches.length > 0 && related.length === 0) return issueIds;
+    const notListed = matches.filter((p) => !p.listed);
+    // Every prospect that we found is on the list. That settles the request only
+    // when the sender was on it before this mail. Otherwise the request can mean an address
+    // that the lookup does not find, so a human gets the listed ones to start from.
+    if (matches.length > 0 && notListed.length === 0 && senderListed) {
+      logSkip("the sender and every related prospect are on the suppression list");
+      return issueIds;
+    }
+    const related = notListed.length > 0 ? notListed : matches;
     const companyIds = new Set(related.map((p) => p.companyId));
     if (companyIds.size === 0) {
       const fallback = await resolveFallbackCompany(db, ownDomains);
