@@ -496,6 +496,8 @@ RK9-842: optional `?date=YYYY-MM-DD` (Europe/Helsinki) returns the sent/bounce/r
 counts, `replyUnmatchedToday` and the ramp cap for that day, and `text` starts with
 `Outreach-digest <date>:`. Pauses, DNSBL, open replies and the other totals are always
 the current state. An invalid value returns 400.
+The cap is recomputed from the sequence's present `dailyCap`, `rampSchedule` and `activatedAt`, not
+read from history: a day before the latest activation shows the full `dailyCap`.
 
 **This repo does not call the Telegram API.** The issue text explicitly names
 `rk9_telegram_send`/`bin/rk9-telegram.lib.sh` — a host-level bash helper that
