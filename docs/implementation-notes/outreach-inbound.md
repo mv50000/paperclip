@@ -317,7 +317,7 @@ retire the watcher, give outreach replies their own escalation first.
   |---|---|
   | `prospectRefused: true` | close |
   | `prospectRefused: false` | stay open |
-  | unset, reason `unsubscribe` or `complaint` | close |
+  | unset or `null`, reason `unsubscribe` or `complaint` | close |
   | unset, reason `manual`, note ends with `(rk9-reply-watch)` | close |
   | unset, any other `manual`, `bounce_hard` or `legal_request` | stay open |
 
@@ -343,6 +343,10 @@ Known limits:
 - An answer that is sent as a new e-mail, not as a reply, does not drop the
   issue from the digest. Close the issue by hand. The same holds for an answer
   from a mail client outside Paperclip.
+- `POST …/email/reply` answers `unknown_route_key` for an outreach reply when
+  the company has no `outreach` route on its own sending domain. Use
+  `POST …/email/send` with `inReplyToMessageId` and a route key of that domain.
+  Without `inReplyToMessageId` the answer is not in the thread.
 
 ## Config
 

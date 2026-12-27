@@ -34,12 +34,12 @@ export interface CloseRefusedReplyIssuesInput {
   reason: OutreachSuppressionReason;
   note?: string | null;
   /** The caller's own word on whether the prospect said no. It wins over the reason. */
-  prospectRefused?: boolean;
+  prospectRefused?: boolean | null;
   actor: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId">;
 }
 
 function isRefusal({ reason, note, prospectRefused }: CloseRefusedReplyIssuesInput): boolean {
-  if (prospectRefused !== undefined) return prospectRefused;
+  if (typeof prospectRefused === "boolean") return prospectRefused;
   if (REFUSAL_REASONS.has(reason)) return true;
   return reason === "manual" && (note ?? "").trimEnd().endsWith(REPLY_WATCH_NOTE_SUFFIX);
 }
@@ -82,6 +82,10 @@ export async function closeRefusedReplyIssues(db: Db, input: CloseRefusedReplyIs
         });
         if (!updated) continue;
         closed.push(issue.id);
+        const [comment] = await db
+          .insert(issueComments)
+          .values({ companyId, issueId: issue.id, body: CLOSED_COMMENT })
+          .returning({ id: issueComments.id });
         await logActivity(db, {
           ...actor,
           companyId,
@@ -96,10 +100,6 @@ export async function closeRefusedReplyIssues(db: Db, input: CloseRefusedReplyIs
             _previous: { status: issue.status },
           },
         });
-        const [comment] = await db
-          .insert(issueComments)
-          .values({ companyId, issueId: issue.id, body: CLOSED_COMMENT })
-          .returning({ id: issueComments.id });
         await logActivity(db, {
           ...actor,
           companyId,
@@ -114,7 +114,12 @@ export async function closeRefusedReplyIssues(db: Db, input: CloseRefusedReplyIs
           },
         });
       } catch (err) {
-        logger.warn({ err, companyId, issueId: issue.id }, "outreach refusal: could not close the reply issue");
+        logger.warn(
+          { err, companyId, issueId: issue.id },
+          closed.includes(issue.id)
+            ? "outreach refusal: closed the reply issue, but its comment or activity log entry failed"
+            : "outreach refusal: could not close the reply issue",
+        );
       }
     }
   } catch (err) {

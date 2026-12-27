@@ -244,10 +244,10 @@ export const addOutreachSuppressionSchema = z.object({
   note: z.string().trim().max(1000).optional().nullable(),
   /**
    * RK9-1367: true = the prospect said no, so their open reply issues close;
-   * false = the issues stay open. Unset: the server decides from the reason.
-   * It never changes the suppression itself.
+   * false = the issues stay open. Unset or null: the server decides from the
+   * reason. It never changes the suppression itself.
    */
-  prospectRefused: z.boolean().optional(),
+  prospectRefused: z.boolean().optional().nullable(),
 });
 export type AddOutreachSuppression = z.infer<typeof addOutreachSuppressionSchema>;
 

@@ -390,11 +390,6 @@ export function createInboundRouter(
         };
 
     const outcome = await db.transaction(async (tx): Promise<TxOutcome> => {
-      // Threading: if this message references a prior message we already hold
-      // (our outbound reply's SES message-id, or an earlier inbound's MIME
-      // Message-ID), link it onto that issue instead of opening a duplicate.
-      const thread = await findThreadParent(tx, companyId, data.headers, outreachProspectId);
-
       const [persisted] = await tx
         .insert(rk9EmailMessages)
         .values({
@@ -414,8 +409,6 @@ export function createInboundRouter(
           status: "received",
           classification: junk.automated ? "automated" : null,
           receivedAt: new Date(event.created_at ?? Date.now()),
-          issueId: thread?.issue.id ?? null,
-          inReplyToId: thread?.parentMessageId ?? null,
         })
         .onConflictDoNothing({
           target: [rk9EmailMessages.companyId, rk9EmailMessages.providerMessageId],
@@ -426,7 +419,18 @@ export function createInboundRouter(
         return { kind: "ignored" };
       }
 
+      // Threading: if this message references a prior message we already hold
+      // (our outbound reply's SES message-id, or an earlier inbound's MIME
+      // Message-ID), link it onto that issue instead of opening a duplicate.
+      // After the insert, which locks the route's agent row: an agent deletion
+      // locks the agent before its issues, and the other order can deadlock.
+      const thread = await findThreadParent(tx, companyId, data.headers, outreachProspectId);
+
       if (thread) {
+        await tx
+          .update(rk9EmailMessages)
+          .set({ issueId: thread.issue.id, inReplyToId: thread.parentMessageId })
+          .where(eq(rk9EmailMessages.id, persisted.id));
         // Reply on an existing thread: no new issue, no auto-reply. Leave a
         // metadata-only comment so the assignee finds the new body.
         await tx.insert(issueComments).values({

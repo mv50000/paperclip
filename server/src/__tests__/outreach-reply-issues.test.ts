@@ -284,14 +284,37 @@ describe("outreach reply issues", () => {
     expect(fresh.companyId).toBe(rk9);
   });
 
-  it("opens a fresh issue when the thread's issue closes at the same moment", async () => {
+  it("does not join support mail to another company's thread", async () => {
+    const theirs = await reply(await prospect(saa, "a@example.com"));
+    const { providerMessageId } = await mailOf(theirs.id);
+    const result = await createInboundRouter(db).handleEvent(
+      rk9,
+      {
+        type: "email.received",
+        created_at: new Date().toISOString(),
+        data: {
+          email_id: "support-2",
+          from: "a@example.com",
+          to: [`rk9@${DOMAIN}`],
+          subject: "Tuki",
+          text: "t",
+          headers: { references: providerMessageId },
+        },
+      },
+      { tenantResolvedBy: "thread" },
+    );
+    expect(result).toEqual({ ok: true, status: "issue_created" });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, theirs.id))).toEqual([]);
+  });
+
+  it.each(["done", "cancelled"])("opens a fresh issue when the thread's issue goes %s at the same moment", async (status) => {
     const p = await prospect(rk9, "a@example.com");
     const issue = await reply(p);
     const { providerMessageId: references } = await mailOf(issue.id);
 
     let incoming!: ReturnType<typeof reply>;
     await db.transaction(async (tx) => {
-      await tx.update(issues).set({ status: "done" }).where(eq(issues.id, issue.id));
+      await tx.update(issues).set({ status }).where(eq(issues.id, issue.id));
       incoming = reply(p, { references });
       // Commit the close only when the reply waits for the issue's lock.
       await expect
@@ -439,6 +462,11 @@ describe("outreach reply issues", () => {
 
     // A template that a human picked is an answer, and only on its own issue.
     await outbound(p.email, later(1000), { inReplyToId, templateKey: "offer" });
+    // Another company's audit row with the same provider id changes nothing.
+    const [answer] = await db.select().from(emailOutboundAudit).where(eq(emailOutboundAudit.templateKey, "offer"));
+    await db
+      .insert(emailOutboundAudit)
+      .values({ ...answer, id: randomUUID(), companyId: saa, templateKey: "auto_reply.support_ack" });
     expect(await openIdentifiers()).toEqual([otherIssue.identifier]);
   });
 
