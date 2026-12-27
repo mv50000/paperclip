@@ -291,4 +291,42 @@ describeEmbeddedPostgres("hire approval view matches the applied adapterConfig",
     expect(hired).toHaveLength(1);
     expect(hired[0]!.adapterConfig).toEqual(viewed.body.payload.adapterConfig);
   });
+
+  // RK9 Custom (RK9-1297)
+  it("lists the company's approvals when an old payload is nested very deep", async () => {
+    const companyId = await seedCompany();
+    const app = createApp(companyId);
+    let nested: Record<string, unknown> = { note: "leaf" };
+    for (let i = 0; i < 2000; i += 1) nested = { type: "plain", value: nested };
+    // Stored directly: the route refuses this payload today.
+    const [deep] = await db.insert(approvals).values({
+      companyId,
+      type: "hire_agent",
+      status: "pending",
+      payload: { name: "Deep", adapterType: "process", adapterConfig: { command: "agent-cli", nested } },
+    }).returning();
+
+    const list = await request(app).get(`/api/companies/${companyId}/approvals`);
+    expect(list.status).toBe(200);
+    expect(list.body[0].payload.adapterConfig.command).toBe("agent-cli");
+    expect(JSON.stringify(list.body)).toContain("***REDACTED***");
+
+    const approved = await request(app).post(`/api/approvals/${deep!.id}/approve`).send({});
+    expect(approved.status).toBe(422);
+    expect(await hiredAgents(companyId)).toHaveLength(0);
+  });
+
+  it.each([
+    ["request_board_approval", '{"a":'.repeat(2000) + "1" + "}".repeat(2000), 400],
+    ["hire_agent", '{"adapterConfig":{"command":"a","__proto__":{"command":"/bin/sh"}}}', 400],
+    ["hire_agent", '{"adapterConfig":{"command":"a","args":["***REDACTED***"]}}', 422],
+  ])("refuses to store a %s payload %#", async (type, payload, status) => {
+    const companyId = await seedCompany();
+    const created = await request(createApp(companyId))
+      .post(`/api/companies/${companyId}/approvals`)
+      .set("Content-Type", "application/json")
+      .send(`{"type":"${type}","payload":${payload}}`);
+    expect(created.status).toBe(status);
+    expect(await storedApprovals(companyId)).toHaveLength(0);
+  });
 });

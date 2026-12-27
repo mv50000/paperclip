@@ -730,7 +730,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function sanitizeValue(value: unknown): unknown {
+// --- RK9 Custom (RK9-1297): a container nested deeper than this becomes the
+// redaction marker. The scan recurses, so without a limit one stored payload
+// overflows the stack and every list that contains it fails. ---
+export const MAX_REDACTION_DEPTH = 64;
+
+function sanitizeValue(value: unknown, depth: number): unknown {
   if (value === null || value === undefined) return value;
   // Adapter diagnostics are provider-controlled text. Secret-bearing header or
   // command fragments can appear under otherwise innocuous keys such as
@@ -742,11 +747,16 @@ function sanitizeValue(value: unknown): unknown {
       ? REDACTED_EVENT_VALUE
       : redactSensitiveText(value);
   }
-  if (Array.isArray(value)) return value.map(sanitizeValue);
-  const binding = sanitizeBinding(value, false);
+  if (typeof value === "object" && depth > MAX_REDACTION_DEPTH) {
+    return REDACTED_EVENT_VALUE;
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => sanitizeValue(entry, depth + 1));
+  }
+  const binding = sanitizeBinding(value, false, depth);
   if (binding !== undefined) return binding;
   if (!isPlainObject(value)) return value;
-  return sanitizeRecord(value);
+  return sanitizeRecord(value, depth);
 }
 
 const PLAIN_BINDING_KEYS = new Set(["type", "value"]);
@@ -781,18 +791,19 @@ function bindingSiblings(
   value: Record<string, unknown>,
   knownKeys: ReadonlySet<string>,
   secretContext: boolean,
+  depth: number,
 ): Record<string, unknown> {
-  const siblings: Record<string, unknown> = {};
-  for (const [key, sibling] of Object.entries(value)) {
-    if (!knownKeys.has(key)) siblings[key] = sibling;
-  }
+  // fromEntries keeps an own `__proto__` key; assignment would drop it.
+  const siblings: Record<string, unknown> = Object.fromEntries(
+    Object.entries(value).filter(([key]) => !knownKeys.has(key)),
+  );
   if (Object.keys(siblings).length === 0) return siblings;
   if (secretContext) {
     return Object.fromEntries(
       Object.keys(siblings).map((key) => [key, REDACTED_EVENT_VALUE]),
     );
   }
-  return sanitizeRecord(siblings);
+  return sanitizeRecord(siblings, depth);
 }
 
 /**
@@ -812,11 +823,12 @@ function markedBindingField(
 function sanitizeBinding(
   value: unknown,
   secretContext: boolean,
+  depth: number,
 ): Record<string, unknown> | undefined {
   if (isSecretRefBinding(value)) {
     const version = safeSecretVersion(value.version);
     return {
-      ...bindingSiblings(value, SECRET_REF_BINDING_KEYS, secretContext),
+      ...bindingSiblings(value, SECRET_REF_BINDING_KEYS, secretContext, depth),
       type: "secret_ref",
       secretId: value.secretId,
       ...markedBindingField(
@@ -849,7 +861,7 @@ function sanitizeBinding(
   if (isUserSecretRefBinding(value)) {
     const version = safeSecretVersion(value.version);
     return {
-      ...bindingSiblings(value, USER_SECRET_REF_BINDING_KEYS, secretContext),
+      ...bindingSiblings(value, USER_SECRET_REF_BINDING_KEYS, secretContext, depth),
       type: "user_secret_ref",
       key: value.key,
       ...markedBindingField(
@@ -875,9 +887,9 @@ function sanitizeBinding(
   }
   if (isPlainBinding(value)) {
     return {
-      ...bindingSiblings(value, PLAIN_BINDING_KEYS, secretContext),
+      ...bindingSiblings(value, PLAIN_BINDING_KEYS, secretContext, depth),
       type: "plain",
-      value: secretContext ? REDACTED_EVENT_VALUE : sanitizeValue(value.value),
+      value: secretContext ? REDACTED_EVENT_VALUE : sanitizeValue(value.value, depth + 1),
     };
   }
   return undefined;
@@ -934,14 +946,14 @@ function isPlainBinding(
   return value.type === "plain" && "value" in value;
 }
 
-function sanitizeCommandArgs(args: unknown[]): unknown[] {
+function sanitizeCommandArgs(args: unknown[], depth: number): unknown[] {
   let redactNext = false;
   return args.map((arg) => {
     if (redactNext) {
       redactNext = false;
       return REDACTED_EVENT_VALUE;
     }
-    if (typeof arg !== "string") return sanitizeValue(arg);
+    if (typeof arg !== "string") return sanitizeValue(arg, depth + 1);
     if (CLI_SECRET_FLAG_RE.test(arg.trim())) {
       redactNext = true;
       return arg;
@@ -980,11 +992,23 @@ function isPaperclipSchemaDiscriminator(
 
 export function sanitizeRecord(
   record: Record<string, unknown>,
+  depth = 1,
 ): Record<string, unknown> {
   const redacted: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
+    // RK9 Custom (RK9-1297): assigning `__proto__` sets the prototype, so a
+    // stored key would disappear from the view. Define it as an own key.
+    if (key === "__proto__") {
+      Object.defineProperty(redacted, key, {
+        value: sanitizeValue(value, depth + 1),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      continue;
+    }
     if (COMMAND_ARGS_PAYLOAD_KEY_RE.test(key) && Array.isArray(value)) {
-      redacted[key] = sanitizeCommandArgs(value);
+      redacted[key] = sanitizeCommandArgs(value, depth + 1);
       continue;
     }
     if (COMMAND_PAYLOAD_KEY_RE.test(key) && typeof value === "string") {
@@ -996,7 +1020,7 @@ export function sanitizeRecord(
       !AUDIT_REASON_PAYLOAD_KEY_RE.test(key) &&
       !isAuditCountField(key, value)
     ) {
-      const binding = sanitizeBinding(value, true);
+      const binding = sanitizeBinding(value, true, depth + 1);
       redacted[key] = binding === undefined ? REDACTED_EVENT_VALUE : binding;
       continue;
     }
@@ -1022,7 +1046,7 @@ export function sanitizeRecord(
       redacted[key] = REDACTED_EVENT_VALUE;
       continue;
     }
-    redacted[key] = sanitizeValue(value);
+    redacted[key] = sanitizeValue(value, depth + 1);
   }
   return redacted;
 }
@@ -1050,7 +1074,7 @@ export function redactEventPayload(
 }
 
 function redactAgentEnvBinding(value: unknown): unknown {
-  const binding = sanitizeBinding(value, true);
+  const binding = sanitizeBinding(value, true, 1);
   if (binding !== undefined) return binding;
   if (typeof value === "string") {
     return { type: "plain", value: REDACTED_EVENT_VALUE };

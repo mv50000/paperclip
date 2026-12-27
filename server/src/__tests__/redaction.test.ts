@@ -998,4 +998,42 @@ second-line\" status=401`,
       expect(redactEventPayload(payload)).toEqual(payload);
     });
   });
+
+  // RK9 Custom (RK9-1297)
+  describe("nesting limit", () => {
+    const wrap = (levels: number, leaf: unknown, step: (inner: unknown) => unknown) => {
+      let value = leaf;
+      for (let i = 0; i < levels; i += 1) value = step(value);
+      return value;
+    };
+    const shapes: Array<[string, (inner: unknown) => unknown]> = [
+      ["plain bindings", (inner) => ({ type: "plain", value: inner })],
+      ["binding siblings", (inner) => ({ type: "plain", value: "ok", next: inner })],
+      ["records", (inner) => ({ a: inner })],
+      ["arrays", (inner) => [inner]],
+      ["command arguments", (inner) => ({ argv: [inner] })],
+      ["__proto__ keys", (inner) => Object.fromEntries([["__proto__", inner]])],
+    ];
+
+    it.each(shapes)("replaces deeply nested %s with the marker and drops the leaf", (_name, step) => {
+      const payload = { title: "Deep", nested: wrap(5000, { note: "leaf-canary" }, step) };
+      const text = JSON.stringify(redactEventPayload(payload));
+      expect(text).toContain("***REDACTED***");
+      expect(text).toContain('"title":"Deep"');
+      expect(text).not.toContain("leaf-canary");
+    });
+
+    it.each(shapes)("keeps %s below the limit unchanged", (_name, step) => {
+      const payload = { nested: wrap(20, { note: "leaf" }, step) };
+      expect(redactEventPayload(payload)).toEqual(payload);
+      expect(JSON.stringify(redactEventPayload(payload))).toHaveLength(JSON.stringify(payload).length);
+    });
+  });
+
+  it("shows an own __proto__ key and still redacts below it", () => {
+    const payload = JSON.parse('{"a":{"__proto__":{"command":"/bin/sh","apiKey":"sk-canary"}}}');
+    const result = redactEventPayload(payload)!;
+    expect(JSON.stringify(result)).toBe('{"a":{"__proto__":{"command":"/bin/sh","apiKey":"***REDACTED***"}}}');
+    expect((result.a as Record<string, unknown>).command).toBeUndefined();
+  });
 });

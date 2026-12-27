@@ -386,7 +386,9 @@ export function approvalRoutes(
             { strictMode: strictSecretsMode },
           )
         : inputPayload;
-    if (approvalInput.type === "hire_agent") assertHirePayloadVisibleInApprovalView(normalizedPayload);
+    if (approvalInput.type === "hire_agent") {
+      assertHirePayloadVisibleInApprovalView(normalizedPayload, { refuseMarkers: true });
+    }
 
     const actor = getActorInfo(req);
     const approval = await svc.create(companyId, {
@@ -708,7 +710,10 @@ export function approvalRoutes(
         : inputPayload
       : undefined;
     if (existing.type === "hire_agent" && normalizedPayload) {
-      assertHirePayloadVisibleInApprovalView(normalizedPayload);
+      // A payload that the server's hire path stored can already carry markers.
+      assertHirePayloadVisibleInApprovalView(normalizedPayload, {
+        refuseMarkers: typeof readHireApprovalAgentId(existing.payload) !== "string",
+      });
     }
     const approval = await svc.resubmit(id, normalizedPayload);
     const actor = getActorInfo(req);

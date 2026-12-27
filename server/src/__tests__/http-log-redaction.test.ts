@@ -12,6 +12,21 @@ import { testAdapterEnvironmentSchema } from "@paperclipai/shared";
 import { createHttpLogger } from "../middleware/logger.js";
 
 describe("HTTP logger redaction", () => {
+  // RK9 Custom (RK9-1297)
+  it.each([422, 500])("keeps a refused hire's command arguments out of %i logs", async (status) => {
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.use((_req, _res, next) => next(new HttpError(status, "refused")));
+    app.use(errorHandler);
+    await request(app).post("/api/companies/c1/approvals").send({
+      payload: { adapterConfig: { args: ["--header", "Authorization: Bearer args-canary"] } },
+    });
+    expect(chunks.join("")).toContain('"reqBody":"[REDACTED]"');
+    expect(chunks.join("")).not.toContain("args-canary");
+  });
   it.each([200, 400, 500])("keeps Slack setup credentials and provider echoes out of %i logs", async status => {
     const canaries = ["configuration-canary", "signing-canary", "client-canary", "bot-canary", "oauth-code-canary", "provider-echo-canary"];
     const chunks: string[] = [];
