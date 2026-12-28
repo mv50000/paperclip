@@ -379,10 +379,11 @@ sending domain and answered `unknown_route_key`. A company without a
   the daemon fetches it: `email_suppression_list` of the company, and the global
   `outreach_suppressions`. On the global list, the recipient blocks with any
   reason. The prospect's own address blocks too, except with `bounce_hard`: we
-  often write to info@ and a person answers from another address. The list holds
-  one reason per address, so the prospect's status and its `unsubscribe` and
-  `complaint` events are read too. A refusal thus holds after somebody edits the
-  prospect's address, and when that address bounced first.
+  often write to info@ and a person answers from another address. A refusal
+  replaces the reason `bounce_hard` on the list (`addOutreachSuppression`), so it
+  holds when the address bounced first. The prospect's status and its
+  `unsubscribe` and `complaint` events are read too, so it also holds after
+  somebody edits the prospect's address.
   `…/email/send` with `inReplyToMessageId` checks the same list in an outreach
   thread.
 - **`List-Unsubscribe`** is the one-click link of the original message. The
@@ -396,6 +397,10 @@ Known limits:
 - `…/email/send` without `inReplyToMessageId` does not read the global list. It
   is for transactional mail, and a customer who refused marketing must still get
   a booking confirmation.
+- `rk9-reply-watch` does not POST a written refusal when the address is already
+  on the list. If that address is there only because it bounced, the server does
+  not know about the refusal, and only the approver can stop the answer
+  (RK9-1365).
 - A hard bounce of an answer marks the row and comments on the issue. It adds
   the address to no list and does not count toward the auto-pause.
 - An answer from a paused sender identity waits without a comment. The issue

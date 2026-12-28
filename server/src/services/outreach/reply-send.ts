@@ -112,7 +112,7 @@ export async function findOutreachThreadByAnswer(
     )
     .limit(MAX_THREAD_IDS_PER_END);
   for (const answer of answers) {
-    const [first] = threadIds(answer.headers);
+    const [first] = messageIds((answer.headers as Record<string, unknown>).references);
     const message = first
       ? (await getMessagesByRfc822Ids(db, [first])).find((row) => row.companyId === answer.companyId)
       : undefined;
@@ -151,8 +151,8 @@ export async function findOutreachReplyBlocks(
   const blocks = rows.filter((row) => to.includes(row.email) || row.reason !== "bounce_hard").map((row) => row.email);
   if (blocks.length > 0 || !answersProspect) return blocks;
 
-  // The list keeps the address and the first reason only. A refusal must hold
-  // also after the prospect's address is edited, or when that address bounced first.
+  // The list knows only the address. A refusal must hold also after the
+  // prospect's address is edited.
   const [refusal] = await db
     .select({ id: outreachEvents.id })
     .from(outreachEvents)

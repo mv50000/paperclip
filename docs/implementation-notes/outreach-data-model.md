@@ -39,7 +39,7 @@ dropping its company scope (breaking the support-desk semantics). So:
 
 - `outreach_suppressions` has **no `company_id`**. `source_company_id` is
   informational only (who recorded it) and is not used for filtering.
-- There is **no DELETE** route or service function. Entries are permanent.
+- There is **no DELETE** route or service function. Entries are permanent. One change is possible (RK9-1396): a refusal replaces the reason `bounce_hard`.
 - Because a single write is permanent and cross-company, **agent keys cannot
   write the list**: `POST …/suppressions` is board-only (`assertBoard`), and
   `POST …/events` refuses `unsubscribe`/`complaint`/`bounce_hard` from agent

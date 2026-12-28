@@ -577,7 +577,7 @@ export function outreachRoutes(db: Db) {
         note: req.body.note,
         sourceCompanyId: companyId,
       });
-      if (result.created) {
+      if (result.created || result.reasonChanged) {
         await audit(req, companyId, "outreach.suppression.added", "outreach_suppression", result.entry.id, {
           reason: req.body.reason,
         });

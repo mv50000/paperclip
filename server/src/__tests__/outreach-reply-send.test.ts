@@ -33,6 +33,7 @@ import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
 import { recordEvent } from "../services/outreach/events.ts";
 import { buildOutreachDigest, collectOutreachPrometheusMetrics } from "../services/outreach/metrics.ts";
 import { listSendQueue } from "../services/outreach/scheduler.ts";
+import { addOutreachSuppression } from "../services/outreach/suppressions.ts";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
 
 const DOMAIN = "outreach.rk9.fi";
@@ -235,21 +236,46 @@ describe("answer to an outreach reply", () => {
       expect(await answer(parent.id)).toMatchObject({ ok: true });
     });
 
-    it.each(["edited", "bounced before the refusal"])("holds a refusal when the prospect address was %s", async (how) => {
-      const p = await prospect("info@example.com");
-      const parent = await reply(p, { from: "matti@example.com" });
-      const event = (type: "bounce_hard" | "unsubscribe") =>
-        recordEvent(db, rk9, { prospectId: p.prospectId, messageId: null, type, payload: {} });
-      if (how !== "edited") await event("bounce_hard");
-      const waiting = await answer(parent.id);
-      if (!waiting.ok) throw new Error(waiting.reason);
-      await event("unsubscribe");
-      if (how === "edited") {
-        await db.update(outreachProspects).set({ email: "matti@example.com" }).where(eq(outreachProspects.id, p.prospectId));
-      }
-      expect(await answer(parent.id)).toEqual({ ok: false, reason: "suppressed", addresses: ["matti@example.com"] });
-      expect(await queue()).toEqual([]);
-      expect((await mailById(waiting.messageId)).status).toBe("failed");
+    describe("holds a refusal that is stored on the prospect address", () => {
+      const event = (prospectId: string, type: "bounce_hard" | "unsubscribe") =>
+        recordEvent(db, rk9, { prospectId, messageId: null, type, payload: {} });
+      const listed = (reason: "manual") => addOutreachSuppression(db, { email: "info@example.com", reason });
+      const edit = (prospectId: string) =>
+        db.update(outreachProspects).set({ email: "matti@example.com" }).where(eq(outreachProspects.id, prospectId));
+
+      it.each([
+        ["one-click opt-out, then the address is edited", async (id: string) => {
+          await event(id, "unsubscribe");
+          await edit(id);
+        }],
+        ["listed by hand, then the address is edited", async (id: string) => {
+          await listed("manual");
+          await edit(id);
+        }],
+        ["bounce, then one-click opt-out", async (id: string) => {
+          await event(id, "bounce_hard");
+          await event(id, "unsubscribe");
+        }],
+        ["bounce, then listed by hand", async (id: string) => {
+          await event(id, "bounce_hard");
+          await listed("manual");
+        }],
+      ])("%s", async (_name, refusal) => {
+        const p = await prospect("info@example.com");
+        const parent = await reply(p, { from: "matti@example.com" });
+        const waiting = await answer(parent.id);
+        if (!waiting.ok) throw new Error(waiting.reason);
+        await refusal(p.prospectId);
+        expect(await answer(parent.id)).toMatchObject({ ok: false, reason: "suppressed" });
+        expect(await queue()).toEqual([]);
+        expect((await mailById(waiting.messageId)).status).toBe("failed");
+      });
+
+      it("and a later bounce does not weaken it", async () => {
+        await listed("manual");
+        const again = await addOutreachSuppression(db, { email: "info@example.com", reason: "bounce_hard" });
+        expect(again).toMatchObject({ created: false, reasonChanged: false, entry: { reason: "manual" } });
+      });
     });
 
     it("stops a queued answer when the refusal comes before it leaves", async () => {
