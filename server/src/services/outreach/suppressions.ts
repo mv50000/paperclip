@@ -68,10 +68,20 @@ export async function addOutreachSuppression(
   if (args.reason !== "bounce_hard") {
     const [upgraded] = await db
       .update(outreachSuppressions)
-      .set({ reason: args.reason, ...(args.note ? { note: args.note } : {}) })
+      .set({ reason: args.reason, note: args.note ?? null })
       .where(and(eq(outreachSuppressions.email, email), eq(outreachSuppressions.reason, "bounce_hard")))
       .returning();
-    if (upgraded) return { entry: upgraded, created: false as const, reasonChanged: true };
+    if (upgraded) {
+      // `bounced` is terminal, so the update above skipped it. The status holds
+      // the refusal when somebody replaces the dead address of the prospect.
+      const bounced = [eq(outreachProspects.email, email), eq(outreachProspects.status, "bounced")];
+      if (args.excludeProspectId) bounced.push(ne(outreachProspects.id, args.excludeProspectId));
+      await db
+        .update(outreachProspects)
+        .set({ status: "suppressed", updatedAt: new Date() })
+        .where(and(...bounced));
+      return { entry: upgraded, created: false as const, reasonChanged: true };
+    }
   }
   const [existing] = await db
     .select()

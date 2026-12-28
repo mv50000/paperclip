@@ -401,6 +401,9 @@ Known limits:
   on the list. If that address is there only because it bounced, the server does
   not know about the refusal, and only the approver can stop the answer
   (RK9-1365).
+- An opt-out mail to `unsub@` without an aligned DKIM pass opens no review issue
+  when the sender is a prospect on the list, also when the address is there only
+  because it bounced. An answer to a colleague can then still leave.
 - A hard bounce of an answer marks the row and comments on the issue. It adds
   the address to no list and does not count toward the auto-pause.
 - An answer from a paused sender identity waits without a comment. The issue

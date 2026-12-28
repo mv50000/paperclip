@@ -580,6 +580,7 @@ export function outreachRoutes(db: Db) {
       if (result.created || result.reasonChanged) {
         await audit(req, companyId, "outreach.suppression.added", "outreach_suppression", result.entry.id, {
           reason: req.body.reason,
+          ...(result.reasonChanged ? { previousReason: "bounce_hard" } : {}),
         });
       }
       // RK9-1023: rk9-reply-watch posts here when it classifies a reply as a

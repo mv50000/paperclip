@@ -256,6 +256,11 @@ describe("answer to an outreach reply", () => {
           await event(id, "bounce_hard");
           await event(id, "unsubscribe");
         }],
+        ["bounce, then listed by hand, then the address is edited", async (id: string) => {
+          await event(id, "bounce_hard");
+          await listed("manual");
+          await edit(id);
+        }],
         ["bounce, then listed by hand", async (id: string) => {
           await event(id, "bounce_hard");
           await listed("manual");
