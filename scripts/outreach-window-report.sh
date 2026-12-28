@@ -9,7 +9,7 @@
 #   DATABASE_URL=postgres://... scripts/outreach-window-report.sh export --since <ISO-aika> --out <hakemisto>
 #
 # snapshot tulostaa ja tallentaa (--out, 0600):
-#   - jonon syvyys: outreach_messages.status = 'queued' (sama kuin metriikan queueDepth) ja 'approved'
+#   - jonon syvyys: outreach_messages.status = 'queued' (metriikan queueDepth laskee lisäksi jonossa olevat vastaukset, RK9-1396) ja 'approved'
 #   - lähetetyt viestit yhteensä ja viimeisin onnistunut lähetys (sent_at)
 #   - aktiiviset lähettäjäpysäytykset (outreach_sender_pauses) ja järjestelmäpysäytys (SYSTEM_PAUSE)
 #   - saapuneet vastaukset: rk9_email_messages inbound yhteensä, ja käsittelemättömät (route_key ja

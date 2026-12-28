@@ -343,10 +343,78 @@ Known limits:
 - An answer that is sent as a new e-mail, not as a reply, does not drop the
   issue from the digest. Close the issue by hand. The same holds for an answer
   from a mail client outside Paperclip.
-- `POST …/email/reply` answers `unknown_route_key` for an outreach reply when
-  the company has no `outreach` route on its own sending domain. Use
-  `POST …/email/send` with `inReplyToMessageId` and a route key of that domain.
-  Without `inReplyToMessageId` the answer is not in the thread.
+
+## Answering a reply (RK9-1396)
+
+`POST …/email/reply` on an outreach reply sends from the outreach address that
+the prospect wrote to. Before this, it looked for the route on the company's own
+sending domain and answered `unknown_route_key`. A company without a
+`company_email_config` row (RK9, Alli-Audit) would have got
+`domain_not_verified`.
+
+- **What counts as an outreach reply** (`resolveOutreachReply` in
+  `outreach/reply-send.ts`): the route key is `outreach` or empty, and the mail's
+  threading headers lead to an `outreach_messages` row of the same company.
+- **Sender.** The address in the reply's `To` or `Cc` that has an `outreach`
+  route in `email_routes`. RK9 has two such routes, so the key alone is not enough. If
+  the route is gone, the answer is `unknown_route_key`; no other address is
+  tried.
+- **Transport.** The outreach send queue and Postfix on rk9-prod, not the
+  company's SES account. Outreach stays off SES, which carries the transactional
+  mail (shared reputation). The daemon needs no change: the item has the same shape,
+  and its report finds the answer by id. Answers come before cold messages. The
+  send window and the daily cap do not apply to them, but a paused sender
+  identity holds them.
+- **Queue.** The outbound `rk9_email_messages` row itself: `queued`, then `sent`,
+  `failed` or `bounced`. Only `sent` drops the issue from the digest. On
+  `failed` and `bounced` the issue gets a comment. `outreach_queue_depth` counts
+  the queued answers too.
+- **Retry.** Same as a cold message: three attempts, 5 and 30 minutes apart. The
+  state is in the row's `headers` (`x-send-attempts`, `x-retry-at`). The delay is
+  necessary: the daemon polls again at once after a non-empty queue. After a
+  timeout Postfix can have the mail already, so the prospect can get it up to
+  three times.
+- **Approval.** The route's `approval_required` decides, as on other routes.
+- **Opt-out.** Both lists are checked when the answer is queued and again when
+  the daemon fetches it: `email_suppression_list` of the company, and the global
+  `outreach_suppressions`. On the global list, the recipient blocks with any
+  reason. The prospect's own address blocks too, except with `bounce_hard`: we
+  often write to info@ and a person answers from another address. A refusal
+  replaces the reason `bounce_hard` on the list (`addOutreachSuppression`), so it
+  holds when the address bounced first. The prospect's status and its
+  `unsubscribe` and `complaint` events are read too, so it also holds after
+  somebody edits the prospect's address.
+  `…/email/send` with `inReplyToMessageId` checks the same list in an outreach
+  thread.
+- **`List-Unsubscribe`** is the one-click link of the original message. The
+  body gets no footer: the approver sees exactly the text that is sent.
+- **Next reply.** `References` starts with the outreach message, so the next
+  mail threads as before. If a client names only our answer, `inbound.ts` finds
+  the prospect through it.
+
+Known limits:
+
+- `…/email/send` without `inReplyToMessageId` does not read the global list. It
+  is for transactional mail, and a customer who refused marketing must still get
+  a booking confirmation.
+- `rk9-reply-watch` does not POST a written refusal when the address is already
+  on the list. If that address is there only because it bounced, the server does
+  not know about the refusal, and only the approver can stop the answer
+  (RK9-1365).
+- An opt-out mail to `unsub@` without an aligned DKIM pass opens no review issue
+  when the sender is a prospect on the list, also when the address is there only
+  because it bounced. An answer to a colleague can then still leave.
+- A hard bounce of an answer marks the row and comments on the issue. It adds
+  the address to no list and does not count toward the auto-pause.
+- An answer from a paused sender identity waits without a comment. The issue
+  stays on the digest.
+- A reply that has our address only in `Cc` can be answered, but it still opens
+  no issue: the router reads `To`.
+- A person who refused and then asks something, for example what data we hold,
+  gets no answer from here. A human answers from their own mailbox.
+- `reply-followup.py` of `rk9-reply-watch` counts an outbound row as an answer
+  without reading its status, so it does not remind about a `failed` one. The
+  digest and the comment do.
 
 ## Config
 

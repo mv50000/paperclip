@@ -32,7 +32,7 @@ Gauges/counters exposed:
 | `outreach_bounce_total` | counter | `type` (`bounce_hard`/`bounce_soft`) | Bounce events recorded. |
 | `outreach_reply_total` | counter | — | Reply events recorded. |
 | `outreach_unsubscribe_total` | counter | — | Unsubscribe events recorded. |
-| `outreach_queue_depth` | gauge | — | Messages currently `status='queued'`. |
+| `outreach_queue_depth` | gauge | — | Outreach messages with `status='queued'`, plus queued answers to prospects (RK9-1396). |
 | `outreach_sender_paused` | gauge | `sender` | 1 if that identity is currently auto/manually paused. |
 | `outreach_sender_pause_bounce` | gauge | `sender`, `org`, `reason`, `answered` (`yes`/`no`) | RK9-1368: the hard bounces behind an active `hard_bounce_rate` pause, for the alert text. Value = bounces with equal labels. No series when no bounce pause is active. |
 | `outreach_approved_without_sequence` | gauge | `company` | RK9-224: `approved` messages with `sequence_id IS NULL`, or (RK9-230) whose sequence was activated and then deactivated (`active = false AND activated_at IS NOT NULL`) — the scheduler (`outreach-sender.md`) can never promote these. RK9-370: a sequence that was never activated (`activated_at IS NULL`) does not count, because creating, drafting and approving before the first activation is the normal setup order. Outside setup it should read 0; a nonzero value means a direct `POST .../messages` call bypassed sequence resolution, a sequence was deleted, or a campaign was paused on purpose — a deliberate pause raises the gauge and the digest warning until the sequence is reactivated or the messages are rejected. |

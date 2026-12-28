@@ -68,9 +68,15 @@ Content-Type: application/json
   "subject": "Vahvistus varauksestasi",
   "bodyMarkdown": "Hei...\n\nTerveisin\nAski",
   "replyTo": "tuki@ololla.fi",    // optional; defaults to From:
-  "templateKey": null              // optional; if set, bodyMarkdown is rendered against the template
+  "templateKey": null,             // optional; if set, bodyMarkdown is rendered against the template
+  "inReplyToMessageId": "uuid"     // only when this answers an inbound message: its id, so that the answer stays in the thread
 }
 ```
+
+Omit `inReplyToMessageId` for a new conversation. When you answer a message, use
+`email/reply` below. If you must use `email/send` instead (for example to add a
+`cc`), always set `inReplyToMessageId`. Without it the answer is not in the
+customer's thread, and Paperclip keeps the message as unanswered.
 
 Returns 202 with `{ messageId, providerMessageId }` on success.
 Returns 202 with `{ status: "pending_approval", approvalId }` when the route is
@@ -89,6 +95,13 @@ text field — the API will reject the request as a header-injection attempt.
 bodyMarkdown }` and reuses the original `from_address`, `subject` (with `Re: `
 prefix if not present), `to` (the original sender), and threading headers.
 Prefer this over `email.send` when responding to a customer.
+
+A reply to an **outreach** answer (route key `outreach`) leaves from the outreach
+address that the prospect wrote to, for example `saatavilla@outreach.rk9.fi`. It
+goes to a send queue, so the response has `status: "queued"`. If it cannot be
+delivered, a comment appears on the issue. `suppressed` here means that the
+prospect refused contact. Do not write to them through another route or address:
+leave the issue open and tell the operator.
 
 ## Approval flow (gated routes)
 

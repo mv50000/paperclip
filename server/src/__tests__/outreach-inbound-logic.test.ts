@@ -10,6 +10,11 @@ const mockInboundRouter = vi.hoisted(() => ({
 }));
 const mockLogger = vi.hoisted(() => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 const mockActivityLog = vi.hoisted(() => ({ logActivity: vi.fn() }));
+// RK9-1396: the lookups of our own answers have DB tests (outreach-reply-send.test.ts).
+const mockReplySend = vi.hoisted(() => ({
+  findOutreachThreadByAnswer: vi.fn(async () => null),
+  markReplyBounced: vi.fn(async () => false),
+}));
 
 vi.mock("../services/outreach/messages.js", () => mockMessages);
 vi.mock("../services/outreach/events.js", () => mockEvents);
@@ -18,6 +23,7 @@ vi.mock("../services/outreach/opt-out-review.js", () => mockOptOutReview);
 vi.mock("../services/email/inbound-router.js", () => mockInboundRouter);
 vi.mock("../middleware/logger.js", () => mockLogger);
 vi.mock("../services/activity-log.js", () => mockActivityLog);
+vi.mock("../services/outreach/reply-send.js", () => mockReplySend);
 
 const OWN_DOMAINS = { ownDomains: ["outreach.rk9.fi"] };
 

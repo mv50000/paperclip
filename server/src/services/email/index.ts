@@ -24,6 +24,12 @@ import { createMailProvider } from "./provider.js";
 import { checkAndConsumeRateLimit } from "./rate-limiter.js";
 import { findSuppressed } from "./suppression.js";
 import { buildFromAddress, renderMarkdown, validateOutboundHeaders } from "./render.js";
+import {
+  findOutreachReplyBlocks,
+  findOutreachThread,
+  queueOutreachReply,
+  resolveOutreachReply,
+} from "../outreach/reply-send.js";
 
 const RESEND_API_KEY_SECRET = "resend.api_key";
 
@@ -44,7 +50,8 @@ export interface SendEmailInput {
 }
 
 export type SendEmailResult =
-  | { ok: true; messageId: string; providerMessageId: string }
+  /** `queued`: an answer to an outreach reply, which the outreach sender daemon sends in a moment (RK9-1396). */
+  | { ok: true; messageId: string; providerMessageId: string; queued?: true }
   | { ok: false; reason: "domain_not_verified" | "suppressed"; addresses?: string[] }
   | { ok: false; reason: "rate_limit"; scope: "agent" | "company" }
   | { ok: false; reason: "header_injection" | "invalid_address"; field: string }
@@ -174,8 +181,25 @@ export function createEmailService(db: Db): EmailService {
       return { ok: false, reason: headerCheck.reason, field: headerCheck.field };
     }
 
-    // 3. Suppression
-    const suppressed = await findSuppressed(db, input.companyId, [...input.to, ...(input.cc ?? [])]);
+    // 3. Suppression. RK9-1396: an answer in an outreach thread also honours
+    // the global outreach opt-out list, whatever address it is sent from.
+    const [parentRow] = input.inReplyToMessageId
+      ? await db
+          .select({ headers: rk9EmailMessages.headers, fromAddress: rk9EmailMessages.fromAddress })
+          .from(rk9EmailMessages)
+          .where(
+            and(
+              eq(rk9EmailMessages.companyId, input.companyId),
+              eq(rk9EmailMessages.id, input.inReplyToMessageId),
+            ),
+          )
+      : [];
+    const recipients = [...input.to, ...(input.cc ?? [])];
+    const suppressed = await findSuppressed(db, input.companyId, recipients);
+    const outreachThread = parentRow ? await findOutreachThread(db, input.companyId, parentRow.headers) : null;
+    if (outreachThread) {
+      suppressed.push(...(await findOutreachReplyBlocks(db, outreachThread, recipients, parentRow.fromAddress)));
+    }
     if (suppressed.length > 0) {
       await audit({
         companyId: input.companyId,
@@ -245,17 +269,8 @@ export function createEmailService(db: Db): EmailService {
     // only forwarded when it matches the strict `<token>` shape (no
     // whitespace ⇒ no header injection).
     const threadingHeaders: Record<string, string> = {};
-    if (input.inReplyToMessageId) {
-      const [parentRow] = await db
-        .select({ headers: rk9EmailMessages.headers })
-        .from(rk9EmailMessages)
-        .where(
-          and(
-            eq(rk9EmailMessages.companyId, input.companyId),
-            eq(rk9EmailMessages.id, input.inReplyToMessageId),
-          ),
-        );
-      const parentMid = (parentRow?.headers as Record<string, string> | null)?.["message-id"];
+    if (parentRow) {
+      const parentMid = (parentRow.headers as Record<string, string> | null)?.["message-id"];
       if (parentMid && /^<[^\s<>]+>$/.test(parentMid)) {
         threadingHeaders["In-Reply-To"] = parentMid;
         threadingHeaders["References"] = parentMid;
@@ -373,6 +388,19 @@ export function createEmailService(db: Db): EmailService {
     const subject = parent.subject ?? "(ei aihetta)";
     const replySubject = /^re:/i.test(subject) ? subject : `Re: ${subject}`;
     const routeKey = parent.routeKey ?? "support";
+
+    const outreach = await resolveOutreachReply(db, input.companyId, parent);
+    if (outreach) {
+      return queueOutreachReply(db, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        parent,
+        target: outreach,
+        subject: replySubject,
+        bodyMarkdown: input.bodyMarkdown,
+      });
+    }
 
     return sendEmail({
       companyId: input.companyId,

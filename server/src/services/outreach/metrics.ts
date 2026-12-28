@@ -16,6 +16,7 @@ import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
 import { logger } from "../../middleware/logger.js";
 import { listPauseBounces, type PauseBounce } from "./bounces.js";
 import { OPT_OUT_REVIEW_ORIGIN_KIND } from "./opt-out-review.js";
+import { countQueuedReplies } from "./reply-send.js";
 import { listActivePauses, type OutreachSenderPause } from "./sender-pauses.js";
 import { getOutreachDnsblState, isDnsblListTrustworthy, type OutreachDnsblState } from "./dnsbl.js";
 
@@ -97,6 +98,7 @@ export async function collectOutreachPrometheusMetrics(db: Db): Promise<Outreach
     replyRows,
     unsubscribeRows,
     queueDepthRows,
+    queuedReplies,
     activePauses,
     identityRows,
     approvedWithoutSequenceRows,
@@ -120,6 +122,7 @@ export async function collectOutreachPrometheusMetrics(db: Db): Promise<Outreach
         .from(outreachEvents)
         .where(eq(outreachEvents.type, "unsubscribe")),
       db.select({ count: sql<number>`count(*)` }).from(outreachMessages).where(eq(outreachMessages.status, "queued")),
+      countQueuedReplies(db),
       listActivePauses(db),
       db.selectDistinct({ senderIdentity: outreachSequences.senderIdentity }).from(outreachSequences),
       db
@@ -152,7 +155,7 @@ export async function collectOutreachPrometheusMetrics(db: Db): Promise<Outreach
     bounce: bounceRows.map((r) => ({ type: r.type, count: Number(r.count) })),
     replyTotal: Number(replyRows[0]?.count ?? 0),
     unsubscribeTotal: Number(unsubscribeRows[0]?.count ?? 0),
-    queueDepth: Number(queueDepthRows[0]?.count ?? 0),
+    queueDepth: Number(queueDepthRows[0]?.count ?? 0) + queuedReplies,
     senderPaused: identityRows.map((r) => ({
       senderIdentity: r.senderIdentity,
       paused: pausedIdentities.has(r.senderIdentity) ? 1 : 0,
@@ -199,7 +202,7 @@ export function renderOutreachPrometheusText(metrics: OutreachPrometheusMetrics)
   lines.push("# TYPE outreach_unsubscribe_total counter");
   lines.push(`outreach_unsubscribe_total ${metrics.unsubscribeTotal}`);
 
-  lines.push("# HELP outreach_queue_depth Outreach messages currently queued for sending.");
+  lines.push("# HELP outreach_queue_depth Outreach messages and answers to prospects currently queued for sending.");
   lines.push("# TYPE outreach_queue_depth gauge");
   lines.push(`outreach_queue_depth ${metrics.queueDepth}`);
 
@@ -503,7 +506,8 @@ async function listOpenReplies(db: Db): Promise<{ total: number; oldest: Outreac
       sql`not exists (
             select 1 from rk9_email_messages answer, unnest(answer.to_addresses) recipient
             where answer.company_id = ${issues.companyId} and answer.direction = 'outbound'
-              and answer.status <> 'bounced'
+              -- RK9-1396: a queued or failed answer has not reached anybody.
+              and answer.status not in ('bounced', 'queued', 'failed')
               and answer.in_reply_to_id in (
                 select parent.id from rk9_email_messages parent where parent.issue_id = ${issues.id}
               )

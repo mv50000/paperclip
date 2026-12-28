@@ -62,10 +62,30 @@ export async function addOutreachSuppression(
     .update(outreachProspects)
     .set({ status: "suppressed", updatedAt: new Date() })
     .where(and(...flipConditions));
-  if (inserted) return { entry: inserted, created: true as const };
+  if (inserted) return { entry: inserted, created: true as const, reasonChanged: false };
+  // RK9-1396: a refusal outranks a bounce. A dead info@ lets us answer a
+  // colleague who wrote back (`findOutreachReplyBlocks`), a refusal does not.
+  if (args.reason !== "bounce_hard") {
+    const [upgraded] = await db
+      .update(outreachSuppressions)
+      .set({ reason: args.reason, note: args.note ?? null })
+      .where(and(eq(outreachSuppressions.email, email), eq(outreachSuppressions.reason, "bounce_hard")))
+      .returning();
+    if (upgraded) {
+      // `bounced` is terminal, so the update above skipped it. The status holds
+      // the refusal when somebody replaces the dead address of the prospect.
+      const bounced = [eq(outreachProspects.email, email), eq(outreachProspects.status, "bounced")];
+      if (args.excludeProspectId) bounced.push(ne(outreachProspects.id, args.excludeProspectId));
+      await db
+        .update(outreachProspects)
+        .set({ status: "suppressed", updatedAt: new Date() })
+        .where(and(...bounced));
+      return { entry: upgraded, created: false as const, reasonChanged: true };
+    }
+  }
   const [existing] = await db
     .select()
     .from(outreachSuppressions)
     .where(inArray(outreachSuppressions.email, [email]));
-  return { entry: existing, created: false as const };
+  return { entry: existing, created: false as const, reasonChanged: false };
 }

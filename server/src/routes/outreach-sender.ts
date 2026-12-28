@@ -1,11 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
 import { Router, type RequestHandler } from "express";
 import type { Db } from "@paperclipai/db";
-import { reportOutreachSendResultSchema } from "@paperclipai/shared";
+import { isUuidLike, reportOutreachSendResultSchema } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { notFound, unauthorized } from "../errors.js";
 import { listSendQueue, markMessageFailed, markMessageSent } from "../services/outreach/scheduler.js";
 import { getMessageById } from "../services/outreach/messages.js";
+import { reportReplySend } from "../services/outreach/reply-send.js";
 
 // RK9-194: machine-to-machine API for the small `outreach-sender` daemon that
 // runs on rk9-prod (Postfix there is loopback-only — see
@@ -54,7 +55,13 @@ export function outreachSenderRoutes(
     async (req, res) => {
       const messageId = req.params.messageId as string;
       const existing = await getMessageById(db, messageId);
-      if (!existing) throw notFound();
+      if (!existing) {
+        // RK9-1396: the queue also holds our answers to prospects' replies.
+        const reply = isUuidLike(messageId) ? await reportReplySend(db, messageId, req.body) : null;
+        if (!reply) throw notFound();
+        res.json(reply);
+        return;
+      }
 
       const result =
         req.body.outcome === "sent"

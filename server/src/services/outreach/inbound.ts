@@ -24,6 +24,7 @@ import { verifyApprovedContent } from "./approved-content.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
 import { openOptOutReview } from "./opt-out-review.js";
 import { getProspect, isProspectEmail } from "./prospects.js";
+import { findOutreachThreadByAnswer, markReplyBounced } from "./reply-send.js";
 import { recordEvent } from "./events.js";
 import { addOutreachSuppression } from "./suppressions.js";
 
@@ -63,7 +64,11 @@ async function resolveByThreading(db: Db, parsed: ParsedInboundMail): Promise<Th
   const candidates = extractReferencedMessageIds(parsed.headers).slice(0, MAX_THREADING_CANDIDATES);
   if (candidates.length === 0) return null;
   const rows = await getMessagesByRfc822Ids(db, candidates);
-  if (rows.length === 0) return null;
+  if (rows.length === 0) {
+    // RK9-1396: the prospect answers our answer, and names only that one.
+    const message = await findOutreachThreadByAnswer(db, candidates);
+    return message && { companyId: message.companyId, prospectId: message.prospectId, messageId: message.id, message };
+  }
   const byMessageId = new Map(rows.map((r) => [r.messageId, r]));
   for (const candidate of candidates) {
     const message = byMessageId.get(candidate);
@@ -209,6 +214,7 @@ async function attemptCsAgentHandoff(db: Db, thread: ThreadMatch, parsed: Parsed
       email_id: parsed.messageId ?? undefined,
       from: parsed.from,
       to: parsed.to,
+      cc: parsed.cc,
       subject: parsed.subject || "(ei aihetta)",
       text: parsed.text,
       html: parsed.html,
@@ -328,7 +334,13 @@ export async function processOutreachInboundMail(
       const originalMessageId = extractOriginalMessageId(parsed.rfc822AttachmentText, parsed.references);
       if (!originalMessageId) return { outcome: "dsn_unmatched", detail: { reason: "no_original_message_id" } };
       const message = await getMessageByRfc822Id(db, originalMessageId);
-      if (!message) return { outcome: "dsn_unmatched", detail: { reason: "message_not_found", originalMessageId } };
+      if (!message) {
+        // RK9-1396: a bounced answer puts its issue back on the digest.
+        if (severity === "bounce_hard" && (await markReplyBounced(db, originalMessageId))) {
+          return { outcome: "bounce_recorded", detail: { severity } };
+        }
+        return { outcome: "dsn_unmatched", detail: { reason: "message_not_found", originalMessageId } };
+      }
       const result = await recordEvent(db, message.companyId, {
         prospectId: message.prospectId,
         messageId: message.id,
