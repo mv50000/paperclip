@@ -8,14 +8,14 @@
 // `in_reply_to_id` ties the answer to the issue's thread. See
 // docs/implementation-notes/outreach-inbound.md, "Answering a reply".
 
-import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companyEmailConfig,
   emailOutboundAudit,
   emailRoutes,
   issueComments,
+  outreachEvents,
   outreachMessages,
   outreachProspects,
   outreachSuppressions,
@@ -31,7 +31,7 @@ import { findSuppressed } from "../email/suppression.js";
 import { normalizeEmail } from "./logic.js";
 import { buildUnsubscribeHeaders, generateMessageId } from "./message-format.js";
 import { getMessagesByRfc822Ids } from "./messages.js";
-import { classifySmtpCode } from "./scheduler-logic.js";
+import { MAX_SEND_ATTEMPTS, classifySmtpCode, retryDelayMs } from "./scheduler-logic.js";
 
 type MailRow = typeof rk9EmailMessages.$inferSelect;
 type OutreachMessageRow = typeof outreachMessages.$inferSelect;
@@ -44,12 +44,16 @@ const OUTREACH_ROUTE_KEY = "outreach";
 const DEFAULT_MAX_PER_AGENT_PER_DAY = 50;
 const DEFAULT_MAX_PER_COMPANY_PER_DAY = 500;
 
-/** An answer that Postfix keeps refusing with a 4xx is given up after this. */
-const REPLY_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
+/**
+ * Retry state of a queued answer, kept in the row's `headers`. The daemon polls
+ * again at once after a non-empty queue, so without a delay a 4xx is a hot loop
+ * and can deliver the same answer many times.
+ */
+const ATTEMPTS_KEY = "x-send-attempts";
+/** ISO 8601 in UTC, so text order is time order. */
+const RETRY_AT_KEY = "x-retry-at";
 
 const MAX_THREAD_IDS_PER_END = 20;
-/** How many of our own answers to walk back through to the outreach message. */
-const MAX_THREAD_DEPTH = 10;
 /** One header line may hold 998 characters (RFC 5322). */
 const MAX_REFERENCES_CHARS = 900;
 
@@ -74,7 +78,6 @@ export async function findOutreachThread(
   db: Db,
   companyId: string,
   headers: unknown,
-  depth = 0,
 ): Promise<OutreachMessageRow | null> {
   const all = threadIds(headers);
   // Our message is at the start of `References`, the latest one at the end.
@@ -82,36 +85,37 @@ export async function findOutreachThread(
   if (ids.length === 0) return null;
   const rows = (await getMessagesByRfc822Ids(db, ids)).filter((row) => row.companyId === companyId);
   const latest = rows.sort((a, b) => ids.indexOf(b.messageId!) - ids.indexOf(a.messageId!))[0];
-  return latest ?? findOutreachThreadByAnswer(db, ids, { companyId, depth });
+  return latest ?? findOutreachThreadByAnswer(db, ids, companyId);
 }
 
 /**
  * The outreach message behind one of our own answers. A mail client that sends
- * only `In-Reply-To` names our answer, not the outreach message.
+ * only `In-Reply-To` names our answer, not the outreach message. Our answer's
+ * own `References` starts with the outreach message (`threadingHeaders`).
  */
 export async function findOutreachThreadByAnswer(
   db: Db,
   ids: string[],
-  opts: { companyId?: string; depth?: number } = {},
+  companyId?: string,
 ): Promise<OutreachMessageRow | null> {
-  const depth = opts.depth ?? 0;
-  if (ids.length === 0 || depth >= MAX_THREAD_DEPTH) return null;
-  const parent = alias(rk9EmailMessages, "parent");
+  if (ids.length === 0) return null;
   const answers = await db
-    .select({ companyId: parent.companyId, headers: parent.headers })
+    .select({ companyId: rk9EmailMessages.companyId, headers: rk9EmailMessages.headers })
     .from(rk9EmailMessages)
-    .innerJoin(parent, and(eq(parent.id, rk9EmailMessages.inReplyToId), eq(parent.companyId, rk9EmailMessages.companyId)))
     .where(
       and(
         inArray(rk9EmailMessages.providerMessageId, ids),
         eq(rk9EmailMessages.direction, "outbound"),
         eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
-        opts.companyId ? eq(rk9EmailMessages.companyId, opts.companyId) : undefined,
+        companyId ? eq(rk9EmailMessages.companyId, companyId) : undefined,
       ),
     )
     .limit(MAX_THREAD_IDS_PER_END);
   for (const answer of answers) {
-    const message = await findOutreachThread(db, answer.companyId, answer.headers, depth + 1);
+    const [first] = threadIds(answer.headers);
+    const message = first
+      ? (await getMessagesByRfc822Ids(db, [first])).find((row) => row.companyId === answer.companyId)
+      : undefined;
     if (message) return message;
   }
   return null;
@@ -119,7 +123,7 @@ export async function findOutreachThreadByAnswer(
 
 /**
  * Addresses that forbid this answer. A recipient on the GLOBAL outreach list
- * always does. The prospect's own address does too when the answer goes to the
+ * always does. A refusal by the prospect does too when the answer goes to the
  * same person or company: we wrote to info@, a person answered from their own
  * address, and the refusal is stored on info@. A dead info@ is not a refusal.
  */
@@ -130,25 +134,40 @@ export async function findOutreachReplyBlocks(
   parentFrom: string,
 ): Promise<string[]> {
   const [prospect] = await db
-    .select({ email: outreachProspects.email })
+    .select({ email: outreachProspects.email, status: outreachProspects.status })
     .from(outreachProspects)
     .where(eq(outreachProspects.id, thread.prospectId));
   const to = recipients.map(normalizeEmail);
   const prospectEmail = prospect?.email ? normalizeEmail(prospect.email) : null;
   const domain = (address: string) => address.slice(address.lastIndexOf("@") + 1);
-  const answersProspect =
-    prospectEmail !== null &&
-    to.some((address) => address === normalizeEmail(parentFrom) || domain(address) === domain(prospectEmail));
+  const answersProspect = to.some(
+    (address) =>
+      address === normalizeEmail(parentFrom) || (prospectEmail !== null && domain(address) === domain(prospectEmail)),
+  );
   const rows = await db
     .select({ email: outreachSuppressions.email, reason: outreachSuppressions.reason })
     .from(outreachSuppressions)
-    .where(inArray(outreachSuppressions.email, answersProspect ? [...to, prospectEmail] : to));
-  return rows.filter((row) => to.includes(row.email) || row.reason !== "bounce_hard").map((row) => row.email);
+    .where(inArray(outreachSuppressions.email, answersProspect && prospectEmail ? [...to, prospectEmail] : to));
+  const blocks = rows.filter((row) => to.includes(row.email) || row.reason !== "bounce_hard").map((row) => row.email);
+  if (blocks.length > 0 || !answersProspect) return blocks;
+
+  // The list keeps the address and the first reason only. A refusal must hold
+  // also after the prospect's address is edited, or when that address bounced first.
+  const [refusal] = await db
+    .select({ id: outreachEvents.id })
+    .from(outreachEvents)
+    .where(
+      and(eq(outreachEvents.prospectId, thread.prospectId), inArray(outreachEvents.type, ["unsubscribe", "complaint"])),
+    )
+    .limit(1);
+  const bounced = rows.some((row) => row.email === prospectEmail);
+  const refused = refusal || prospect?.status === "unsubscribed" || (prospect?.status === "suppressed" && !bounced);
+  return refused ? to : [];
 }
 
 export interface OutreachReplyTarget {
   thread: OutreachMessageRow;
-  /** The route of the address that the prospect wrote to. Null: that route is gone, so nothing may be sent. */
+  /** The route of the address that the prospect wrote to (`To` or `Cc`). Null: that route is gone, so nothing may be sent. */
   route: RouteRow | null;
 }
 
@@ -160,7 +179,7 @@ export function outreachAddress(route: Pick<RouteRow, "localPart" | "domain">): 
 export async function resolveOutreachReply(
   db: Db,
   companyId: string,
-  parent: Pick<MailRow, "routeKey" | "toAddresses" | "headers">,
+  parent: Pick<MailRow, "routeKey" | "toAddresses" | "ccAddresses" | "headers">,
 ): Promise<OutreachReplyTarget | null> {
   // A null key is a reply that came in before its sender identity had a route.
   if (parent.routeKey !== null && parent.routeKey !== OUTREACH_ROUTE_KEY) return null;
@@ -170,7 +189,7 @@ export async function resolveOutreachReply(
     .select()
     .from(emailRoutes)
     .where(and(eq(emailRoutes.companyId, companyId), eq(emailRoutes.routeKey, OUTREACH_ROUTE_KEY)));
-  for (const address of parent.toAddresses.map(normalizeEmail)) {
+  for (const address of [...parent.toAddresses, ...parent.ccAddresses].map(normalizeEmail)) {
     const route = routes.find((r) => r.localPart !== "*" && outreachAddress(r) === address);
     if (route) return { thread, route };
   }
@@ -289,6 +308,12 @@ const queuedReply = and(
   eq(rk9EmailMessages.status, "queued"),
 );
 
+/** Answers that wait for the daemon, for the queue depth metric. */
+export async function countQueuedReplies(db: Db): Promise<number> {
+  const [row] = await db.select({ count: sql<number>`count(*)` }).from(rk9EmailMessages).where(queuedReply);
+  return Number(row?.count ?? 0);
+}
+
 /** Same shape as `SendQueueItem` in scheduler.ts: the sender daemon does not see a difference. */
 export interface ReplyQueueItem {
   id: string;
@@ -306,7 +331,13 @@ export async function listReplyQueue(
   const rows = await db
     .select()
     .from(rk9EmailMessages)
-    .where(and(queuedReply, paused.length > 0 ? notInArray(rk9EmailMessages.fromAddress, paused) : undefined))
+    .where(
+      and(
+        queuedReply,
+        sql`coalesce(${rk9EmailMessages.headers}->>${sql.raw(`'${RETRY_AT_KEY}'`)}, '') <= ${new Date().toISOString()}`,
+        paused.length > 0 ? notInArray(rk9EmailMessages.fromAddress, paused) : undefined,
+      ),
+    )
     .orderBy(asc(rk9EmailMessages.createdAt))
     .limit(opts.limit);
 
@@ -374,12 +405,16 @@ export async function reportReplySend(
   }
 
   const error = `${report.smtpCode} ${report.response}`;
-  if (
-    classifySmtpCode(report.smtpCode) === "retry" &&
-    Date.now() - row.createdAt.getTime() < REPLY_RETRY_WINDOW_MS
-  ) {
-    await db.update(rk9EmailMessages).set({ errorMessage: error }).where(eq(rk9EmailMessages.id, id));
-    return { id, status: "queued" };
+  const stored = row.headers as Record<string, unknown>;
+  const attempts = Number(stored[ATTEMPTS_KEY] ?? 0) + 1;
+  if (classifySmtpCode(report.smtpCode) === "retry" && attempts < MAX_SEND_ATTEMPTS) {
+    const retryAt = new Date(Date.now() + retryDelayMs(attempts)).toISOString();
+    const [waiting] = await db
+      .update(rk9EmailMessages)
+      .set({ errorMessage: error, headers: { ...stored, [ATTEMPTS_KEY]: attempts, [RETRY_AT_KEY]: retryAt } })
+      .where(and(eq(rk9EmailMessages.id, id), queuedReply))
+      .returning({ id: rk9EmailMessages.id, status: rk9EmailMessages.status });
+    return waiting ?? null;
   }
   const why = `postipalvelin ei ottanut viestiä vastaan (SMTP ${report.smtpCode})`;
   return (await failReply(db, row, why, "failed_smtp", error)) ? { id, status: "failed" } : null;

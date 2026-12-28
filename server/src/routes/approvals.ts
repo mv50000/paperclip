@@ -488,7 +488,7 @@ export function approvalRoutes(
             approval.id,
             sendResult.ok
               ? sendResult.queued
-                ? `✅ Vastaus on outreach-lähetysjonossa (messageId: ${sendResult.messageId}). Jos se ei lähde, tikettiin tulee siitä kommentti.`
+                ? `✅ Vastaus on outreach-lähetysjonossa (messageId: ${sendResult.messageId}). Jos postipalvelin hylkää sen, tikettiin tulee siitä kommentti. Tiketti pysyy koosteessa, kunnes vastaus on lähtenyt.`
                 : `✅ Sähköposti lähetetty (messageId: ${sendResult.messageId}).`
               : `⚠️ Hyväksytty, mutta lähetys epäonnistui: ${sendResult.reason}. Korjaa este (esim. rate limit / suppression) ja pyydä agenttia lähettämään uudelleen.`,
             { userId: decidedByUserId },

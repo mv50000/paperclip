@@ -214,6 +214,7 @@ async function attemptCsAgentHandoff(db: Db, thread: ThreadMatch, parsed: Parsed
       email_id: parsed.messageId ?? undefined,
       from: parsed.from,
       to: parsed.to,
+      cc: parsed.cc,
       subject: parsed.subject || "(ei aihetta)",
       text: parsed.text,
       html: parsed.html,

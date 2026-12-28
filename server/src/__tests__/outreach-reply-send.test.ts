@@ -30,7 +30,8 @@ import { outreachSenderRoutes } from "../routes/outreach-sender.ts";
 import { rk9EmailRoutes } from "../routes/rk9-email.ts";
 import { createEmailService } from "../services/email/index.ts";
 import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
-import { buildOutreachDigest } from "../services/outreach/metrics.ts";
+import { recordEvent } from "../services/outreach/events.ts";
+import { buildOutreachDigest, collectOutreachPrometheusMetrics } from "../services/outreach/metrics.ts";
 import { listSendQueue } from "../services/outreach/scheduler.ts";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
 
@@ -120,10 +121,11 @@ describe("answer to an outreach reply", () => {
     return { outcome, mail };
   }
 
-  async function reply(p: Awaited<ReturnType<typeof prospect>>, opts: { from?: string; to?: string } = {}) {
+  async function reply(p: Awaited<ReturnType<typeof prospect>>, opts: { from?: string; to?: string; cc?: string } = {}) {
     const { outcome, mail } = await inbound({
       From: opts.from ?? p.email,
       To: opts.to ?? `${p.companyId === rk9 ? "rk9" : "saatavilla"}@${DOMAIN}`,
+      ...(opts.cc ? { Cc: opts.cc } : {}),
       Subject: "Re: Hei",
       "In-Reply-To": p.messageId,
       References: p.messageId,
@@ -200,6 +202,12 @@ describe("answer to an outreach reply", () => {
     expect((await queue())[0].envelopeFrom).toBe(`saatavilla@${DOMAIN}`);
   });
 
+  it("answers from our address also when the prospect put it in Cc", async () => {
+    const parent = await reply(await prospect("a@example.com"), { to: "kollega@example.com", cc: `rk9@${DOMAIN}` });
+    expect(await answer(parent.id)).toMatchObject({ ok: true, queued: true });
+    expect((await queue())[0]).toMatchObject({ envelopeFrom: `rk9@${DOMAIN}`, envelopeTo: "a@example.com" });
+  });
+
   it("refuses to pick another address when the route is gone, and another company's mail", async () => {
     const parent = await reply(await prospect("a@example.com"));
     expect(await answer(parent.id, saa)).toMatchObject({ ok: false, reason: "parent_not_found" });
@@ -225,6 +233,23 @@ describe("answer to an outreach reply", () => {
       const parent = await reply(await prospect("info@example.com"), { from: "matti@example.com" });
       await refuse("info@example.com", "bounce_hard");
       expect(await answer(parent.id)).toMatchObject({ ok: true });
+    });
+
+    it.each(["edited", "bounced before the refusal"])("holds a refusal when the prospect address was %s", async (how) => {
+      const p = await prospect("info@example.com");
+      const parent = await reply(p, { from: "matti@example.com" });
+      const event = (type: "bounce_hard" | "unsubscribe") =>
+        recordEvent(db, rk9, { prospectId: p.prospectId, messageId: null, type, payload: {} });
+      if (how !== "edited") await event("bounce_hard");
+      const waiting = await answer(parent.id);
+      if (!waiting.ok) throw new Error(waiting.reason);
+      await event("unsubscribe");
+      if (how === "edited") {
+        await db.update(outreachProspects).set({ email: "matti@example.com" }).where(eq(outreachProspects.id, p.prospectId));
+      }
+      expect(await answer(parent.id)).toEqual({ ok: false, reason: "suppressed", addresses: ["matti@example.com"] });
+      expect(await queue()).toEqual([]);
+      expect((await mailById(waiting.messageId)).status).toBe("failed");
     });
 
     it("stops a queued answer when the refusal comes before it leaves", async () => {
@@ -275,18 +300,38 @@ describe("answer to an outreach reply", () => {
   });
 
   describe("delivery", () => {
-    it("keeps an answer queued on a 4xx and gives up after a day", async () => {
+    it("waits after a 4xx, tries again and gives up after three attempts", async () => {
       const { id, parent } = await queued();
       const busy = { outcome: "failed", smtpCode: 421, response: "try later" };
-      expect((await report(id, busy)).body.status).toBe("queued");
-      expect(await queue()).toHaveLength(1);
-      await db
-        .update(rk9EmailMessages)
-        .set({ createdAt: new Date(Date.now() - 25 * 3_600_000) })
-        .where(eq(rk9EmailMessages.id, id));
+      const passTime = async () => {
+        const { headers } = await mailById(id);
+        const past = new Date(Date.now() - 1000).toISOString();
+        await db
+          .update(rk9EmailMessages)
+          .set({ headers: { ...(headers as object), "x-retry-at": past } })
+          .where(eq(rk9EmailMessages.id, id));
+      };
+      for (const minutes of [5, 30]) {
+        expect((await report(id, busy)).body.status).toBe("queued");
+        // The daemon polls again at once: an item here would be a hot loop.
+        expect(await queue()).toEqual([]);
+        const retryAt = Date.parse(((await mailById(id)).headers as Record<string, string>)["x-retry-at"]);
+        expect(Math.abs(retryAt - Date.now() - minutes * 60_000)).toBeLessThan(30_000);
+        await passTime();
+        const [item] = await queue();
+        expect(item.id).toBe(id);
+        expect(item.raw).not.toContain("x-retry-at");
+      }
       expect((await report(id, busy)).body.status).toBe("failed");
       expect(await queue()).toEqual([]);
       expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 421")]);
+    });
+
+    it("counts a waiting answer in the queue depth", async () => {
+      const { id } = await queued();
+      expect((await collectOutreachPrometheusMetrics(db)).queueDepth).toBe(1);
+      await report(id, { outcome: "sent" });
+      expect((await collectOutreachPrometheusMetrics(db)).queueDepth).toBe(0);
     });
 
     it("tells the issue about a 5xx and does not show the answer as given", async () => {
@@ -352,7 +397,7 @@ describe("answer to an outreach reply", () => {
     const p = await prospect("a@example.com");
     let parent = await reply(p);
     const issueId = parent.issueId;
-    for (let round = 0; round < 2; round += 1) {
+    for (let round = 0; round < 12; round += 1) {
       const result = await answer(parent.id);
       if (!result.ok) throw new Error(result.reason);
       await report(result.messageId, { outcome: "sent" });
@@ -371,7 +416,7 @@ describe("answer to an outreach reply", () => {
       .select()
       .from(outreachEvents)
       .where(and(eq(outreachEvents.prospectId, p.prospectId), eq(outreachEvents.type, "reply")));
-    expect(replies).toHaveLength(3);
+    expect(replies).toHaveLength(13);
   });
 
   it("keeps References within one header line and drops forged header text", async () => {
