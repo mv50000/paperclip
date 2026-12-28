@@ -302,15 +302,16 @@ function threadingHeaders(thread: OutreachMessageRow, parent: MailRow): Record<s
   return { ...(parentId ? { "in-reply-to": parentId } : {}), references: chain.join(" ") };
 }
 
-const queuedReply = and(
-  eq(rk9EmailMessages.direction, "outbound"),
-  eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
-  eq(rk9EmailMessages.status, "queued"),
-);
+const queuedReply = () =>
+  and(
+    eq(rk9EmailMessages.direction, "outbound"),
+    eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
+    eq(rk9EmailMessages.status, "queued"),
+  );
 
 /** Answers that wait for the daemon, for the queue depth metric. */
 export async function countQueuedReplies(db: Db): Promise<number> {
-  const [row] = await db.select({ count: sql<number>`count(*)` }).from(rk9EmailMessages).where(queuedReply);
+  const [row] = await db.select({ count: sql<number>`count(*)` }).from(rk9EmailMessages).where(queuedReply());
   return Number(row?.count ?? 0);
 }
 
@@ -333,7 +334,7 @@ export async function listReplyQueue(
     .from(rk9EmailMessages)
     .where(
       and(
-        queuedReply,
+        queuedReply(),
         sql`coalesce(${rk9EmailMessages.headers}->>${sql.raw(`'${RETRY_AT_KEY}'`)}, '') <= ${new Date().toISOString()}`,
         paused.length > 0 ? notInArray(rk9EmailMessages.fromAddress, paused) : undefined,
       ),
@@ -390,14 +391,14 @@ export async function reportReplySend(
   const [row] = await db
     .select()
     .from(rk9EmailMessages)
-    .where(and(eq(rk9EmailMessages.id, id), queuedReply));
+    .where(and(eq(rk9EmailMessages.id, id), queuedReply()));
   if (!row) return null;
 
   if (report.outcome === "sent") {
     const [sent] = await db
       .update(rk9EmailMessages)
       .set({ status: "sent", sentAt: report.sentAt ?? new Date(), errorMessage: null })
-      .where(and(eq(rk9EmailMessages.id, id), queuedReply))
+      .where(and(eq(rk9EmailMessages.id, id), queuedReply()))
       .returning({ id: rk9EmailMessages.id, status: rk9EmailMessages.status });
     if (!sent) return null;
     await auditReply(db, row, "sent");
@@ -412,7 +413,7 @@ export async function reportReplySend(
     const [waiting] = await db
       .update(rk9EmailMessages)
       .set({ errorMessage: error, headers: { ...stored, [ATTEMPTS_KEY]: attempts, [RETRY_AT_KEY]: retryAt } })
-      .where(and(eq(rk9EmailMessages.id, id), queuedReply))
+      .where(and(eq(rk9EmailMessages.id, id), queuedReply()))
       .returning({ id: rk9EmailMessages.id, status: rk9EmailMessages.status });
     return waiting ?? null;
   }
@@ -443,7 +444,7 @@ async function failReply(db: Db, row: MailRow, why: string, auditStatus: string,
   const [failed] = await db
     .update(rk9EmailMessages)
     .set({ status: "failed", errorMessage: error })
-    .where(and(eq(rk9EmailMessages.id, row.id), queuedReply))
+    .where(and(eq(rk9EmailMessages.id, row.id), queuedReply()))
     .returning({ id: rk9EmailMessages.id });
   if (!failed) return false;
   logger.warn({ companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply was not sent");
