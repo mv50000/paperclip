@@ -503,7 +503,8 @@ async function listOpenReplies(db: Db): Promise<{ total: number; oldest: Outreac
       sql`not exists (
             select 1 from rk9_email_messages answer, unnest(answer.to_addresses) recipient
             where answer.company_id = ${issues.companyId} and answer.direction = 'outbound'
-              and answer.status <> 'bounced'
+              -- RK9-1396: a queued or failed answer has not reached anybody.
+              and answer.status not in ('bounced', 'queued', 'failed')
               and answer.in_reply_to_id in (
                 select parent.id from rk9_email_messages parent where parent.issue_id = ${issues.id}
               )

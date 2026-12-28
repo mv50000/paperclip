@@ -18,9 +18,13 @@ Request:
   "bodyMarkdown": "...",
   "replyTo": "tuki@ololla.fi",
   "templateKey": null,
-  "templateVars": {}
+  "templateVars": {},
+  "inReplyToMessageId": "uuid"
 }
 ```
+
+`inReplyToMessageId` is optional: the id of the inbound message that this one
+answers. It keeps the answer in the thread.
 
 Response (202):
 ```json
@@ -56,7 +60,10 @@ Request:
 }
 ```
 
-Response: same as `/send`.
+Response: same as `/send`. A reply to an outreach answer also has
+`"status": "queued"`: the outreach sender delivers it, normally within minutes.
+`suppressed` covers the global outreach opt-out list in an outreach thread, and
+its `addresses` can name the prospect's address instead of the recipient's.
 
 ## GET /email/messages/:messageId
 

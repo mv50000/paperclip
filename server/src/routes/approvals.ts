@@ -487,7 +487,9 @@ export function approvalRoutes(
           await svc.addComment(
             approval.id,
             sendResult.ok
-              ? `✅ Sähköposti lähetetty (messageId: ${sendResult.messageId}).`
+              ? sendResult.queued
+                ? `✅ Vastaus on outreach-lähetysjonossa (messageId: ${sendResult.messageId}). Jos se ei lähde, tikettiin tulee siitä kommentti.`
+                : `✅ Sähköposti lähetetty (messageId: ${sendResult.messageId}).`
               : `⚠️ Hyväksytty, mutta lähetys epäonnistui: ${sendResult.reason}. Korjaa este (esim. rate limit / suppression) ja pyydä agenttia lähettämään uudelleen.`,
             { userId: decidedByUserId },
           );

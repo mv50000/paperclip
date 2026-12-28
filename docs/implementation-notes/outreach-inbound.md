@@ -343,10 +343,55 @@ Known limits:
 - An answer that is sent as a new e-mail, not as a reply, does not drop the
   issue from the digest. Close the issue by hand. The same holds for an answer
   from a mail client outside Paperclip.
-- `POST …/email/reply` answers `unknown_route_key` for an outreach reply when
-  the company has no `outreach` route on its own sending domain. Use
-  `POST …/email/send` with `inReplyToMessageId` and a route key of that domain.
-  Without `inReplyToMessageId` the answer is not in the thread.
+
+## Answering a reply (RK9-1396)
+
+`POST …/email/reply` on an outreach reply sends from the outreach address that
+the prospect wrote to. Before this, it looked for the route on the company's own
+sending domain and answered `unknown_route_key`. A company without a
+`company_email_config` row (RK9, Alli-Audit) would have got
+`domain_not_verified`.
+
+- **What counts as an outreach reply** (`resolveOutreachReply` in
+  `outreach/reply-send.ts`): the route key is `outreach` or empty, and the mail's
+  threading headers lead to an `outreach_messages` row of the same company.
+- **Sender.** The address in the reply's `To` that has an `outreach` route in
+  `email_routes`. RK9 has two such routes, so the key alone is not enough. If
+  the route is gone, the answer is `unknown_route_key`; no other address is
+  tried.
+- **Transport.** The outreach send queue and Postfix on rk9-prod, not the
+  company's SES account. Outreach stays off SES, which carries the transactional
+  mail (shared reputation). The daemon needs no change: the item has the same shape,
+  and its report finds the answer by id. Answers come before cold messages. The
+  send window and the daily cap do not apply to them, but a paused sender
+  identity holds them.
+- **Queue.** The outbound `rk9_email_messages` row itself: `queued`, then `sent`,
+  `failed` or `bounced`. Only `sent` drops the issue from the digest. A 4xx is
+  tried again for 24 hours. On `failed` and `bounced` the issue gets a comment.
+- **Approval.** The route's `approval_required` decides, as on other routes.
+- **Opt-out.** Both lists are checked when the answer is queued and again when
+  the daemon fetches it: `email_suppression_list` of the company, and the global
+  `outreach_suppressions`. On the global list, the recipient blocks with any
+  reason. The prospect's own address blocks too, except with `bounce_hard`: we
+  often write to info@ and a person answers from another address.
+  `…/email/send` with `inReplyToMessageId` checks the same list in an outreach
+  thread.
+- **`List-Unsubscribe`** is the one-click link of the original message. The
+  body gets no footer: the approver sees exactly the text that is sent.
+- **Next reply.** `References` starts with the outreach message, so the next
+  mail threads as before. If a client names only our answer, `inbound.ts` finds
+  the prospect through it.
+
+Known limits:
+
+- `…/email/send` without `inReplyToMessageId` does not read the global list. It
+  is for transactional mail, and a customer who refused marketing must still get
+  a booking confirmation.
+- A person who refused and then asks something, for example what data we hold,
+  gets no answer from here. A human answers from their own mailbox.
+- `reply-followup.py` of `rk9-reply-watch` counts an outbound row as an answer
+  without reading its status, so it does not remind about a `failed` one. The
+  digest and the comment do.
 
 ## Config
 

@@ -12,6 +12,7 @@ import { getProspect } from "./prospects.js";
 import { findOutreachSuppressed } from "./suppressions.js";
 import { recordEvent } from "./events.js";
 import { listActivePauses } from "./sender-pauses.js";
+import { listReplyQueue } from "./reply-send.js";
 import { logActivity } from "../activity-log.js";
 import { verifyApprovedContent } from "./approved-content.js";
 import {
@@ -295,6 +296,14 @@ export async function listSendQueue(
   // would fill up `limit` and starve every other identity's newer messages
   // out of every poll.
   const pausedIdentities = [...new Set((await listActivePauses(db)).map((p) => p.senderIdentity))];
+  const limit = Math.max(1, Math.min(50, opts.limit ?? 10));
+  // RK9-1396: answers to prospects first, because a person waits for them.
+  const items: SendQueueItem[] = await listReplyQueue(db, {
+    limit,
+    pausedIdentities,
+    unsubscribeBaseUrl: opts.unsubscribeBaseUrl,
+  });
+  if (items.length >= limit) return items;
   const rows = await db
     .select({
       message: outreachMessages,
@@ -313,9 +322,8 @@ export async function listSendQueue(
       ),
     )
     .orderBy(asc(outreachMessages.queuedAt))
-    .limit(Math.max(1, Math.min(50, opts.limit ?? 10)));
+    .limit(limit - items.length);
 
-  const items: SendQueueItem[] = [];
   for (const row of rows) {
     // --- RK9 Custom (RK9-475) --- the content must still be what was approved.
     // `rejected` is terminal, so the message can never be sent; `failed` would

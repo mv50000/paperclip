@@ -16,6 +16,7 @@ import {
   removeSuppression,
 } from "../services/email/suppression.js";
 import { wrapUntrusted } from "../services/email/sanitize.js";
+import { outreachAddress, resolveOutreachReply } from "../services/outreach/reply-send.js";
 import { approvalService, issueApprovalService, logActivity } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { forbidden, unprocessable } from "../errors.js";
@@ -105,7 +106,7 @@ export function rk9EmailRoutes(db: Db) {
     companyId: string;
     agentId: string | null;
     runId: string | null;
-    routeDomain: string;
+    fromAddress: string;
     payload: EmailSendApprovalPayload;
     issueId?: string | null;
     gate: EmailSendGate;
@@ -139,7 +140,7 @@ export function rk9EmailRoutes(db: Db) {
       companyId: args.companyId,
       agentId: args.agentId,
       runId: args.runId,
-      fromAddress: `${args.payload.routeKey}@${args.routeDomain}`,
+      fromAddress: args.fromAddress,
       toAddresses: args.payload.to,
       subject: args.payload.subject,
       templateKey: args.payload.templateKey ?? null,
@@ -187,7 +188,7 @@ export function rk9EmailRoutes(db: Db) {
           companyId,
           agentId: actor.agentId,
           runId: actor.runId,
-          routeDomain: route.domain,
+          fromAddress: `${route.routeKey}@${route.domain}`,
           gate,
           taint,
           payload: {
@@ -356,7 +357,14 @@ export function rk9EmailRoutes(db: Db) {
       }
       // RK9-319: resolve the same route the service sends from (`replyToMessage`
       // falls back to "support"), so an unrouted parent cannot skip the gate.
-      const route = await findRouteByKey(companyId, parent.routeKey ?? "support");
+      // RK9-1396: an answer to an outreach reply goes out from the address that
+      // the prospect wrote to, so the route of that address decides the gate.
+      const outreach = await resolveOutreachReply(db, companyId, parent);
+      if (outreach && !outreach.route) {
+        res.status(404).json({ ok: false, reason: "unknown_route_key" });
+        return;
+      }
+      const route = outreach?.route ?? (await findRouteByKey(companyId, parent.routeKey ?? "support"));
       // RK9-319: a run that received untrusted content is parked on every route.
       const taint = await resolveActorTaint(db, companyId, actor);
       const gate = route ? sendGate(route.approvalRequired, taint) : null;
@@ -366,7 +374,7 @@ export function rk9EmailRoutes(db: Db) {
           companyId,
           agentId: actor.agentId,
           runId: actor.runId,
-          routeDomain: route.domain,
+          fromAddress: outreach ? outreachAddress(route) : `${route.routeKey}@${route.domain}`,
           gate,
           taint,
           payload: {
@@ -397,6 +405,7 @@ export function rk9EmailRoutes(db: Db) {
       res.status(202).json({
         messageId: result.messageId,
         providerMessageId: result.providerMessageId,
+        ...(result.queued ? { status: "queued" } : {}),
       });
       return;
     }

@@ -1,0 +1,399 @@
+// RK9-1396: an answer to an outreach reply goes out from the outreach address
+// that the prospect wrote to, stays in the thread, and never reaches a person
+// who refused. Real Postgres; nothing here talks to a mail server.
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { and, desc, eq } from "drizzle-orm";
+import {
+  activityLog,
+  agents,
+  approvals,
+  companies,
+  companyEmailConfig,
+  createDb,
+  emailOutboundAudit,
+  emailRoutes,
+  issueApprovals,
+  issueComments,
+  issues,
+  outreachEvents,
+  outreachMessages,
+  outreachProspects,
+  outreachSenderPauses,
+  outreachSequences,
+  outreachSuppressions,
+  rk9EmailMessages,
+} from "@paperclipai/db";
+import { outreachSenderRoutes } from "../routes/outreach-sender.ts";
+import { rk9EmailRoutes } from "../routes/rk9-email.ts";
+import { createEmailService } from "../services/email/index.ts";
+import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
+import { buildOutreachDigest } from "../services/outreach/metrics.ts";
+import { listSendQueue } from "../services/outreach/scheduler.ts";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
+
+const DOMAIN = "outreach.rk9.fi";
+const BASE_URL = "https://paperclip.example";
+const SENDER_KEY = "test-sender-key";
+
+describe("answer to an outreach reply", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  // RK9 sends outreach without a company_email_config row, as in production.
+  const rk9 = randomUUID();
+  const saa = randomUUID();
+  const agentId = randomUUID();
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-outreach-reply-send-");
+    db = createDb(tempDb.connectionString);
+    await db.insert(companies).values([
+      { id: rk9, name: "RK9", issuePrefix: "RKN" },
+      { id: saa, name: "Saatavilla", issuePrefix: "SAA" },
+    ]);
+    await db.insert(agents).values({ id: agentId, companyId: rk9, name: "Myyjä", role: "general", adapterType: "process" });
+    await db.insert(companyEmailConfig).values({
+      companyId: saa,
+      primaryDomain: "saatavilla.fi",
+      sendingDomain: "saatavilla.fi",
+      mailProvider: "ses",
+      status: "verified",
+    });
+    await db.insert(emailRoutes).values([
+      // Two identities with the same key: the address decides, not the key.
+      { companyId: rk9, localPart: "outreach", domain: DOMAIN, routeKey: "outreach" },
+      { companyId: rk9, localPart: "rk9", domain: DOMAIN, routeKey: "outreach" },
+      { companyId: saa, localPart: "saatavilla", domain: DOMAIN, routeKey: "outreach" },
+      { companyId: saa, localPart: "tuki", domain: "saatavilla.fi", routeKey: "tuki" },
+    ]);
+  }, 120_000);
+
+  beforeEach(async () => {
+    for (const table of [
+      issueApprovals,
+      approvals,
+      emailOutboundAudit,
+      rk9EmailMessages,
+      issueComments,
+      activityLog,
+      issues,
+      outreachEvents,
+      outreachMessages,
+      outreachSequences,
+      outreachProspects,
+      outreachSuppressions,
+      outreachSenderPauses,
+    ]) {
+      await db.delete(table);
+    }
+  });
+
+  afterAll(async () => {
+    await db?.$client?.end?.({ timeout: 0 });
+    await tempDb?.cleanup();
+  });
+
+  async function prospect(email: string, companyId = rk9) {
+    const prospectId = randomUUID();
+    await db.insert(outreachProspects).values({ id: prospectId, companyId, orgName: "Esimerkki Oy", email, source: "test" });
+    const messageId = `<${randomUUID()}@${DOMAIN}>`;
+    await db.insert(outreachMessages).values({
+      companyId,
+      prospectId,
+      subject: "Hei",
+      bodyText: "Hei",
+      status: "sent",
+      sentAt: new Date(),
+      messageId,
+      unsubscribeToken: `token-${prospectId}`,
+    });
+    return { companyId, prospectId, email, messageId };
+  }
+
+  async function inbound(headers: Record<string, string>) {
+    const id = `<${randomUUID()}@mail.example.com>`;
+    const raw = [...Object.entries(headers).map(([k, v]) => `${k}: ${v}`), `Message-ID: ${id}`, "", "Kiinnostaa."].join("\r\n");
+    const { outcome } = await processOutreachInboundMail(db, Buffer.from(raw), { ownDomains: [DOMAIN] });
+    const [mail] = await db.select().from(rk9EmailMessages).where(eq(rk9EmailMessages.providerMessageId, id));
+    return { outcome, mail };
+  }
+
+  async function reply(p: Awaited<ReturnType<typeof prospect>>, opts: { from?: string; to?: string } = {}) {
+    const { outcome, mail } = await inbound({
+      From: opts.from ?? p.email,
+      To: opts.to ?? `${p.companyId === rk9 ? "rk9" : "saatavilla"}@${DOMAIN}`,
+      Subject: "Re: Hei",
+      "In-Reply-To": p.messageId,
+      References: p.messageId,
+    });
+    expect(outcome).toBe("reply_recorded");
+    return mail;
+  }
+
+  const answer = (parentId: string, companyId = rk9) =>
+    createEmailService(db).replyToMessage({
+      companyId,
+      agentId: null,
+      runId: null,
+      inReplyToMessageId: parentId,
+      bodyMarkdown: "Kiitos! Sopiiko **tiistai**?",
+    });
+  const queue = () => listSendQueue(db, { unsubscribeBaseUrl: BASE_URL });
+  const mailById = async (id: string) =>
+    (await db.select().from(rk9EmailMessages).where(eq(rk9EmailMessages.id, id)))[0];
+  const openReplies = async () => (await buildOutreachDigest(db)).openReplies.length;
+  const comments = async (issueId: string) =>
+    (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).map((c) => c.body);
+  const refuse = (email: string, reason = "unsubscribe") => db.insert(outreachSuppressions).values({ email, reason });
+
+  function report(id: string, body: Record<string, unknown>) {
+    const app = express();
+    app.use(express.json());
+    app.use("/api", outreachSenderRoutes(db, { apiKey: SENDER_KEY, unsubscribeBaseUrl: BASE_URL }));
+    app.use((err: { status?: number }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(err.status ?? 500).json({});
+    });
+    return request(app).post(`/api/outreach/messages/${id}/report`).set("authorization", `Bearer ${SENDER_KEY}`).send(body);
+  }
+
+  async function queued(p?: Awaited<ReturnType<typeof prospect>>) {
+    const parent = await reply(p ?? (await prospect("a@example.com")));
+    const result = await answer(parent.id);
+    if (!result.ok) throw new Error(result.reason);
+    return { parent, id: result.messageId, rfc822Id: result.providerMessageId };
+  }
+
+  it("sends from the address that the prospect wrote to, in the thread, and clears the digest", async () => {
+    const p = await prospect("a@example.com");
+    const parent = await reply(p);
+    const result = await answer(parent.id);
+    expect(result).toMatchObject({ ok: true, queued: true });
+    if (!result.ok) return;
+
+    const [item, ...rest] = await queue();
+    expect(rest).toEqual([]);
+    expect(item).toMatchObject({ id: result.messageId, envelopeFrom: `rk9@${DOMAIN}`, envelopeTo: "a@example.com" });
+    const [head, body] = [item.raw.slice(0, item.raw.indexOf("\r\n\r\n")), item.raw];
+    expect(head).toContain(`From: rk9@${DOMAIN}\r\n`);
+    expect(head).toContain("Subject: Re: Hei\r\n");
+    expect(head).toContain(`Message-ID: ${result.providerMessageId}\r\n`);
+    expect(head).toContain(`In-Reply-To: ${parent.providerMessageId}\r\n`);
+    expect(head).toContain(`References: ${p.messageId} ${parent.providerMessageId}\r\n`);
+    expect(head).toContain(`List-Unsubscribe: <${BASE_URL}/u/token-${p.prospectId}>\r\n`);
+    expect(body).toContain(Buffer.from("Kiitos! Sopiiko **tiistai**?").toString("base64"));
+
+    // Not an answer before Postfix has it.
+    expect(await openReplies()).toBe(1);
+    const res = await report(result.messageId, { outcome: "sent" });
+    expect(res.status).toBe(200);
+    expect(await mailById(result.messageId)).toMatchObject({ status: "sent", inReplyToId: parent.id, issueId: parent.issueId });
+    expect(await openReplies()).toBe(0);
+    expect(await queue()).toEqual([]);
+    expect((await report(result.messageId, { outcome: "sent" })).status).toBe(404);
+  });
+
+  it("does not use the company's own mail provider when it has one", async () => {
+    const parent = await reply(await prospect("a@example.com", saa));
+    expect(await answer(parent.id, saa)).toMatchObject({ ok: true, queued: true });
+    expect((await queue())[0].envelopeFrom).toBe(`saatavilla@${DOMAIN}`);
+  });
+
+  it("refuses to pick another address when the route is gone, and another company's mail", async () => {
+    const parent = await reply(await prospect("a@example.com"));
+    expect(await answer(parent.id, saa)).toMatchObject({ ok: false, reason: "parent_not_found" });
+    await db.update(rk9EmailMessages).set({ toAddresses: [`poistettu@${DOMAIN}`] }).where(eq(rk9EmailMessages.id, parent.id));
+    expect(await answer(parent.id)).toMatchObject({ ok: false, reason: "unknown_route_key" });
+    expect(await queue()).toEqual([]);
+  });
+
+  describe("opt-out", () => {
+    it.each([
+      ["the person", "a@example.com", "a@example.com", "manual"],
+      ["the person, whose address bounced", "a@example.com", "a@example.com", "bounce_hard"],
+      ["the prospect address, when a colleague answers", "info@example.com", "matti@example.com", "unsubscribe"],
+      ["the prospect address, when a private address answers", "info@example.com", "matti@gmail.example", "unsubscribe"],
+    ])("blocks an answer when the global list has %s", async (_name, prospectEmail, from, reason) => {
+      const parent = await reply(await prospect(prospectEmail), { from });
+      await refuse(prospectEmail, reason);
+      expect(await answer(parent.id)).toEqual({ ok: false, reason: "suppressed", addresses: [prospectEmail] });
+      expect(await queue()).toEqual([]);
+    });
+
+    it("answers a colleague when the prospect address only bounced", async () => {
+      const parent = await reply(await prospect("info@example.com"), { from: "matti@example.com" });
+      await refuse("info@example.com", "bounce_hard");
+      expect(await answer(parent.id)).toMatchObject({ ok: true });
+    });
+
+    it("stops a queued answer when the refusal comes before it leaves", async () => {
+      const { id, parent } = await queued();
+      await refuse("a@example.com");
+      expect(await queue()).toEqual([]);
+      expect((await mailById(id)).status).toBe("failed");
+      expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("estolistalla")]);
+      expect(await openReplies()).toBe(1);
+    });
+
+    it("holds in an outreach thread for a send from the company's own address too", async () => {
+      const parent = await reply(await prospect("a@example.com", saa));
+      await refuse("a@example.com");
+      const send = (to: string, inReplyToMessageId: string | null) =>
+        createEmailService(db).sendEmail({
+          companyId: saa,
+          agentId: null,
+          runId: null,
+          routeKey: "tuki",
+          to: [to],
+          subject: "Hei",
+          bodyMarkdown: "Hei",
+          inReplyToMessageId,
+        });
+      expect(await send("a@example.com", parent.id)).toMatchObject({ ok: false, reason: "suppressed" });
+      expect(await send("toinen@example.com", parent.id)).toMatchObject({ ok: false, reason: "suppressed" });
+    });
+  });
+
+  it("parks an agent's answer behind an approval, with the real sender in the audit", async () => {
+    const parent = await reply(await prospect("a@example.com"));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", companyId: rk9, agentId, runId: null } as never;
+      next();
+    });
+    app.use("/api", rk9EmailRoutes(db));
+    const res = await request(app)
+      .post(`/api/companies/${rk9}/email/reply`)
+      .send({ inReplyToMessageId: parent.id, bodyMarkdown: "Kiitos!" });
+    expect(res.status).toBe(202);
+    expect(res.body.status).toBe("pending_approval");
+    expect(await queue()).toEqual([]);
+    const [audit] = await db.select().from(emailOutboundAudit).orderBy(desc(emailOutboundAudit.createdAt));
+    expect(audit).toMatchObject({ status: "pending_approval", fromAddress: `rk9@${DOMAIN}` });
+  });
+
+  describe("delivery", () => {
+    it("keeps an answer queued on a 4xx and gives up after a day", async () => {
+      const { id, parent } = await queued();
+      const busy = { outcome: "failed", smtpCode: 421, response: "try later" };
+      expect((await report(id, busy)).body.status).toBe("queued");
+      expect(await queue()).toHaveLength(1);
+      await db
+        .update(rk9EmailMessages)
+        .set({ createdAt: new Date(Date.now() - 25 * 3_600_000) })
+        .where(eq(rk9EmailMessages.id, id));
+      expect((await report(id, busy)).body.status).toBe("failed");
+      expect(await queue()).toEqual([]);
+      expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 421")]);
+    });
+
+    it("tells the issue about a 5xx and does not show the answer as given", async () => {
+      const { id, parent } = await queued();
+      expect((await report(id, { outcome: "failed", smtpCode: 550, response: "no such user" })).body.status).toBe("failed");
+      expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 550")]);
+      expect(await openReplies()).toBe(1);
+    });
+
+    it("puts the issue back on the digest when the answer bounces later", async () => {
+      const { id, rfc822Id } = await queued();
+      await report(id, { outcome: "sent" });
+      expect(await openReplies()).toBe(0);
+      const raw = [
+        `From: mailer-daemon@${DOMAIN}`,
+        `To: rk9@${DOMAIN}`,
+        "Subject: Undelivered",
+        'Content-Type: multipart/report; report-type=delivery-status; boundary="b"',
+        "MIME-Version: 1.0",
+        "",
+        "--b",
+        "Content-Type: text/plain",
+        "",
+        "Failed.",
+        "--b",
+        "Content-Type: message/delivery-status",
+        "",
+        "Reporting-MTA: dns; mail.outreach.rk9.fi",
+        "",
+        "Final-Recipient: rfc822; a@example.com",
+        "Action: failed",
+        "Status: 5.1.1",
+        "Diagnostic-Code: smtp; 550 5.1.1 no such user",
+        "",
+        "--b",
+        "Content-Type: message/rfc822",
+        "",
+        `From: rk9@${DOMAIN}`,
+        "To: a@example.com",
+        `Message-ID: ${rfc822Id}`,
+        "Subject: Re: Hei",
+        "",
+        "x",
+        "--b--",
+        "",
+      ].join("\r\n");
+      const { outcome } = await processOutreachInboundMail(db, Buffer.from(raw), { ownDomains: [DOMAIN] });
+      expect(outcome).toBe("bounce_recorded");
+      expect((await mailById(id)).status).toBe("bounced");
+      expect(await openReplies()).toBe(1);
+    });
+
+    it("waits while the sender identity is paused", async () => {
+      await queued();
+      await db.insert(outreachSenderPauses).values({ senderIdentity: `rk9@${DOMAIN}`, reason: "manual" });
+      expect(await queue()).toEqual([]);
+      await db.delete(outreachSenderPauses);
+      expect(await queue()).toHaveLength(1);
+    });
+  });
+
+  it("recognises the next replies, also when the client names only our answer", async () => {
+    const p = await prospect("a@example.com");
+    let parent = await reply(p);
+    const issueId = parent.issueId;
+    for (let round = 0; round < 2; round += 1) {
+      const result = await answer(parent.id);
+      if (!result.ok) throw new Error(result.reason);
+      await report(result.messageId, { outcome: "sent" });
+      const next = await inbound({
+        From: p.email,
+        To: `rk9@${DOMAIN}`,
+        Subject: "Re: Hei",
+        "In-Reply-To": result.providerMessageId,
+      });
+      expect(next.outcome).toBe("reply_recorded");
+      expect(next.mail.issueId).toBe(issueId);
+      expect(await openReplies()).toBe(1);
+      parent = next.mail;
+    }
+    const replies = await db
+      .select()
+      .from(outreachEvents)
+      .where(and(eq(outreachEvents.prospectId, p.prospectId), eq(outreachEvents.type, "reply")));
+    expect(replies).toHaveLength(3);
+  });
+
+  it("keeps References within one header line and drops forged header text", async () => {
+    const p = await prospect("a@example.com");
+    const parent = await reply(p);
+    const long = Array.from({ length: 40 }, () => `<${randomUUID()}@mail.example.com>`);
+    await db
+      .update(rk9EmailMessages)
+      .set({
+        headers: {
+          "message-id": parent.providerMessageId,
+          "in-reply-to": p.messageId,
+          references: [...long, "<a\r\nBcc:x@evil.example>"].join(" "),
+        },
+      })
+      .where(eq(rk9EmailMessages.id, parent.id));
+    expect(await answer(parent.id)).toMatchObject({ ok: true });
+    const [{ raw }] = await queue();
+    const line = raw.split("\r\n").find((l) => l.startsWith("References: "))!;
+    expect(line.length).toBeLessThan(998);
+    expect(line.startsWith(`References: ${p.messageId} `)).toBe(true);
+    expect(line.endsWith(parent.providerMessageId)).toBe(true);
+    expect(raw).not.toContain("evil.example");
+  });
+});
