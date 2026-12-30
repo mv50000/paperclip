@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildDraftUserMessage,
   demoUrlForSegment,
+  demoFacts,
+  ownDemoUrl,
   estimateCostUsd,
   isEndOfLifePhp,
   isKantaHameRegion,
@@ -69,6 +71,54 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     expect(demoUrlForSegment("pt")).toBe("https://pt-demo.saatavilla.fi");
     expect(demoUrlForSegment("kampaamo")).toBe("https://saatavilla.fi");
     expect(demoUrlForSegment(null)).toBe("https://saatavilla.fi");
+  });
+
+  // SAA-2273: a demo page built for the recipient replaces the segment demo
+  it("accepts only an https saatavilla.fi subdomain as the recipient's own demo", () => {
+    const url = "https://acme-studio.saatavilla.fi/?utm_source=outreach&utm_medium=email&utm_campaign=kampaamo-2026-12";
+    expect(ownDemoUrl(url)).toBe(url);
+    for (const bad of [
+      undefined,
+      null,
+      42,
+      "",
+      "acme-studio.saatavilla.fi",
+      "http://acme-studio.saatavilla.fi/",
+      "https://saatavilla.fi/",
+      "https://www.saatavilla.fi/",
+      "https://acme.saatavilla.fi.example.com/",
+      "https://evilsaatavilla.fi/",
+      "https://a@acme.saatavilla.fi/",
+      "https://acme.saatavilla.fi:8443/",
+    ]) {
+      expect(ownDemoUrl(bad)).toBeNull();
+    }
+  });
+
+  it("says that the link is the recipient's own demo only when it is", () => {
+    const own = "https://acme-studio.saatavilla.fi/?utm_source=outreach";
+    expect(demoFacts({ seg: "pt", demoUrl: own })).toEqual({ demoUrl: own, ownDemo: true });
+    expect(demoFacts({ seg: "pt", demoUrl: "https://example.com/" })).toEqual({
+      demoUrl: "https://pt-demo.saatavilla.fi",
+      ownDemo: false,
+    });
+    expect(demoFacts(null)).toEqual({ demoUrl: "https://saatavilla.fi", ownDemo: false });
+
+    const msg = buildDraftUserMessage({ orgName: "A", observation: null, ...demoFacts({ demoUrl: own }) });
+    expect(msg).toContain(`Ainoa sallittu linkki viestissä: ${own}\n`);
+    expect(msg).toContain("OMA DEMO");
+    expect(buildDraftUserMessage({ orgName: "A", observation: null, ...demoFacts({ seg: "pt" }) })).not.toContain("OMA DEMO");
+  });
+
+  it("saatavilla (SAA-2273): template v3 asks for a short message with one question and no founder offer", () => {
+    const template = loadTemplate("saatavilla");
+    const prompt = template.slice(template.indexOf("# Rooli"));
+    expect(prompt).toContain("## OMA DEMO");
+    expect(prompt).toContain("40–75 sanaa");
+    expect(prompt).toContain("täsmälleen yksi kysymys");
+    expect(prompt).toContain("vastaa tähän 'ei kiitos'");
+    expect(prompt).toContain("RK9 AI Oy (Saatavilla) · Y-tunnus 3612536-6 · Forssa");
+    expect(prompt).not.toMatch(/perustaja|12 kuukau|maksutta/i);
   });
 
   // RK9-349: the rk9 template sells a website — no booking-system lines, A/B by website

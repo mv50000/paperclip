@@ -171,6 +171,13 @@ type B is drafted only from site audit findings after a karsinta step — see
 [`outreach-site-audit.md`](outreach-site-audit.md).
 The Saatavilla user turn is byte-identical to before.
 
+**`saatavilla` v3 (SAA-2273, 30.12.2026):** 40–75 words and one interest
+question. When a demo booking page was built for the recipient, store its full
+address with UTM parameters in `enrichment.demoUrl`. `ownDemoUrl` accepts only an
+https subdomain of saatavilla.fi, and the user turn then says that the link is the
+recipient's own demo. Otherwise the segment demo is used as before, and that
+user turn is unchanged.
+
 ## Tests
 
 - `server/src/__tests__/outreach-quality-gate.test.ts`,
