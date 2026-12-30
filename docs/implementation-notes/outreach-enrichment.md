@@ -171,6 +171,22 @@ type B is drafted only from site audit findings after a karsinta step — see
 [`outreach-site-audit.md`](outreach-site-audit.md).
 The Saatavilla user turn is byte-identical to before.
 
+**`saatavilla` v3 (SAA-2273, 30.12.2026):** 40–75 words and one interest
+question. When a demo booking page was built for the recipient, store its full
+address with UTM parameters in `enrichment.demoUrl`. `ownDemoUrl` accepts only an
+https subdomain of saatavilla.fi, and the user turn then says that the link is the
+recipient's own demo. Shared demos (`*-demo`) and service hosts are refused.
+Otherwise the segment demo is used as before, and that user turn is unchanged.
+A prospect PATCH replaces the whole `enrichment` object (only `audit` survives):
+read the prospect, add `demoUrl` to the existing keys and send all of them.
+Without `providers` the model writes type A to a company that already has a
+booking system. The gate does not compare the link in the draft with the offered
+one, so check the link when you read a draft.
+Why v3: v2 described the service in general terms, and 75 sent messages got no
+interested reply. The founder offer is given only on a call (decision
+5.12.2026). Keep it out of the template file, because the model also reads the
+file's HTML comment.
+
 ## Tests
 
 - `server/src/__tests__/outreach-quality-gate.test.ts`,

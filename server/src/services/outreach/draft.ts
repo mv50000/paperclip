@@ -65,6 +65,8 @@ export interface DraftProspectFacts {
   providers?: string[];
   /** RK9-223: the one link the model may use (segment demo tenant or the marketing site). */
   demoUrl?: string;
+  /** SAA-2273: true when `demoUrl` is a demo page built for this very recipient (template v3, link sentence). */
+  ownDemo?: boolean;
   /** RK9-349: the template being drafted; `rk9` gets its own user turn (no booking-system lines). */
   company?: OutreachTemplateCompany;
   /** RK9-349 (rk9 only): the prospect's website if one is known — decides message type A/B. */
@@ -152,6 +154,36 @@ export function demoUrlForSegment(segment: string | null | undefined): string {
   return (segment && DEMO_URL_BY_SEGMENT[segment.toLowerCase()]) || DEFAULT_DEMO_URL;
 }
 
+const NOT_OWN_DEMO_LABELS = new Set(["www", "app", "api", "admin", "demo", "dev", "staging", "mail", "outreach"]);
+
+/**
+ * SAA-2273: the demo page built for one recipient, stored with its UTM
+ * parameters in `enrichment.demoUrl`. The value ends up in a customer
+ * message, so only an https address on a saatavilla.fi subdomain counts;
+ * anything else is ignored and the segment demo is used instead.
+ */
+export function ownDemoUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  const label = url.hostname.match(/^([a-z0-9-]+)\.saatavilla\.fi$/)?.[1];
+  // A shared demo or a service host was not built for this recipient.
+  return label && !label.endsWith("-demo") && !NOT_OWN_DEMO_LABELS.has(label) ? url.href : null;
+}
+
+/** SAA-2273: the recipient's own demo page when one is stored, otherwise the segment demo. */
+export function demoFacts(
+  enrichment: { seg?: string; demoUrl?: unknown } | null | undefined,
+): Required<Pick<DraftProspectFacts, "demoUrl" | "ownDemo">> {
+  const own = ownDemoUrl(enrichment?.demoUrl);
+  return { demoUrl: own ?? demoUrlForSegment(enrichment?.seg), ownDemo: own !== null };
+}
+
 /**
  * RK9 template v2: an rk9 first touch carries no link. Link-free first
  * emails get more replies, and the goal is a reply, not a click.
@@ -179,11 +211,15 @@ export function buildDraftUserMessage(facts: DraftProspectFacts): string {
       ? `Nykyinen ajanvarausjärjestelmä (tunnistettu sivulta): ${providers.map(providerLabel).join(" / ")}. → Kirjoita VAIHTOVIESTI (template, kohta B).`
       : "Sivulta ei tunnistettu online-ajanvarausjärjestelmää. → Kirjoita ALOITUSVIESTI (template, kohta A).";
   const demoLine = `Ainoa sallittu linkki viestissä: ${facts.demoUrl ?? DEFAULT_DEMO_URL}`;
+  const ownDemoLine = facts.ownDemo
+    ? ["Linkki on tälle yritykselle valmiiksi rakennettu esimerkkivaraussivu. → Kerro se (template, kohta OMA DEMO)."]
+    : [];
   return [
     `Yrityksen nimi: ${facts.orgName}`,
     providerLine,
     observationLine,
     demoLine,
+    ...ownDemoLine,
     "",
     "Vastaa TÄSMÄLLEEN tässä muodossa, ei muuta tekstiä ennen tai jälkeen:",
     "SUBJECT: <otsikko>",
@@ -482,6 +518,7 @@ export async function draftMessageForProspect(
         php?: { version?: unknown };
         providers?: unknown;
         seg?: string;
+        demoUrl?: unknown;
         municipality?: unknown;
         region?: unknown;
       }
@@ -523,7 +560,8 @@ export async function draftMessageForProspect(
           orgName: prospect.orgName,
           observation: enrichment?.website?.snippet ?? null,
           providers: parseProviders(enrichment?.providers),
-          demoUrl: demoUrlForSegment(enrichment?.seg),
+          // Only the saatavilla template has an own-demo section; alli-audit shares this branch and allows no link.
+          ...demoFacts(company === "saatavilla" ? enrichment : { seg: enrichment?.seg }),
         });
 
   let call: ClaudeDraftCall;
