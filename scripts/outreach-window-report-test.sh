@@ -5,7 +5,9 @@
 # luonnos hyväksytään ja lähetetään, uusi vastaus tulee) -> exit 0; jonosta kadonnut queued- tai
 # approved-viesti -> HÄVIÖ (approved-häviö oli aiemmin false negative); lähetetty viesti takaisin
 # jonoon -> KAKSOIS; kaksoiskappale-message_id -> KAKSOIS; kadonnut vastaus -> INBOUND; lähetys
-# pysäytetyssä ikkunassa (--expect-paused) -> PYSÄYTYS; export tallentaa ikkunan rivit 0600-tiedostoihin.
+# pysäytetyssä ikkunassa (--expect-paused) -> PYSÄYTYS; export tallentaa ikkunan rivit 0600-tiedostoihin;
+# jonossa oleva vastaus näkyy jonon syvyydessä; ikkunassa kielloksi vaihtunut bounce_hard säilyy rollbackissa
+# (vienti ja runbookin R9-tuonti, RK9-1399).
 # Aja: scripts/outreach-window-report-test.sh   (ei roottina)
 set -u
 [ "$(id -u)" != 0 ] || { echo "älä aja roottina" >&2; exit 2; }
@@ -34,21 +36,25 @@ sql() { psql "$DATABASE_URL" -qAt -v ON_ERROR_STOP=1 -c "$1" >/dev/null; }
 psql "$DATABASE_URL" -qAt -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 CREATE TABLE outreach_messages (id serial primary key, status text, message_id text, sent_at timestamptz, updated_at timestamptz DEFAULT now());
 CREATE TABLE outreach_sender_pauses (id serial primary key, resumed_at timestamptz, updated_at timestamptz DEFAULT now());
-CREATE TABLE outreach_suppressions (id serial primary key, email text, created_at timestamptz DEFAULT now());
-CREATE TABLE email_suppression_list (id serial primary key, address text, created_at timestamptz DEFAULT now());
+CREATE TABLE outreach_suppressions (id serial primary key, email text NOT NULL UNIQUE, reason text NOT NULL, note text, created_at timestamptz DEFAULT now());
+CREATE TABLE email_suppression_list (id serial primary key, company_id int NOT NULL DEFAULT 1, address text, created_at timestamptz DEFAULT now(), UNIQUE (company_id, address));
 CREATE TABLE outreach_events (id serial primary key, type text, created_at timestamptz DEFAULT now());
 CREATE TABLE outreach_prospects (id serial primary key, name text, updated_at timestamptz DEFAULT now());
 CREATE TABLE instance_settings (singleton_key text, general jsonb NOT NULL DEFAULT '{}');
 INSERT INTO instance_settings VALUES ('default', '{"systemPause": {"reason": "x"}}');
 CREATE TABLE companies (id serial primary key, status text);
 INSERT INTO companies (status) VALUES ('active'), ('paused');
-CREATE TABLE rk9_email_messages (id serial primary key, direction text, route_key text, issue_id int, created_at timestamptz DEFAULT now());
+CREATE TABLE rk9_email_messages (id serial primary key, direction text, route_key text, issue_id int, status text, created_at timestamptz DEFAULT now());
 CREATE TABLE activity_log (id serial primary key, action text);
 INSERT INTO outreach_messages (status, message_id, sent_at, updated_at) VALUES
   ('sent', 'm1', '2026-10-01T10:00:00Z', '2026-10-01'), ('queued', NULL, NULL, '2026-10-01'), ('queued', NULL, NULL, '2026-10-01'),
   ('queued', NULL, NULL, '2026-10-01'), ('approved', NULL, NULL, '2026-10-01'), ('approved', NULL, NULL, '2026-10-01');
 INSERT INTO rk9_email_messages (direction, route_key, issue_id, created_at) VALUES ('inbound', 'k', 1, '2026-10-01'), ('inbound', NULL, NULL, '2026-10-01');
-INSERT INTO outreach_suppressions (email, created_at) VALUES ('old@example.test', '2026-09-01');
+INSERT INTO outreach_suppressions (email, reason, created_at) VALUES
+  ('old@example.test', 'bounce_hard', '2026-09-01'), ('turned@example.test', 'bounce_hard', '2026-09-01'), ('refused@example.test', 'manual', '2026-09-01');
+-- Vain ensimmäinen on jonossa oleva vastaus: sähköpostipalvelun oma posti ja lähtenyt vastaus eivät ole.
+INSERT INTO rk9_email_messages (direction, route_key, status, created_at) VALUES
+  ('outbound', 'outreach', 'queued', '2026-10-01'), ('outbound', 'tuki', 'queued', '2026-10-01'), ('outbound', 'outreach', 'sent', '2026-10-01');
 SQL
 ARGV_LOG="$TMP/argv.log"; WRAP="$TMP/wrap"; mkdir -p "$WRAP"
 printf '#!/usr/bin/env bash\necho "psql $*" >>"%s"\nexec "%s/psql" "$@"\n' "$ARGV_LOG" "$PGBIN" >"$WRAP/psql"; chmod +x "$WRAP/psql"
@@ -56,7 +62,7 @@ printf '#!/usr/bin/env bash\necho "psql $*" >>"%s"\nexec "%s/psql" "$@"\n' "$ARG
 B="$TMP/before.json"
 OUT=$(PATH="$WRAP:$PATH" "$SUT" snapshot --label before --out "$B" 2>&1); RC=$?
 [ "$RC" = 0 ] && ok "snapshot exit 0" || bad "snapshot exit $RC: $OUT"
-has "jono 3" "$OUT" "jono (queued):              3"
+has "jono 4: kylmät viestit ja vastaus" "$OUT" "jono (queued):              4 (kylmiä 3, vastauksia 1)"
 has "viimeisin lähetys" "$OUT" "2026-10-01"
 has "unrouted 1" "$OUT" "(unrouted): 1"
 has "järjestelmäpysäytys päällä" "$OUT" "SYSTEM_PAUSE): päällä"
@@ -75,6 +81,7 @@ A="$TMP/after.json"; "$SUT" snapshot --label after --out "$A" >/dev/null
 OUT=$("$SUT" compare "$B" "$A" 2>&1); RC=$?
 [ "$RC" = 0 ] && ok "normaali päivä -> exit 0" || bad "exit $RC: $OUT"
 has "tulos ei löydöksiä" "$OUT" "ei löydöksiä"
+has "compare laskee vastaukset jonoon" "$OUT" "jono:        4 -> 3 "
 
 echo "== jonosta katoaa queued-viesti"
 sql "DELETE FROM outreach_messages WHERE id=3"
@@ -115,7 +122,9 @@ OUT=$("$SUT" compare "$B" "$A" --expect-paused 2>&1); RC=$?
 [ "$RC" = 1 ] && has "PYSÄYTYS" "$OUT" "PYSÄYTYS" || bad "exit $RC: $OUT"
 
 echo "== export"
-sql "INSERT INTO outreach_suppressions (email) VALUES ('new@example.test')"
+sql "CREATE DATABASE restored TEMPLATE postgres"   # rollbackin palauttama kanta: tila ennen ikkunaa
+sql "INSERT INTO outreach_suppressions (email, reason) VALUES ('new@example.test', 'bounce_hard')"
+sql "UPDATE outreach_suppressions SET reason = 'unsubscribe', note = 'ikkunassa' WHERE email = 'turned@example.test'"
 sql "INSERT INTO email_suppression_list (address) VALUES ('bounce@example.test')"
 EXP="$TMP/export"
 OUT=$("$SUT" export --since 2026-09-15T00:00:00Z --out "$EXP" 2>&1); RC=$?
@@ -126,6 +135,21 @@ case "$(cat "$EXP/outreach_suppressions.csv")" in *old@example.test*) bad "vanha
 [ "$(stat -c %a "$EXP/outreach_suppressions.csv")" = 600 ] && [ "$(stat -c %a "$EXP")" = 700 ] && ok "oikeudet 700/600" || bad "export-oikeudet"
 OUT=$("$SUT" export --since "x'; drop table outreach_messages;--" --out "$TMP/e2" 2>&1); RC=$?
 [ "$RC" = 2 ] && ok "kelvoton --since hylätään" || bad "injektiotesti exit $RC"
+
+echo "== rollback: runbookin R9-tuonti palautettuun kantaan"
+RUNBOOK="$HERE/../doc/upgrade/cutover-runbook.md"
+sed -n '/^R9, suppressiot/,/^SQL$/p' "$RUNBOOK" | sed '1,/<<SQL$/d; /^SQL$/d' | sed "s|\$SNAP/window-export|$EXP|" >"$TMP/r9.sql"
+RESTORED="postgresql://postgres@/restored?host=$SOCK&port=$PORT"
+row() { psql "$RESTORED" -qAt -c "SELECT reason, note FROM outreach_suppressions WHERE email = '$1'"; }
+import_r9() { psql "$RESTORED" -v ON_ERROR_STOP=1 --single-transaction -f "$TMP/r9.sql" 2>&1; }
+# Palautettu kanta voi tietää kiellon, jonka vienti tuntee vain palautumisena.
+psql "$RESTORED" -qAt -c "INSERT INTO outreach_suppressions (id, email, reason) VALUES (99, 'new@example.test', 'manual')"
+OUT=$(import_r9); RC=$?
+[ "$RC" = 0 ] && [ -s "$TMP/r9.sql" ] && ok "R9-tuonti exit 0" || bad "R9-tuonti exit $RC: $OUT"
+[ "$(row turned@example.test)" = "unsubscribe|ikkunassa" ] && ok "kielloksi vaihtunut bounce_hard säilyy" || bad "kielto katosi: $(row turned@example.test)"
+[ "$(row new@example.test)" = "manual|" ] && ok "bounce_hard ei korvaa kieltoa" || bad "kielto heikkeni: $(row new@example.test)"
+[ "$(row old@example.test)" = "bounce_hard|" ] && ok "muuttumaton rivi pysyy" || bad "muuttumaton rivi: $(row old@example.test)"
+import_r9 >/dev/null && [ "$(row turned@example.test)" = "unsubscribe|ikkunassa" ] && ok "R9-tuonti on idempotentti" || bad "toinen tuonti"
 
 echo "yhteensä: $PASS ok, $FAIL virhettä"
 [ "$FAIL" = 0 ]

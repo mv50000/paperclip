@@ -299,6 +299,33 @@ describe("mail opt-out to unsub@", () => {
     }
   });
 
+  describe("an address that is on the list only because it bounced does not settle a request (RK9-1399)", () => {
+    const bounce = (email: string) => db.insert(outreachSuppressions).values({ email, reason: "bounce_hard" });
+
+    it("the sender is the prospect", async () => {
+      await bounce("info@putki.example");
+      await send("info@putki.example");
+      const [issue, ...rest] = await reviews();
+      expect(rest).toHaveLength(0);
+      expect(issue.description).toContain("`info@putki.example` (`Putki Oy`)");
+      expect(issue.description).toContain("Lisää estolistalle ne");
+    });
+
+    it("the sender has refused, but the prospect's address has only bounced", async () => {
+      await bounce("info@putki.example");
+      await suppress("matti@putki.example");
+      await send("matti@putki.example");
+      expect(await reviews()).toHaveLength(1);
+    });
+
+    it("the sender's signed mail turns the bounce into a refusal, and every prospect that we find has refused", async () => {
+      await suppress("info@putki.example");
+      await bounce("matti@putki.example");
+      await send("matti@putki.example", { signedBy: "putki.example" });
+      expect(await reviews()).toHaveLength(1);
+    });
+  });
+
   it("invented senders above a prospect's subdomains share one issue", async () => {
     await addProspect("info@a.tytar.example");
     await addProspect("info@b.tytar.example");

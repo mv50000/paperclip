@@ -268,3 +268,30 @@ as before; there is no retroactive block. A hash in an unknown format fails
 the check. Coverage: `outreach-approved-content.test.ts` (canonical form) and
 `outreach-approved-content-db.test.ts` (approve, tamper, legacy, normal path;
 embedded PG).
+
+## RK9-1399 addendum: a fetched message is reserved
+
+The server counts a send attempt only when the daemon's report arrives. A report
+can be rejected (the SMTP code is not 400-599, or the response is longer than
+2000 characters) or lost. Before this, the message was still due, the daemon
+polled again at once, and the same mail went out in a loop.
+
+`listSendQueue` now reserves each message that it returns: `next_retry_at` for a
+cold message, `x-retry-at` in `headers` for an answer. The lease is 5 minutes
+per item of the requested batch (`handoutLeaseMs`), 25 minutes for the daemon's
+default of 5, because the daemon polls again only after the whole batch and
+pauses up to 3 minutes between messages. The `UPDATE` checks the due condition
+again, so two polls at the same time cannot both take a message.
+
+- A report overrides the lease, also after the lease has ended.
+- `GET /outreach/send-queue` is therefore not a plain read. A manual call delays
+  the messages that it returns.
+- The lease does not bump `updated_at` and does not touch `attempts`. The
+  auto-pause reads both as a failed attempt.
+- When the daemon stops in the middle of a batch, or the response is lost, the
+  rest of the batch waits for the lease to end.
+
+Known limit: the lease slows the loop down but does not end it. If every report
+of a message is rejected, the message goes out again each time the lease ends.
+A queued message cannot be rejected in the API. To stop it, pause the sender
+identity, or put the recipient on the suppression list if they refused.

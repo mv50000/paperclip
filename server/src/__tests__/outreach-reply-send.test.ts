@@ -358,6 +358,32 @@ describe("answer to an outreach reply", () => {
       expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 421")]);
     });
 
+    // RK9-1399: without a lease, the next poll gets the same mail at once.
+    it("does not hand out an answer again at once when the daemon's report is rejected", async () => {
+      const { id } = await queued();
+      expect(await queue()).toHaveLength(1);
+      expect((await report(id, { outcome: "failed", smtpCode: 354, response: "go ahead" })).ok).toBe(false);
+      expect((await report(id, { outcome: "failed", smtpCode: 421, response: "x".repeat(2001) })).ok).toBe(false);
+      expect(await queue()).toEqual([]);
+
+      const { headers } = await mailById(id);
+      const minutes = (Date.parse((headers as Record<string, string>)["x-retry-at"]) - Date.now()) / 60_000;
+      expect(minutes).toBeGreaterThan(45); // 5 min per item, ten items by default
+      expect(minutes).toBeLessThanOrEqual(50);
+      await db
+        .update(rk9EmailMessages)
+        .set({ headers: { ...(headers as object), "x-retry-at": new Date(Date.now() - 1000).toISOString() } })
+        .where(eq(rk9EmailMessages.id, id));
+      expect(await queue()).toHaveLength(1);
+      // A late report still counts.
+      expect((await report(id, { outcome: "sent" })).body.status).toBe("sent");
+    });
+
+    it("gives an answer to one of two polls at the same time", async () => {
+      await queued();
+      expect((await Promise.all([queue(), queue(), queue()])).flat()).toHaveLength(1);
+    });
+
     it("counts a waiting answer in the queue depth", async () => {
       const { id } = await queued();
       expect((await collectOutreachPrometheusMetrics(db)).queueDepth).toBe(1);

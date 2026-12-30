@@ -313,7 +313,7 @@ export async function processOutreachInboundMail(
         return { outcome: "unsubscribe_skipped_unauthenticated", detail: { reviewIssueIds } };
       }
       const email = normalizeEmail(parsed.from);
-      const { created } = await addOutreachSuppression(db, {
+      const { created, reasonChanged } = await addOutreachSuppression(db, {
         email,
         reason: "unsubscribe",
         note: "inbound unsub@ mailto (no message threading)",
@@ -322,7 +322,8 @@ export async function processOutreachInboundMail(
       // above stops nothing, so a human must find the address that we used.
       // Runs for a repeated request too: the first issue may be closed already.
       if (!(await isProspectEmail(db, email))) {
-        await openOptOutReview(db, { parsed, reason: "sender_not_a_prospect", ownDomains, senderJustListed: created });
+        const senderJustListed = created || reasonChanged;
+        await openOptOutReview(db, { parsed, reason: "sender_not_a_prospect", ownDomains, senderJustListed });
       }
       return { outcome: "unsubscribed_by_email" };
     }

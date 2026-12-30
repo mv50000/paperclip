@@ -26,6 +26,21 @@ export async function findOutreachSuppressed(db: Db, emails: string[]): Promise<
   return new Set(rows.map((r) => r.email));
 }
 
+/**
+ * As `findOutreachSuppressed`, but only the entries that settle an opt-out
+ * request (RK9-1399). `bounce_hard` does not: the person has not refused, and
+ * the entry lets us answer a colleague (`findOutreachReplyBlocks`).
+ */
+export async function findOutreachRefused(db: Db, emails: string[]): Promise<Set<string>> {
+  if (emails.length === 0) return new Set();
+  const lowered = Array.from(new Set(emails.map(normalizeEmail)));
+  const rows = await db
+    .select({ email: outreachSuppressions.email })
+    .from(outreachSuppressions)
+    .where(and(inArray(outreachSuppressions.email, lowered), ne(outreachSuppressions.reason, "bounce_hard")));
+  return new Set(rows.map((r) => r.email));
+}
+
 export async function addOutreachSuppression(
   db: Db,
   args: {

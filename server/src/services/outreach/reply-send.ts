@@ -326,16 +326,19 @@ export interface ReplyQueueItem {
 /** The queued answers, ready for the daemon. The last check before a mail leaves the building. */
 export async function listReplyQueue(
   db: Db,
-  opts: { limit: number; pausedIdentities: string[]; unsubscribeBaseUrl: string },
+  opts: { limit: number; now: Date; leaseUntil: Date; pausedIdentities: string[]; unsubscribeBaseUrl: string },
 ): Promise<ReplyQueueItem[]> {
   const paused = opts.pausedIdentities.map(normalizeEmail);
+  const isDue = and(
+    queuedReply(),
+    sql`coalesce(${rk9EmailMessages.headers}->>${sql.raw(`'${RETRY_AT_KEY}'`)}, '') <= ${opts.now.toISOString()}`,
+  );
   const rows = await db
     .select()
     .from(rk9EmailMessages)
     .where(
       and(
-        queuedReply(),
-        sql`coalesce(${rk9EmailMessages.headers}->>${sql.raw(`'${RETRY_AT_KEY}'`)}, '') <= ${new Date().toISOString()}`,
+        isDue,
         paused.length > 0 ? notInArray(rk9EmailMessages.fromAddress, paused) : undefined,
       ),
     )
@@ -357,6 +360,13 @@ export async function listReplyQueue(
       continue;
     }
     const stored = row.headers as Record<string, string>;
+    // RK9-1399: reserved like a cold message, see `listSendQueue`.
+    const [reserved] = await db
+      .update(rk9EmailMessages)
+      .set({ headers: { ...stored, [RETRY_AT_KEY]: opts.leaseUntil.toISOString() } })
+      .where(and(eq(rk9EmailMessages.id, row.id), isDue))
+      .returning({ id: rk9EmailMessages.id });
+    if (!reserved) continue;
     const headers: Record<string, string> = { "Message-ID": row.providerMessageId, References: stored.references };
     if (stored["in-reply-to"]) headers["In-Reply-To"] = stored["in-reply-to"];
     if (thread.unsubscribeToken) {

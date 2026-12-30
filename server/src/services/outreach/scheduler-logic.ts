@@ -86,6 +86,20 @@ export function retryDelayMs(attempts: number): number {
   return RETRY_DELAYS_MS[index];
 }
 
+/** The daemon's longest pause after a message (`jitterMs`, 3 min) plus the SMTP timeouts of one message. */
+const HANDOUT_LEASE_PER_ITEM_MS = 5 * 60_000;
+
+/**
+ * RK9-1399: how long a message stays off the send queue after the daemon has
+ * fetched it. A report sets the real retry time or ends the message. When the
+ * report is rejected or lost, only this delay stops the daemon from sending the
+ * same mail again at once. The daemon polls again after the whole batch, so
+ * the lease grows with the batch.
+ */
+export function handoutLeaseMs(limit: number): number {
+  return limit * HANDOUT_LEASE_PER_ITEM_MS;
+}
+
 /** Random jitter between messages so sends don't land in a burst. */
 export function jitterMs(minMs = 30_000, maxMs = 180_000, rng: () => number = Math.random): number {
   return Math.floor(minMs + rng() * (maxMs - minMs));
