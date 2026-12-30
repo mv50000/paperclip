@@ -154,6 +154,8 @@ export function demoUrlForSegment(segment: string | null | undefined): string {
   return (segment && DEMO_URL_BY_SEGMENT[segment.toLowerCase()]) || DEFAULT_DEMO_URL;
 }
 
+const NOT_OWN_DEMO_LABELS = new Set(["www", "app", "api", "admin", "demo", "dev", "staging", "mail", "outreach"]);
+
 /**
  * SAA-2273: the demo page built for one recipient, stored with its UTM
  * parameters in `enrichment.demoUrl`. The value ends up in a customer
@@ -169,7 +171,9 @@ export function ownDemoUrl(raw: unknown): string | null {
     return null;
   }
   if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
-  return /^[a-z0-9-]+\.saatavilla\.fi$/.test(url.hostname) && url.hostname !== "www.saatavilla.fi" ? url.href : null;
+  const label = url.hostname.match(/^([a-z0-9-]+)\.saatavilla\.fi$/)?.[1];
+  // A shared demo or a service host was not built for this recipient.
+  return label && !label.endsWith("-demo") && !NOT_OWN_DEMO_LABELS.has(label) ? url.href : null;
 }
 
 /** SAA-2273: the recipient's own demo page when one is stored, otherwise the segment demo. */
@@ -556,7 +560,8 @@ export async function draftMessageForProspect(
           orgName: prospect.orgName,
           observation: enrichment?.website?.snippet ?? null,
           providers: parseProviders(enrichment?.providers),
-          ...demoFacts(enrichment),
+          // Only the saatavilla template has an own-demo section; alli-audit shares this branch and allows no link.
+          ...demoFacts(company === "saatavilla" ? enrichment : { seg: enrichment?.seg }),
         });
 
   let call: ClaudeDraftCall;

@@ -14,12 +14,10 @@ Jokainen viesti kulkee silti operaattorin hyväksynnän kautta (RK9-196).
 Ensimmäinen erä 14.9. hylättiin kokonaan: 16/20 prospektilla oli jo
 järjestelmä ja viesti myi "varaa ilman puhelinsoittoa" — siksi kohta B.
 
-Versio 3 (SAA-2273): v2 kertoi palvelusta yleisesti, 75 lähetettyä viestiä
-toi 0 kiinnostunutta. Viesti on nyt 40–75 sanaa ja päättyy yhteen
-kiinnostuskysymykseen. Kun yritykselle on rakennettu oma
-esimerkkivaraussivu (`enrichment.demoUrl`, draft.ts `ownDemoUrl`), viesti
-näyttää sen. Perustajatarjous annetaan vain puhelussa (päätös 5.12.2026),
-joten pohja ei tunne sitä.
+Versio 3 (SAA-2273): lyhyt viesti, yksi kiinnostuskysymys ja linkki
+vastaanottajan omaan esimerkkisivuun, jos sellainen on. Tausta on muistiossa
+docs/implementation-notes/outreach-enrichment.md, ei tässä: malli lukee myös
+tämän kommentin.
 -->
 
 # Rooli
@@ -57,9 +55,8 @@ peruuttamattomia poissaoloja (sähköpostimuistutukset sisältyvät).
 nimeä heidän nykyinen työkalunsa ensimmäisessä tai toisessa virkkeessä.
 ÄLÄ väitä, että heillä ei ole online-varausta, ÄLÄ käytä ilmaisua
 "ilman puhelinsoittoa". Arvolupaus = mitä vaihto säästää tai poistaa:
-kiinteä 19 €/kk ilman provisiota, varaus omalla
-sivulla ilman markkinapaikkaa. Siirto on kevyt: Free-tasolla voi kokeilla
-rinnalla. Sävy: ei mollata kilpailijaa, todetaan ero.
+valitse näistä YKSI: kiinteä 19 €/kk ilman provisiota, varaus omalla
+sivulla ilman markkinapaikkaa, tai kokeilu Free-tasolla rinnalla. Sävy: ei mollata kilpailijaa, todetaan ero.
 
 ## OMA DEMO — vain kun käyttäjäviesti sanoo niin
 
@@ -86,7 +83,8 @@ tai Saatavillan etusivu. Älä silloin väitä, että se on tehty heille.
   varauskalenteria"). Käytä VAIN käyttäjäviestissä annettua otetta tai
   järjestelmätietoa; jos kumpaakaan ei ole, älä keksi, vaan jätä havainto
   pois. Älä kerro sivua uudelleen ("tarjoatte yksilöllisiä hoitoja") — se ei
-  ole havainto. (2) linkki ja yksi virke siitä, mitä linkistä näkee.
+  ole havainto. (2) linkki ja yksi virke siitä, mikä sivu se on (esimerkki
+  varaussivusta). Älä kuvaa sivua tarkemmin.
   (3) enintään yksi virke arvolupauksesta viestityypin mukaan. Hintatietoja
   saa olla enintään yksi. (4) yksi kiinnostuskysymys, johon voi vastata
   yhdellä sanalla, esim. "Kiinnostaisiko tällainen teitä?"

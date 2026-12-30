@@ -97,6 +97,21 @@ describeEmbeddedPostgres("outreach site audit (real DB, RK9-1181)", () => {
     expect(typeof enrichment.audit.auditedAt).toBe("string");
   });
 
+  // SAA-2273: the stored own-demo address must reach the Claude call, for the saatavilla template only.
+  it("offers the recipient's own demo to the saatavilla template and not to alli-audit", async () => {
+    const own = "https://acme-studio.saatavilla.fi/?utm_source=outreach";
+    const { companyId, prospect, sequence } = await seed({ website, providers: "timma", seg: "pt", demoUrl: own });
+    await draftMessageForProspect(db, companyId, "saatavilla", prospect.id, sequence.id, okResolver);
+    expect(sentUserMessage()).toContain(`Ainoa sallittu linkki viestissä: ${own}\n`);
+    expect(sentUserMessage()).toContain("OMA DEMO");
+    expect(sentUserMessage()).toContain("VAIHTOVIESTI");
+
+    fetchMock.mockClear();
+    await draftMessageForProspect(db, companyId, "alli-audit", prospect.id, sequence.id, okResolver);
+    expect(sentUserMessage()).not.toContain(own);
+    expect(sentUserMessage()).not.toContain("OMA DEMO");
+  });
+
   it("does not write another company's prospect", async () => {
     const { prospect } = await seed({ website });
     const other = await seed({});

@@ -90,6 +90,8 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
       "https://evilsaatavilla.fi/",
       "https://a@acme.saatavilla.fi/",
       "https://acme.saatavilla.fi:8443/",
+      "https://hieroja-demo.saatavilla.fi/",
+      "https://app.saatavilla.fi/",
     ]) {
       expect(ownDemoUrl(bad)).toBeNull();
     }
@@ -118,7 +120,8 @@ describe("outreach AI drafting — pure logic (RK9-196)", () => {
     expect(prompt).toContain("täsmälleen yksi kysymys");
     expect(prompt).toContain("vastaa tähän 'ei kiitos'");
     expect(prompt).toContain("RK9 AI Oy (Saatavilla) · Y-tunnus 3612536-6 · Forssa");
-    expect(prompt).not.toMatch(/perustaja|12 kuukau|maksutta/i);
+    // The model reads the whole file, the leading comment included.
+    expect(template).not.toMatch(/perustaja|12 kuukau|maksutta/i);
   });
 
   // RK9-349: the rk9 template sells a website — no booking-system lines, A/B by website
