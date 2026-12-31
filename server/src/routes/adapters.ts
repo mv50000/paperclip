@@ -196,7 +196,7 @@ export function buildAdapterCapabilities(adapter: ServerAdapterModule): AdapterC
   };
 }
 
-function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterPluginRecord | undefined, disabledSet: Set<string>, target?: RunnerTarget): AdapterInfo {
+function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterPluginRecord | undefined, disabledSet: Set<string>, target?: RunnerTarget, nativeRunnerEnabled?: boolean): AdapterInfo {
   const fromDisk = externalRecord ? readAdapterPackageVersionFromDisk(externalRecord) : undefined;
   return {
     type: adapter.type,
@@ -206,7 +206,7 @@ function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterP
     loaded: true, // If it's in the registry, it's loaded
     disabled: disabledSet.has(adapter.type),
     capabilities: buildAdapterCapabilities(adapter),
-    ...agentRunnerAvailability(adapter.type, target),
+    ...agentRunnerAvailability(adapter.type, target, nativeRunnerEnabled), // RK9 Custom (RK9-705): flag
     ...(adapter.acp ? { acp: adapter.acp } : {}),
     overriddenBuiltin: externalRecord ? BUILTIN_ADAPTER_TYPES.has(adapter.type) : undefined,
     overridePaused: BUILTIN_ADAPTER_TYPES.has(adapter.type) ? isOverridePaused(adapter.type) : undefined,
@@ -267,6 +267,9 @@ export function adapterRoutes(options: {
   resolveRunnerTarget?: (companyId: string, environmentId?: string) => Promise<RunnerTarget>;
 } = {}) {
   const router = Router();
+  // --- RK9 Custom (RK9-705): upstream v2026.1106.0 no longer reads the flag here. A failed read counts as off. ---
+  const readNativeRunnerEnabled = async () =>
+    options.getNativeRunnerEnabled ? options.getNativeRunnerEnabled().catch(() => false) : true;
 
   /**
    * GET /api/adapters
@@ -303,9 +306,14 @@ export function adapterRoutes(options: {
     const disabledSet = new Set(getDisabledAdapterTypes());
     // One shared implementation, with independent provider rollouts. Explicit
     // adapter-admin disabling still applies to both choices.
+    // --- RK9 Custom (RK9-705): hide the Runner adapter while both rollouts are off, as before 1106. ---
+    const nativeRunnerEnabled = await readNativeRunnerEnabled();
+    if (!nativeRunnerEnabled && !(await options.getOpenAiDotEnabled?.().catch(() => false) ?? false)) {
+      disabledSet.add("paperclip_runner");
+    }
 
     const result: AdapterInfo[] = registeredAdapters.map((adapter) =>
-      buildAdapterInfo(adapter, externalRecords.get(adapter.type), disabledSet, target),
+      buildAdapterInfo(adapter, externalRecords.get(adapter.type), disabledSet, target, nativeRunnerEnabled),
     ).sort((a, b) => a.type.localeCompare(b.type));
 
     res.json(result);
@@ -458,7 +466,7 @@ export function adapterRoutes(options: {
 
     const externalRecord = getAdapterPluginByType(adapterType);
     const disabledSet = new Set(getDisabledAdapterTypes());
-    res.json(buildAdapterInfo(adapter, externalRecord, disabledSet));
+    res.json(buildAdapterInfo(adapter, externalRecord, disabledSet, undefined, await readNativeRunnerEnabled()));
   });
 
   /**

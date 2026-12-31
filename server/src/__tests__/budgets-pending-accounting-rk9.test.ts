@@ -8,6 +8,9 @@
 // in the ledger) and (b) settles a receipt-less terminal run with its last known usage after a
 // grace period, so it does not stay pending and needs no operator.
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -24,7 +27,7 @@ import {
   heartbeatRuns,
 } from "@paperclipai/db";
 import { budgetService } from "../services/budgets.ts";
-import { reconcileRunCosts, RK9_RECEIPTLESS_SETTLE_AFTER_MS } from "../services/run-cost-accounting.ts";
+import { readCostAccountingWork, reconcileRunCosts, RK9_RECEIPTLESS_SETTLE_AFTER_MS } from "../services/run-cost-accounting.ts";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -146,6 +149,27 @@ describeEmbeddedPostgres("receipt-less runs never lock a budget scope (fork, RK9
       expect(await db.select().from(budgetIncidents)).toHaveLength(0);
     },
   );
+
+  // RK9-705: since v2026.1106.0 the accounting worker sleeps until nextRunAt instead of polling.
+  it("wakes the accounting worker when the grace period of a receipt-less run ends", async () => {
+    const { companyId, agentId } = await fixture("agent");
+    const run = await terminalRun(companyId, agentId, { status: "cancelled", finishedAgoMs: 60_000, receiptReady: false });
+    const receipts = await mkdtemp(path.join(tmpdir(), "rk9-receipts-"));
+    try {
+      const work = await readCostAccountingWork(db, Date.now(), receipts);
+      const graceEndsAt = run.finishedAt!.getTime() + RK9_RECEIPTLESS_SETTLE_AFTER_MS;
+      expect(work).toEqual({ pending: false, nextRunAt: graceEndsAt });
+
+      // After the grace period the run is actionable work, and settling it ends the wake-ups.
+      const finishedAt = new Date(Date.now() - RK9_RECEIPTLESS_SETTLE_AFTER_MS - 1_000);
+      await db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, run.id));
+      expect(await readCostAccountingWork(db, Date.now(), receipts)).toEqual({ pending: true, nextRunAt: null });
+      expect(await reconcileRunCosts(db)).toMatchObject({ accounted: 1 });
+      expect(await readCostAccountingWork(db, Date.now(), receipts)).toEqual({ pending: false, nextRunAt: null });
+    } finally {
+      await rm(receipts, { recursive: true, force: true });
+    }
+  });
 
   it("a fresh pending run of one agent does not pause the company for another agent", async () => {
     // MEDIUM 2: the pending flag commits before accountRunCost takes the company lock.

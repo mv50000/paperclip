@@ -138,10 +138,9 @@ export function resolveNativeRuntimeMode(input: {
     if (input.dotEnabled !== true) throw ineligible("paperclip_runner_dot_disabled", "Enable OpenAI Dot and Assistant connections (MCP) in experimental settings before assigning new work.");
   } else if (runnerProfile.provider === "grok_bot" && (input.grokEnabled !== true || !input.enabled)) {
     throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot, Paperclip Runner, and Assistant connections (MCP) before assigning new work.");
-  } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode"
-    && !(runnerProfile.provider === "acpx"
-      && (["claude", "copilot", "pi"].includes(runnerProfile.acpxAgent ?? "")))
-    && !input.enabled) {
+  // --- RK9 Custom (RK9-705): upstream v2026.1106.0 exempts codex, opencode, claude, copilot and pi from
+  // enableNativeRunner. In the fork the flag gates every Runner provider except Dot, as before 1106. ---
+  } else if (!input.enabled) {
     throw ineligible(
       "paperclip_runner_rollout_disabled",
       "Paperclip Runner is experimental and disabled on this instance.",

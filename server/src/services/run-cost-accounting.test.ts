@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, costEvents, createDb, heartbeatRuns, promptInjectionInvocations, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { accountRunCost, createCostAccountingReconciler, readCostAccountingWork } from "./run-cost-accounting.js";
+import { accountRunCost, createCostAccountingReconciler, readCostAccountingWork, RK9_RECEIPTLESS_SETTLE_AFTER_MS } from "./run-cost-accounting.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("run cost accounting work", () => {
@@ -69,9 +69,12 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(costEvents)).toHaveLength(0);
   });
 
-  it("waits for a missing final receipt without scheduling unchanged debt", async () => {
-    const { runId } = await seed({ usageJson: { accountingReceiptReady: false, inputTokens: 5 } });
-    expect(await readCostAccountingWork(db, Date.now(), directory)).toEqual({ pending: false, nextRunAt: null });
+  it("waits for a missing final receipt until the fork's grace period ends", async () => {
+    const finishedAt = new Date();
+    const { runId } = await seed({ finishedAt, usageJson: { accountingReceiptReady: false, inputTokens: 5 } });
+    // RK9 Custom (RK9-701, RK9-705): upstream never schedules this debt; the fork settles it after the grace period.
+    expect(await readCostAccountingWork(db, Date.now(), directory))
+      .toEqual({ pending: false, nextRunAt: finishedAt.getTime() + RK9_RECEIPTLESS_SETTLE_AFTER_MS });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(run.costAccountingPending).toBe(true);
     await db.update(heartbeatRuns).set({ usageJson: { accountingReceiptReady: true, costUsd: 0.01 } }).where(eq(heartbeatRuns.id, runId));

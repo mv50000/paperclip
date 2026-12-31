@@ -43,18 +43,18 @@ describe("resolveNativeRuntimeMode", () => {
     }
   });
 
-  it("admits fresh native Codex when the experimental rollout is disabled", () => {
-    expect(resolveNativeRuntimeMode({
-      ...eligible,
-      enabled: false,
-    })).toMatchObject({ kind: "native", profile: { backend: "codex_app_server" } });
+  // RK9 Custom (RK9-705): the fork gates every Runner provider except Dot with enableNativeRunner.
+  it("refuses fresh native Codex when the experimental rollout is disabled", () => {
+    expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false }))
+      .toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
+    expect(resolveNativeRuntimeMode(eligible)).toMatchObject({ kind: "native", profile: { backend: "codex_app_server" } });
   });
 
-  it("admits saved-token Copilot with the generic Runner rollout disabled", () => {
-    expect(resolveNativeRuntimeMode({ ...eligible, enabled: false,
+  it("admits saved-token Copilot only with the generic Runner rollout enabled", () => {
+    expect(resolveNativeRuntimeMode({ ...eligible,
       adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
     })).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
-    for (const acpxAgent of ["grok", "cursor", "codex"]) {
+    for (const acpxAgent of ["copilot", "grok", "cursor", "codex"]) {
       expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false,
         adapterConfig: { provider: "acpx", acpxAgent, model: "gpt-5.6-luna" },
       })).toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
@@ -90,10 +90,11 @@ describe("resolveNativeRuntimeMode", () => {
     })).toMatchObject({ kind: "native", profile: { backend: "grok_bot_mcp" } });
   });
 
-  it("admits OpenCode without the experimental flag", () => {
-    expect(resolveNativeRuntimeMode({ ...eligible, enabled: false,
-      adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" },
-    })).toMatchObject({ kind: "native", profile: { backend: "opencode_server" } });
+  it("admits OpenCode only with the experimental flag", () => {
+    const openCode = { ...eligible, adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" } };
+    expect(resolveNativeRuntimeMode(openCode)).toMatchObject({ kind: "native", profile: { backend: "opencode_server" } });
+    expect(() => resolveNativeRuntimeMode({ ...openCode, enabled: false }))
+      .toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
   });
 
   it("still rejects Grok while the rollout flag is disabled", () => {
@@ -106,10 +107,11 @@ describe("resolveNativeRuntimeMode", () => {
     }));
   });
 
-  it("admits Pi without the generic rollout flag", () => {
-    expect(resolveNativeRuntimeMode({ ...eligible, enabled: false,
-      adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.6", piThinkingLevel: "max" },
-    })).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
+  it("admits Pi only with the generic rollout flag", () => {
+    const pi = { ...eligible, adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.6", piThinkingLevel: "max" } };
+    expect(resolveNativeRuntimeMode(pi)).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
+    expect(() => resolveNativeRuntimeMode({ ...pi, enabled: false }))
+      .toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
   });
 
   it("rejects unknown Paperclip Runner providers", () => {
@@ -531,8 +533,9 @@ describe("resolveHeartbeatRuntimeMode compatibility", () => {
       adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "openrouter/anthropic/claude-sonnet-4.6" },
     })).toThrow(NativeRunnerSelectionError);
   });
-  it("admits native Claude without enabling other ACPX providers", () => {
-    expect(resolveNativeRuntimeMode({ ...eligible, enabled: false, adapterConfig: { provider: "acpx", acpxAgent: "claude" } })).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
+  it("refuses native Claude and every other ACPX provider while the rollout is disabled", () => {
+    expect(resolveNativeRuntimeMode({ ...eligible, adapterConfig: { provider: "acpx", acpxAgent: "claude" } })).toMatchObject({ kind: "native", profile: { backend: "acpx_runtime" } });
+    expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false, adapterConfig: { provider: "acpx", acpxAgent: "claude" } })).toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
     expect(() => resolveNativeRuntimeMode({ ...eligible, enabled: false, adapterConfig: { provider: "acpx", acpxAgent: "grok" } })).toThrow(expect.objectContaining({ code: "paperclip_runner_rollout_disabled" }));
   });
 });

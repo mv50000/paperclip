@@ -263,7 +263,7 @@ describe("agent routes adapter validation", () => {
     mockAccessService.setPrincipalPermission.mockResolvedValue(undefined);
     mockLogActivity.mockResolvedValue(undefined);
     mockSecretService.syncEnvBindingsForTarget.mockResolvedValue(undefined);
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: false });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true }); // RK9 Custom (RK9-705): the flag gates every Runner provider except Dot
     mockManagedAgentProfileService.requireQualified.mockResolvedValue({
       id: "managed-primary",
       companyId: "company-1",
@@ -754,11 +754,11 @@ describe("agent routes adapter validation", () => {
     } finally { await unregisterTestAdapter("paperclip_runner"); }
   });
 
-  it("defaults new Codex on a qualified Linux target while the experimental flag is off", async () => {
+  it("defaults new Codex on a qualified Linux target while the experimental flag is on", async () => {
     const selection = await import("../services/agent-runner-selection.js");
     vi.spyOn(selection, "resolveNewAgentRunnerForCompany").mockImplementation(async (_db, _companyId, input) =>
       selection.resolveNewAgentRunner({ ...input, target: { driver: "local", platform: "linux", architecture: "x64" } }));
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: false, enableOpenAiDot: true });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true });
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>
       request(baseUrl)
@@ -770,6 +770,24 @@ describe("agent routes adapter validation", () => {
     expect(mockAgentService.create.mock.calls.at(-1)?.[1]).toMatchObject({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
     expect(mockAgentService.create.mock.calls.at(-1)?.[2]).toMatchObject({ runnerResolved: true });
   });
+
+  // --- RK9 Custom (RK9-705): upstream v2026.1106.0 lets five providers through while the flag is off ---
+  it.each([
+    { provider: "codex" },
+    { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" },
+    { provider: "acpx", acpxAgent: "claude" },
+    { provider: "acpx", acpxAgent: "copilot" },
+    { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.6" },
+  ])("refuses a new Runner agent ($provider/$acpxAgent) while enableNativeRunner is off", async (adapterConfig) => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: false });
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .post("/api/companies/company-1/agents").send({ name: "Native", adapterType: "paperclip_runner", adapterConfig }));
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ code: "paperclip_runner_rollout_disabled" });
+    expect(mockAgentService.create).not.toHaveBeenCalled();
+  });
+  // --- /RK9 Custom ---
 
   it("retains explicit legacy Codex and rejects incompatible automatic settings before persistence", async () => {
     const selection = await import("../services/agent-runner-selection.js");
@@ -786,7 +804,7 @@ describe("agent routes adapter validation", () => {
     expect(mockAgentService.create).not.toHaveBeenCalled();
   });
 
-  it.each(["auto", "legacy"] as const)("creates OpenCode through the public route with %s selection and the experimental flag off", async runner => {
+  it.each(["auto", "legacy"] as const)("creates OpenCode through the public route with %s selection and the experimental flag on", async runner => {
     const selection = await import("../services/agent-runner-selection.js");
     vi.spyOn(selection, "resolveNewAgentRunnerForCompany").mockImplementation(async (_db, _companyId, input) =>
       selection.resolveNewAgentRunner({ ...input, target: { driver: "local", platform: "darwin", architecture: "arm64" } }));
@@ -817,7 +835,7 @@ describe("agent routes adapter validation", () => {
     expect(mockAgentService.create).not.toHaveBeenCalled();
   });
 
-  it.each(["auto", "legacy"] as const)("creates Pi through the public route with %s selection and the experimental flag off", async runner => {
+  it.each(["auto", "legacy"] as const)("creates Pi through the public route with %s selection and the experimental flag on", async runner => {
     const selection = await import("../services/agent-runner-selection.js");
     vi.spyOn(selection, "resolveNewAgentRunnerForCompany").mockImplementation(async (_db, _companyId, input) =>
       selection.resolveNewAgentRunner({ ...input, target: { driver: "local", platform: "darwin", architecture: "arm64" } }));
@@ -874,6 +892,7 @@ describe("agent routes adapter validation", () => {
   });
 
   it("keeps other native provider selection behind its existing flag", async () => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: false });
     const app = await createApp();
     const response = await requestApp(app, baseUrl => request(baseUrl).post("/api/companies/company-1/agents").send({ name: "Native Grok", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "openrouter/deepseek/deepseek-v4-flash-0731" } }));
     expect(response.status).toBe(422);
@@ -1011,8 +1030,8 @@ describe("agent routes adapter validation", () => {
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
-  it("allows an explicit Dot to Codex change without enabling other native providers", async () => {
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: false, enableOpenAiDot: true });
+  it("allows an explicit Dot to Codex change only while the Runner rollout is on", async () => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true });
     mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true } });
     const app = await createApp();
     const response = await requestApp(app, baseUrl => request(baseUrl).patch("/api/agents/11111111-1111-4111-8111-111111111111")

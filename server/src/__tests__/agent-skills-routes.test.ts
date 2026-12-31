@@ -311,7 +311,7 @@ describe("agent skill routes", () => {
     });
     mockSecretService.resolveAdapterConfigForRuntime.mockResolvedValue({ config: { env: {} } });
     mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null, experimental: {}, general: {} });
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: false });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: false, enableNativeRunner: true }); // RK9 Custom (RK9-705): Runner gate
     mockSecretService.syncEnvBindingsForTarget.mockResolvedValue(undefined);
     mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([
       {
@@ -449,7 +449,7 @@ describe("agent skill routes", () => {
   it("keeps explicit historical assignment pins in skill snapshots", async () => {
     const key = "github/fixture/pinned";
     const pinnedVersionId = "22222222-2222-4222-8222-222222222222";
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true, enableNativeRunner: true });
     mockAgentService.getById.mockResolvedValue({ ...makeAgent("claude_local"),
       adapterConfig: { paperclipSkillSync: { desiredSkills: [{ key, versionId: pinnedVersionId }] } } });
     mockAdapter.listSkills.mockResolvedValue({ ...skillSnapshot(), desiredSkills: [key], desiredSkillEntries: [{ key, versionId: null }] });
@@ -723,7 +723,7 @@ describe("agent skill routes", () => {
   });
 
   it("accepts version pins while beta skills are enabled", async () => {
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true, enableNativeRunner: true });
     mockAgentService.getById.mockResolvedValue(makeAgent("claude_local"));
     const versionId = "22222222-2222-4222-8222-222222222222";
 
@@ -1243,7 +1243,7 @@ describe("agent skill routes", () => {
   ].map(([route, skill]) => ({ ...runnerCase, route, skill }))))("assigns onboarding skills via $route for $adapterType/$runner on $platform with $skill pins", async ({ adapterType, runner, platform, expectedType, route, skill }) => {
     runnerTarget.platform = platform;
     runnerTarget.architecture = platform === "darwin" ? "arm64" : "x64";
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true, enableNativeRunner: true });
     const versionId = "22222222-2222-4222-8222-222222222222";
     const res = await request(await createApp(createDb(route === "agent-hires")))
       .post(`/api/companies/company-1/${route}`)

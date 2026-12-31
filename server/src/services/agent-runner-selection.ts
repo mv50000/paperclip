@@ -30,7 +30,10 @@ function runnerAdaptersAvailable(harness: string, driver: string): boolean {
     && isEnvironmentDriverSupportedForAdapter("paperclip_runner", driver);
 }
 
-export function agentRunnerAvailability(harness: string, target: RunnerTarget = localAgentRunnerTarget()): AgentRunnerAvailability {
+// --- RK9 Custom (RK9-705): `nativeRunnerEnabled` is the instance flag enableNativeRunner. Upstream v2026.1106.0
+// makes Paperclip Runner the default for new agents and does not read the flag. ---
+export function agentRunnerAvailability(harness: string, target: RunnerTarget = localAgentRunnerTarget(), nativeRunnerEnabled = true): AgentRunnerAvailability {
+  if (!nativeRunnerEnabled) return { supportedRunners: ["legacy"], defaultRunner: "legacy" };
   const supported = runnerAdaptersAvailable(harness, target.driver)
     && (target.driver !== "sandbox" || Boolean(target.platform && target.architecture
       && (target.platform !== "linux" || (target.libc === "glibc" && target.glibcVersion))))
@@ -260,6 +263,17 @@ export function resolveNewAgentRunner(input: AgentRunnerSelection): { adapterTyp
 export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & { defaultEnvironmentId?: string | null }) {
   if (!["codex_local", "claude_local", "opencode_local", "pi_local"].includes(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
     || input.runner === "legacy" || (input.adapterType === "paperclip_runner" && (input.runner === undefined || input.runner === "paperclip"))) return resolveNewAgentRunner(input);
+  // --- RK9 Custom (RK9-705): with enableNativeRunner off, a new agent stays on its direct adapter and an explicit
+  // choice of Paperclip Runner is refused. Upstream v2026.1106.0 defaults to the Runner whatever the flag says. ---
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  if ((await instanceSettingsService(db).get()).experimental?.enableNativeRunner === false) {
+    if (input.runner === "paperclip") throw unprocessable(
+      "Paperclip Runner is experimental and disabled on this instance.",
+      { code: "paperclip_runner_rollout_disabled" },
+    );
+    return resolveNewAgentRunner({ ...input, runner: "legacy" });
+  }
+  // --- /RK9 Custom ---
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId);
   return resolveNewAgentRunner({ ...input, target });
 }

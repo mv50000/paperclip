@@ -6062,6 +6062,7 @@ describe("company portability", () => {
     { runner: "paperclip", platform: "linux" },
     { runner: "paperclip", platform: "darwin" },
   ] as const)("exports the resolved Codex runner and preserves it on import ($runner/$platform)", async ({ runner, platform }) => {
+    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true }); // RK9 Custom (RK9-705)
     runnerTarget.platform = platform;
     runnerTarget.architecture = platform === "darwin" ? "arm64" : "x64";
     const [fixture] = await agentSvc.list();
@@ -6157,7 +6158,8 @@ describe("company portability", () => {
     expect(() => resolvePaperclipRunnerProviderProfile(createdConfig)).toThrow(expect.objectContaining({ code: "paperclip_runner_dot_config_invalid" }));
   });
 
-  it("accepts native OpenCode imports without the experimental flag", async () => {
+  // RK9 Custom (RK9-705): the fork gates every Runner provider except Dot with enableNativeRunner.
+  it("accepts native OpenCode imports only with the experimental flag", async () => {
     const portability = companyPortabilityService({} as any);
     const exported = await portability.exportBundle("company-1", {
       include: { company: false, agents: true, projects: false, issues: false },
@@ -6185,11 +6187,8 @@ describe("company portability", () => {
       },
     };
 
-    await portability.importBundle(request, "user-1");
-    expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
-      adapterType: "paperclip_runner",
-      adapterConfig: expect.objectContaining({ provider: "opencode" }),
-    }), { createdByUserId: "user-1" });
+    await expect(portability.importBundle(request, "user-1")).rejects.toThrow("Paperclip Runner is experimental and disabled");
+    expect(agentSvc.create).not.toHaveBeenCalled();
 
     instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true });
     await portability.importBundle({

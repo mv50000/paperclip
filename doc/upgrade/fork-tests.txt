@@ -122,3 +122,7 @@ server/src/__tests__/budgets-pending-accounting-rk9.test.ts
 server/src/__tests__/agent-identity-taint-rk9.test.ts
 # RK9-827: webhook-monitorin rk9_notify-hälytys (rk9claude-webhook, varareitti Telegram).
 server/src/services/rk9-notify-alert.test.ts
+server/src/services/agent-runner-selection.test.ts
+server/src/services/native-runtime/runtime-mode.test.ts
+server/src/__tests__/adapter-routes.test.ts
+server/src/services/run-cost-accounting.test.ts

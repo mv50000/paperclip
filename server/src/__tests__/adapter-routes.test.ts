@@ -147,6 +147,20 @@ describe("adapter routes", () => {
     }
   });
 
+  // --- RK9 Custom (RK9-705): upstream v2026.1106.0 offers the Runner as the default whatever the flag says ---
+  it("offers only the legacy runner and hides the Runner adapter while enableNativeRunner is off", async () => {
+    for (const getNativeRunnerEnabled of [async () => false, async () => { throw new Error("settings unavailable"); }]) {
+      const app = createApp({}, { getNativeRunnerEnabled });
+      const list = await request(app).get("/api/adapters");
+      expect(list.body.find((adapter: any) => adapter.type === "paperclip_runner")).toMatchObject({ disabled: true });
+      for (const type of ["codex_local", "claude_local", "opencode_local", "pi_local"]) {
+        expect(list.body.find((adapter: any) => adapter.type === type)).toMatchObject({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
+      }
+      expect((await request(app).get("/api/adapters/claude_local")).body).toMatchObject({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
+    }
+  });
+  // --- /RK9 Custom ---
+
   it("keeps the shared runner implementation available for Codex without the experimental flag", async () => {
     const disabledResponse = await request(createApp()).get("/api/adapters");
     expect(disabledResponse.status).toBe(200);

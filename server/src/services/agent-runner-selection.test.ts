@@ -33,6 +33,20 @@ describe("server-owned Codex runner selection", () => {
       expect(agentRunnerAvailability("codex_local", { ...target, libc: "glibc" }).defaultRunner).toBe("paperclip");
     }
   });
+  // --- RK9 Custom (RK9-705): upstream v2026.1106.0 defaults to the Runner whatever the instance flag says ---
+  it.each(["codex_local", "claude_local", "opencode_local", "pi_local"])("keeps a new %s agent on its direct adapter while enableNativeRunner is off", async adapterType => {
+    vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({ driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.41" });
+    expect(agentRunnerAvailability(adapterType).defaultRunner).toBe("paperclip");
+    expect(agentRunnerAvailability(adapterType, undefined, false)).toEqual({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
+    const adapterConfig = { model: "openrouter/anthropic/claude-sonnet-4.6" };
+    state.settings = { experimental: { enableNativeRunner: false } };
+    for (const runner of [undefined, "auto"] as const) {
+      expect(await resolveNewAgentRunnerForCompany({} as never, "company", { adapterType, adapterConfig, runner })).toEqual({ adapterType, adapterConfig });
+    }
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType, adapterConfig, runner: "paperclip" }))
+      .rejects.toThrow("disabled on this instance");
+  });
+  // --- /RK9 Custom ---
   it.each([[undefined, false], ["2.38", false], ["2.39", true], ["3.0", true], [" 2.39 ", true], ["malformed", false], ["", false]] as const)("uses the measured local libc version (%s) for creation", async (glibcVersionRuntime, native) => {
     Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
     Object.defineProperty(process, "arch", { ...originalArchitecture, value: "arm64" });
