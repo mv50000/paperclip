@@ -95,13 +95,14 @@ Aikaraja: valmis ennen ikkunan alkua. Ei prod-muutoksia paitsi update-holdi.
 
 1. Valitse ikkuna RK9-198:n lähetyserien ulkopuolelta. Katso lähetyserien aikataulu tiketistä [RK9-198](/RK9/issues/RK9-198) ja jonon tila: `scripts/outreach-window-report.sh snapshot --label t-1 --out /tmp/window-t-1.json`. Ikkuna alkaa, kun `jono (queued)` on 0 ja seuraava erä on vähintään ikkunan pituuden päässä. Luku sisältää kylmät viestit ja vastaukset prospekteille (RK9-1399). Jonon pitää olla tyhjä: `send-queue` varaa haetun viestin vain hetkeksi, joten jonoon jäänyt viesti voi lähteä uudelleen palautuksen jälkeen.
 2. Tarkista, ettei käynnissä ole yhtäjaksoisuutta vaativaa ajoa (QUA-1007 paper-forward, QUA-1207 pariteettiajo). Ikkuna on aikaisintaan 4.10.
-3. **Aseta update-holdi** ennen kuin merge-haara avataan: `sudo install -m 644 /dev/null /etc/paperclip/update-hold`. Kirjaa syy: `echo "cutover <porras> <päivämäärä>" | sudo tee /etc/paperclip/update-hold`. Ilman holdia 05:00Z-päivitys deployaa mergen.
+3. **Aseta update-holdi** ennen kuin merge-haara avataan: `sudo install -m 644 /dev/null /etc/paperclip/update-hold`. Kirjaa syy: `echo "cutover <porras> <päivämäärä>" | sudo tee /etc/paperclip/update-hold`. Ilman holdia 05:00Z-päivitys deployaa mergen. Holdin pitää olla paikallaan **ennen porras-PR:n mergeä**. Todenna: `test -f /etc/paperclip/update-hold && echo hold-ok`.
+   **Tauota samalla skillien tuntipäivitys.** `paperclip-checkout-pull.sh` (käyttäjän `rk9admin` crontab, joka tunti minuutilla 7) vetää masterin kloonin `~/paperclip`, ja operaattorin skillit ovat symlinkkejä siihen. Skripti ei lue holdia, joten uudet skillit tulisivat käyttöön vanhaa palvelinta vasten. Aja ennen mergeä: `crontab -l > ~/crontab.ennen-cutoveria && crontab -l | sed '/paperclip-checkout-pull\.sh/s/^/#HOLD-CUTOVER /' | crontab -`. Todenna: `crontab -l | grep checkout-pull` alkaa merkinnällä `#HOLD-CUTOVER`. Älä päivitä kloonia `~/paperclip` käsin ennen vaihetta 4.
 4. Jäädytä masterin merge-liikenne (sääntö 3): ilmoita kanavalla ja lisää PR:ään otsikko `[FREEZE]` kunnes vaihe 6 on valmis.
 5. Tarkista puun tila: `scripts/prod-untracked-check.sh --repo /opt/paperclip --target origin/master` (kohteena on porras-branch mergen jälkeen `origin/master`).
 6. Aja preflight kuivana: `sudo -u paperclip /usr/local/bin/paperclip-preflight.sh`.
 7. Aja savutesti nykytilaa vasten: `scripts/upgrade-smoke.sh --offline --fork-tests`.
 
-**Go**, kun: (a) `jono (queued)` on 0 ja seuraava erä on ikkunan ulkopuolella, (b) `prod-untracked-check.sh` exit 0, (c) preflight exit 0, (d) update-holdi on paikallaan, (e) porras-PR:n kaikki checkit ovat vihreitä ja harjoitusinstanssin tarkistukset on kirjattu Porraslokiin.
+**Go**, kun: (a) `jono (queued)` on 0 ja seuraava erä on ikkunan ulkopuolella, (b) `prod-untracked-check.sh` exit 0, (c) preflight exit 0, (d) update-holdi on paikallaan ja skillien tuntipäivitys on tauolla, (e) porras-PR:n kaikki checkit ovat vihreitä ja harjoitusinstanssin tarkistukset on kirjattu Porraslokiin.
 **No-go**: mikä tahansa yllä oleva puuttuu. Siirrä ikkunaa. Mitään ei ole vielä muutettu, joten rollbackia ei tarvita.
 
 ## Vaihe 2 — Outreach ja heartbeatit pysäytetään (T+0, aikaraja 15 min)
@@ -143,7 +144,7 @@ Pysyvä SHA-kirjaus (ei `/tmp`): lisää rivi osioon "Porrasloki" tiedostossa `d
 
 ## Vaihe 4 — Fetch, reset, install, restart (aikaraja 30 min)
 
-Edellytys: porras-PR on mergetty masteriin, ja update-holdi on yhä paikallaan.
+Edellytys: porras-PR on mergetty masteriin, ja update-holdi on yhä paikallaan. Holdi asetettiin ennen mergeä (vaihe 1, kohta 3).
 
 ```bash
 sudo -u paperclip git -C /opt/paperclip fetch origin
@@ -178,7 +179,8 @@ sudo systemctl restart paperclip.service
 7. **Runner ja siivous (porras 1106 alkaen, [RK9-705](/RK9/issues/RK9-705)):**
    - `dbpsql -Atc "select experimental->>'enableNativeRunner' from instance_settings"` palauttaa `false`. Tarkista tämä jo ennen restarttia: puuttuva avain tarkoittaa arvoa `true`.
    - `dbpsql -Atc "select provider, status, count(*) from chat_endpoints group by 1, 2"`. Jos rivillä `agentmail` on aktiivisia kanavia ja kanavan agentti on low-trust, anna agentille `tasks:assign`. Muuten saapuva viesti ei luo tehtävää (`defaults-hardening.md`, porras 1106).
-   - `paperclip-start.sh` asettaa `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS=7` ja `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED=false` ennen restarttia.
+   - Lokissa ei ole riviä `building paperclip runner native binary`: `sudo grep -c 'runner native binary' /var/log/paperclip.log` ei kasva restartissa. Palvelun PATHissa ei ole `cargo`a, joten Runnerin build kaataisi käynnistyksen. Build tarvitaan vain, kun `enableNativeRunner` tai `enableOpenAiDot` on päällä tai kannassa on kesken jäänyt Runner-ajo.
+   - Työtilojen siivous ei vaadi muutosta `paperclip-start.sh`:iin. Forkin oletukset ovat koodissa: siivous 7 vrk:n jälkeen, tiivistys pois.
    - `PAPERCLIP_SKILL_SOURCE_SYNC_ENABLED` jää asettamatta.
 
 **Go**, kun kaikki seitsemän täyttyvät.
@@ -190,7 +192,8 @@ Tähän vaiheeseen mennään vain, kun vaiheen 5 go on annettu. **Tämän jälke
 
 1. **SYSTEM_PAUSE pois:** `api -X POST "$API/api/instance/system-resume"`. Odota yksi heartbeat-kierros ja tarkista, että ajot käynnistyvät.
 2. **Outreach jatkuu:** jatka vain ne lähettäjät, jotka pausetit vaiheessa 2 (`POST .../outreach/senders/<sender>/resume`). Älä jatka lähettäjiä, jotka olivat pausella jo ennen ikkunaa. Käynnistä sen jälkeen daemon: `ssh <käyttäjä>@100.103.149.19 'sudo systemctl start outreach-sender.service'`, ja tarkista sen loki.
-3. **Update-holdi pois** vasta, kun 24 h seuranta on vihreä ja `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master` (haun jälkeen): `sudo rm /etc/paperclip/update-hold`. Hold ilmoittaa Telegramiin 72 h:n jälkeen. Poista holdi vasta, kun seuraavan portaan merge-haara ei ole auki.
+3. **Skillien tuntipäivitys takaisin**, kun vaiheen 5 go on annettu: `crontab -l | sed 's/^#HOLD-CUTOVER //' | crontab -`. Todenna: `crontab -l | grep checkout-pull` alkaa taas merkinnällä `7 *`.
+   **Update-holdi pois** vasta, kun 24 h seuranta on vihreä ja `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master` (haun jälkeen): `sudo rm /etc/paperclip/update-hold`. Hold ilmoittaa Telegramiin 72 h:n jälkeen. Poista holdi vasta, kun seuraavan portaan merge-haara ei ole auki.
 4. **Master vapautetaan** (sääntö 3) kirjaamalla Porraslokiin, että porras on tuotannossa.
 5. **Jälkeen-raportti:** heti jatkon jälkeen ja 1 h, 6 h ja 24 h kohdalla: `scripts/outreach-window-report.sh snapshot --label after-resume --out ...` ja `compare before after-resume`. Tulos "ei löydöksiä" tarkoittaa, ettei viestejä ole hävinnyt eikä kaksinkertaistunut, ja että saapuneet vastaukset ovat säilyneet ([RK9-234](/RK9/issues/RK9-234): vastaus talletetaan ennen reititystä).
 6. **24 h seuranta:** tarkista `/metrics` kohta `outreach_inbound_unrouted` (pitää pysyä ennallaan tai laskea), `outreach_inbound_reply_unmatched` (ei uusia rivejä), `journalctl -u paperclip.service --since <ikkuna>` (ei `[paperclip-preflight] FAIL`-rivejä eikä toistuvia restarteja), yön digest (`outreach-digest.sh`, 05:00Z) ja `sudo tail /var/log/paperclip-update.log`.
@@ -210,6 +213,8 @@ Päätös tehdään ennen outreachin jatkamista (vaiheet 4–5). Aikaraja päät
 | Smoke-tarkistus punainen fork-kyvyssä (outreach, resend/ses-inbound, webhookit) | Rollback |
 | Smoke-tarkistus punainen upstream-kyvyssä, joka ei kosketa forkin toimintaa | Ei rollbackia; korjaa eteenpäin tai jatka operaattorin päätöksellä |
 | Löydös vasta vaiheen 6 jälkeen | **Ei rollbackia.** Korjaa eteenpäin. Poikkeus: ikkunan data exportataan ja replayataan (alla) |
+
+**Palautus on aina koodi ja kanta yhdessä (porras 1106 alkaen).** Migraatiot 0347, 0348, 0354–0356, 0358 ja 0372 lisäävät triggereitä, muun muassa tauluihin `agents`, `activity_log` ja `issues`. Jos vain koodi palautetaan, triggerit jäävät kantaan ja ajetaan vanhan koodin kirjoituksissa. Vanhaa koodia ei ole testattu niiden kanssa. Aja siksi R1–R11 kokonaan, myös silloin, kun vika on vain koodissa. Skillien tuntipäivitys pysyy tauolla R11:n loppuun.
 
 **Rollback ennen jatkoa.** Vaiheet ajetaan tässä järjestyksessä. Palvelu pysyy pysäytettynä vaiheeseen R10 asti, jotta kantaan ei tule uusia kirjoituksia viennin, todennuksen ja tuonnin välissä. **Update-holdi pysyy paikallaan koko rollbackin ajan** (R11).
 

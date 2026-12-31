@@ -829,12 +829,20 @@ Käsin tehty tuonti ja päivitys toimivat ennallaan. Lukitsee: `skill-source-syn
 
 Uudet `experimental`-avaimet `enableGrokBot`, `enableMuse`, `enablePaperclipNotebook` ja `enableArtifactsV1` ovat oletuksena `false`.
 
-### Levyn siivous on oletuksena päällä
+### Käynnistys ei vaadi cargoa
 
-| Env | Upstream-oletus | Suositus cutoveriin | Miksi |
+Upstream 1106 rakentaa `paperclip-runnerd`:n jokaisessa `pnpm dev:once` -käynnistyksessä, kun alusta tukee Runneria (`localPaperclipRunnerSupported()`). Tuotannossa ei ole `cargo`a, joten palvelu kaatuisi joka käynnistyksessä. Fork poisti ehdon tiedostosta `dev-native-runner-status.ts`.
+Käynnistyskoe 31.12.2026: päivitys masterista haaraan, tyhjä kanta, `enableNativeRunner=false`, palvelun PATH ilman cargoa, osoite 127.0.0.1. Ennen korjausta prosessi päättyi 18 s:ssa virheeseen `cargo: not found`. Korjauksen jälkeen `/api/health` vastasi 40 s:ssa.
+Raja: tyhjässä kannassa `enableNativeRunner`-avain puuttuu ja sen arvo on `true`. Uusi asennus vaatii siis yhä cargon tai arvon `false`.
+
+### Levyn siivouksen oletukset pysyvät ennallaan
+
+Forkin oletukset ovat koodissa (`server/src/config.ts`, RK9 Custom), joten käynnistysskriptiin ei tarvita muutosta.
+
+| Env | Upstream-oletus | Forkin oletus | Miksi |
 |---|---|---|---|
 | `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS` | `1` (ennen `7`) | `7` | valmiin tehtävän työtila poistuisi vuorokaudessa |
-| `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED` | päällä, 1 h valmistumisesta | `false` | poistaa työtilasta riippuvuudet ja build-tulokset; ota käyttöön erikseen, kun käytös on nähty |
+| `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED` | päällä, 1 h valmistumisesta | pois; vain `true` kytkee päälle | poistaa työtilasta riippuvuudet ja build-tulokset; ota käyttöön erikseen, kun käytös on nähty |
 | `PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED` | päällä | ei muutosta | poistaa vain levyvälimuistin, kanta säilyttää versiot |
 | `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED` | päällä, 7 vrk | ei muutosta | koskee vain Runnerin varmuuskopioita |
 

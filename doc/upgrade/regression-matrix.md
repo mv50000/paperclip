@@ -979,6 +979,8 @@ Fork-koodin muutokset (ei konfliktia):
 - `heartbeat/execution-configuration.ts`: taint-ajo ei saa agentin yksityistä avainta (RK9-319). Upstream siirsi kohdan uuteen moduuliin.
 - `recovery/service.ts`: RK9-702:n kuollut lohko poistui. Muut vartijat säilyvät; `reconcileLegacyContinuation` on yhä käytössä (`run-completion.ts`).
 - `middleware/auth.ts`: upstreamin uusi 403-vastaus käyttää forkin parametrinimeä `res`.
+- `server/src/dev-native-runner-status.ts`: `pnpm dev:once` vaatii Runnerin binäärin vain, kun kytkin on päällä tai kannassa on kesken jäänyt Runner-ajo. Upstream vaati sen jokaisella tuetulla alustalla, ja tuotannossa ei ole `cargo`a.
+- `server/src/config.ts`: työtilojen siivous 7 vrk ja tiivistys opt-in, kuten ennen porrasta 1106.
 
 Testisovitukset:
 
@@ -987,7 +989,7 @@ Testisovitukset:
 - Clauden uusi oletusmalli `claude-opus-5-5` vaatii CLI:n 2.1.280. Valeclaudea käyttävät testit valitsevat mallin itse tai vastaavat `--version`-kutsuun.
 - `project-skill-sources.test.ts`: automaattihaku kytketään päälle, koska tiedosto testaa sitä.
 - `heartbeat-process-recovery.test.ts` ("redacts opaque … result") kaatuu, jos sen ajaa `npx`illä: `npx` asettaa `EDITOR=vi`, ja redaktointi piilottaa merkit `vi` sanasta `service`. Aja `pnpm exec vitest`illa.
-- Uudet fork-testit: `skill-source-sync-gate-rk9.test.ts` (5) ja Runner-portin tapaukset tiedostoissa `runtime-mode.test.ts`, `agent-runner-selection.test.ts`, `adapter-routes.test.ts`, `agent-adapter-validation-routes.test.ts`, `company-portability.test.ts` ja `built-in-agents.test.ts`.
+- Uudet fork-testit: `skill-source-sync-gate-rk9.test.ts` (5), `dev-native-runner-status-rk9.test.ts` (3) ja Runner-portin tapaukset tiedostoissa `runtime-mode.test.ts`, `agent-runner-selection.test.ts`, `adapter-routes.test.ts`, `agent-adapter-validation-routes.test.ts`, `company-portability.test.ts` ja `built-in-agents.test.ts`.
 
 ## Seuranta: ajonaikaiset commitit ilman automaattista testiä
 
