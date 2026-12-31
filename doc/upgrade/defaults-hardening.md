@@ -795,7 +795,8 @@ Ilman forkin muutosta arvo `false` ei siis estäisi Runneria. Fork palauttaa 102
 - `agent-runner-selection.ts` valitsee uudelle agentille vanhan adapterin ja hylkää pyynnön `runner: "paperclip"`.
 - `assertNativeRunnerAdapterEnabled` (`agent-runner-selection.ts`) hylkää `paperclip_runner`-adapterin luonnissa, hiressä, tuonnissa ja sisäänrakennetuissa agenteissa. Agentin PATCH ja revision palautus käyttävät reitin omaa tarkistusta (`assertSelectableAdapterType`, `routes/agents.ts`).
 - `company-portability.ts` laskee tuonnin lopullisen adapterin ennen ensimmäistä kirjoitusta. Tuonti hylätään siis ajoissa myös silloin, kun tuoja vaihtaa adapterin mutta paketti tai päivitettävä agentti pyytää Runneria. `runner: "legacy"` tuo agentin suoralla adapterilla.
-- Pluginin hallitsema agentti, joka on jo Runnerissa: reset palauttaa 422:n ennen kirjoituksia, kun kytkin on pois.
+- Tunnettu raja: jos `runner: "legacy"` -tuonnin config ei sovi suoralle adapterille (esimerkiksi `codexPermissionMode: "on-request"`), tuonti hylätään vasta, kun yritys on jo luotu. Upstream toimii samoin.
+- Pluginin hallitsema Codex-agentti, joka on jo Runnerissa: reset palauttaa 422:n, kun kytkin on pois. Agentin ohjeet ja adapterin config eivät silloin muutu, mutta pluginin sidontarivi päivittyy.
 - Poikkeus: hallituksen hyväksymä raaka `hire_agent`-pyyntö tallentaa adapterin sellaisenaan, kuten masterissa. Ajonaikainen portti estää silti sen ajot.
 - `routes/adapters.ts` piilottaa Runnerin listalta. Jos asetuksen luku epäonnistuu, Runner on pois.
 
