@@ -649,7 +649,7 @@ describe("AgentConfigForm environment selector", () => {
       const resolved = result.onChange.mock.calls.reduce((current, [patch]) => ({ ...current, ...patch }), values);
       expect(resolved.resolvedRunner).toBe(defaultRunner);
       const config = buildClaudeLocalConfig(resolved);
-      if (defaultRunner === "legacy") expect(config.maxTurnsPerRun).toBe(1000);
+      if (defaultRunner === "legacy") expect(config.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
       else expect(config).not.toHaveProperty("maxTurnsPerRun");
       expect(config).not.toHaveProperty("resolvedRunner");
     } finally { mockAdaptersApi.list.mockResolvedValue([{ type: "codex_local", supportedRunners: ["legacy", "paperclip"], defaultRunner: "legacy" }]); }

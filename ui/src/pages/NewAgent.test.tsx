@@ -198,7 +198,7 @@ describe("New agent setup", () => {
     expect(saved).not.toHaveProperty("runner");
     expect(saved.adapterConfig).toEqual(tested);
     if (measured === "paperclip") expect(tested).not.toHaveProperty("maxTurnsPerRun");
-    else expect(tested.maxTurnsPerRun).toBe(1000);
+    else expect(tested.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
   });
 
   it("drops a held managed Claude probe when the same environment changes configuration", async () => {
@@ -308,7 +308,7 @@ describe("New agent setup", () => {
     expect(api.hire).toHaveBeenCalledTimes(1);
     for (const config of [api.testEnvironment.mock.calls[0][2].adapterConfig, api.hire.mock.calls[0][1].adapterConfig]) {
       if (defaultRunner === "paperclip") expect(config).not.toHaveProperty("maxTurnsPerRun");
-      else expect(config.maxTurnsPerRun).toBe(1000);
+      else expect(config.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
       expect(config).not.toHaveProperty("resolvedRunner");
     }
     expect(api.hire.mock.calls[0][1]).not.toHaveProperty("runner");

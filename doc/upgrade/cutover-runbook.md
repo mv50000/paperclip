@@ -177,6 +177,7 @@ sudo systemctl restart paperclip.service
    - Jos sama kysely näyttää 30 min kuluttua ajon, joka päättyi yli 15 min sitten, kirjaa se käsin: `api -X POST "$API/api/companies/<companyId>/costs/retry-accounting" -H 'Content-Type: application/json' -d '{"runId":"<runId>"}'`. Vastaus `{"accounted":true}` tarkoittaa, että ajo on kirjattu. Jos vastaus on `false` tai virhe, kirjaa runId Porraslokiin ja selvitä `accounting_last_error`-sarake.
 7. **Runner ja siivous (porras 1106 alkaen, [RK9-705](/RK9/issues/RK9-705)):**
    - `dbpsql -Atc "select experimental->>'enableNativeRunner' from instance_settings"` palauttaa `false`. Tarkista tämä jo ennen restarttia: puuttuva avain tarkoittaa arvoa `true`.
+   - `dbpsql -Atc "select provider, status, count(*) from chat_endpoints group by 1, 2"`. Jos rivillä `agentmail` on aktiivisia kanavia ja kanavan agentti on low-trust, anna agentille `tasks:assign`. Muuten saapuva viesti ei luo tehtävää (`defaults-hardening.md`, porras 1106).
    - `paperclip-start.sh` asettaa `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS=7` ja `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED=false` ennen restarttia.
    - `PAPERCLIP_SKILL_SOURCE_SYNC_ENABLED` jää asettamatta.
 

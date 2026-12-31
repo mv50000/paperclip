@@ -4,7 +4,7 @@
 // still preparing (lifecycleState "preparing" / "verifying" / "resuming"), including every
 // new hire. Those agents are not operator-paused: they must stay visible (a failed
 // preparation needs a retry from the board) and assignable (work waits until they are ready).
-import { and, inArray, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
 import { agents } from "@paperclipai/db";
 
 // Fail closed: every paused agent counts as held unless the lifecycle is preparing it with no
@@ -30,6 +30,17 @@ export function notRk9HeldPausedAgentCondition(): SQL {
       inArray(agents.lifecycleState, [...PREPARING_LIFECYCLE_STATES]),
       sql`jsonb_array_length(${agents.lifecycleHolds}) = 0`,
     ),
+  )!;
+}
+
+/**
+ * agents.list(): also keep an agent whose setup is unfinished. Upstream v2026.1106.0 saves it as paused with the
+ * single hold "setup", and the roster is where a person finishes it. It stays refused as an assignee.
+ */
+export function rk9ListedAgentCondition(): SQL {
+  return or(
+    notRk9HeldPausedAgentCondition(),
+    and(eq(agents.pauseReason, "setup"), sql`${agents.lifecycleHolds} = '["setup"]'::jsonb`),
   )!;
 }
 // --- /RK9 Custom ---

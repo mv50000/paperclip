@@ -43,6 +43,8 @@ describe("buildClaudeLocalConfig", () => {
   it.each(["auto", "paperclip"] as const)("omits the Legacy default only for native %s", runner => {
     const config = buildClaudeLocalConfig(makeValues({ runner, resolvedRunner: "paperclip" }));
     expect(config).not.toHaveProperty("maxTurnsPerRun");
+    // RK9 Custom (RK9-705): the fork form default is 200.
+    expect(buildClaudeLocalConfig(makeValues({ runner, resolvedRunner: "paperclip", maxTurnsPerRun: 200 }))).not.toHaveProperty("maxTurnsPerRun");
     expect(buildClaudeLocalConfig(makeValues({ runner, resolvedRunner: "paperclip", maxTurnsPerRun: 3 })).maxTurnsPerRun).toBe(3);
   });
   it("retains an explicit Legacy cap over a stale native form resolution", () => {

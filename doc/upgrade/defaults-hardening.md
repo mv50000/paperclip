@@ -848,6 +848,9 @@ Git-välimuistin vanhennus ja git-palautuspisteet ovat oletuksena pois.
 - Upstream poisti pipelines-ominaisuuden (reitit, oikeus `pipelines:write` ja asetus `enablePipelines`). Vanha asetusavain ohitetaan luettaessa.
 - Clauden oletusmalli on `claude-opus-5-5`. Se vaatii CLI:n 2.1.280.
 - Budjettipysäytys kirjataan pyynnössä ja toimitetaan heti sen jälkeen omana työnä (`registerBudgetEnforcementWork`).
+- Keskeneräinen agentti (nimi annettu, adapteri valitsematta) tallentuu tilaan `paused` pidolla `setup`. Fork näyttää sen listalla (`rk9ListedAgentCondition`), mutta ei anna sille tehtäviä. Muut pysäytetyt agentit pysyvät piilossa.
+- Kanavan viesti (Slack, Telegram, GitHub, AgentMail) tarkistaa nyt `tasks:assign`-oikeuden kanavan agentilta, kun tehtävälle tulee projekti: kanavalle on asetettu oletusprojekti tai AgentMailin agentti on low-trust. Forkin agentilla ei ole oikeutta oletuksena, joten viesti ei silloin luo tehtävää. Anna agentille `tasks:assign` tai `tasks:assign_scope`. Forkin oma sähköposti (`services/email`) ei käytä tätä polkua.
+- Uuden Claude-agentin lomakkeen vuororaja on forkissa 200 (upstream 1000). Kumpikaan oletus ei mene Runnerin asetuksiin, koska Runner hylkää kentän `maxTurnsPerRun`.
 
 ### Migraatiokoe
 

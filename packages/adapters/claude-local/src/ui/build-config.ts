@@ -45,7 +45,9 @@ export function buildClaudeLocalConfig(v: CreateConfigValues): Record<string, un
   if (Object.keys(env).length > 0) ac.env = env;
   const nativeSelected = v.runner === "paperclip"
     || ((v.runner === undefined || v.runner === "auto") && v.resolvedRunner === "paperclip");
-  if (!nativeSelected || v.maxTurnsPerRun !== 1000) ac.maxTurnsPerRun = v.maxTurnsPerRun;
+  // RK9 Custom (RK9-705): the fork form default is 200 (upstream 1000). An untouched default must not reach the
+  // Runner, which refuses maxTurnsPerRun.
+  if (!nativeSelected || ![200, 1000].includes(v.maxTurnsPerRun)) ac.maxTurnsPerRun = v.maxTurnsPerRun;
   if (nativeSelected && v.adapterSchemaValues?.acpxPermissionMode !== undefined) {
     ac.acpxPermissionMode = v.adapterSchemaValues.acpxPermissionMode;
   }

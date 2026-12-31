@@ -2194,7 +2194,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         expect(saved).not.toHaveProperty("runner");
         expect(saved.adapterConfig).toMatchObject(tested.adapterConfig);
         if (measured === "paperclip") expect(tested.adapterConfig).not.toHaveProperty("maxTurnsPerRun");
-        else expect(tested.adapterConfig.maxTurnsPerRun).toBe(1000);
+        else expect(tested.adapterConfig.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
       } finally { await act(async () => handles.root.unmount()); }
     });
 
@@ -3785,7 +3785,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterConfig: Record<string, unknown> }];
           expect(hired[1].adapterConfig).toEqual(tested[2].adapterConfig);
           if (defaultRunner === "paperclip") expect(hired[1].adapterConfig).not.toHaveProperty("maxTurnsPerRun");
-          else expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(1000);
+          else expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
           expect(hired[1].adapterConfig).not.toHaveProperty("resolvedRunner");
         } finally { await act(async () => root.unmount()); }
       });
@@ -3815,7 +3815,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterConfig: Record<string, unknown> }];
-          expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(1000);
+          expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
         } finally { await act(async () => root.unmount()); }
       });
 
@@ -3864,7 +3864,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           const tested = mockAgentsApi.testEnvironment.mock.calls as unknown as Array<[string, string, { environmentId: string; adapterConfig: Record<string, unknown> }]>;
-          expect(tested[0][2].adapterConfig.maxTurnsPerRun).toBe(1000);
+          expect(tested[0][2].adapterConfig.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
           expect(tested[1][2].environmentId).toBe("new-local-default");
           expect(tested[1][2].adapterConfig).not.toHaveProperty("maxTurnsPerRun");
           const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterConfig: Record<string, unknown> }];
@@ -3898,7 +3898,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterConfig: Record<string, unknown> }];
-          expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(1000);
+          expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(200); // RK9 Custom: fork default
         } finally { await act(async () => root.unmount()); }
       });
 

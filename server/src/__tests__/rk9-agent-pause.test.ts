@@ -63,12 +63,15 @@ describeEmbeddedPostgres("agents.list hides only held paused agents (RK9-701)", 
       { ...base, name: "Preparing", status: "paused", lifecycleState: "preparing" },
       { ...base, name: "Held", status: "paused", lifecycleState: "paused", pauseReason: "manual" },
       { ...base, name: "PreparingHeld", status: "paused", lifecycleState: "preparing", lifecycleHolds: ["budget"] },
+      // RK9-705: upstream 1106 keeps an unfinished setup as a paused agent.
+      { ...base, name: "Setup", status: "paused", lifecycleState: "paused", pauseReason: "setup", lifecycleHolds: ["setup"] },
+      { ...base, name: "SetupHeld", status: "paused", lifecycleState: "paused", pauseReason: "setup", lifecycleHolds: ["setup", "budget"] },
     ]);
 
     const names = (await agentService(db).list(companyId)).map((agent) => agent.name).sort();
-    expect(names).toEqual(["Active", "Preparing"]);
+    expect(names).toEqual(["Active", "Preparing", "Setup"]);
     const all = (await agentService(db).list(companyId, { includePaused: true })).map((agent) => agent.name).sort();
-    expect(all).toEqual(["Active", "Held", "Preparing", "PreparingHeld"]);
+    expect(all).toEqual(["Active", "Held", "Preparing", "PreparingHeld", "Setup", "SetupHeld"]);
   });
 
   // Verifier round 1 (RK9-701): the risk playbook pause used to write status "paused" directly.
