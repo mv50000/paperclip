@@ -6117,6 +6117,8 @@ describe("company portability", () => {
     { existingRunner: "paperclip", existingHarness: "codex_local", expectedType: "paperclip_runner", platform: "darwin" },
     { existingRunner: "legacy", existingHarness: "claude_local", expectedType: "paperclip_runner", platform: "linux" },
   ])("keeps execution on same-harness replace-import edits and defaults genuine changes ($existingRunner/$existingHarness/$platform)", async ({ existingRunner, existingHarness, expectedType, platform }) => {
+    // RK9 Custom (RK9-705): keeping a Runner agent needs the flag.
+    if (existingRunner === "paperclip") instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true });
     runnerTarget.platform = platform;
     runnerTarget.architecture = platform === "darwin" ? "arm64" : "x64";
     const [fixture] = await agentSvc.list();
@@ -6186,6 +6188,53 @@ describe("company portability", () => {
     } finally {
       instanceSettingsSvc.get.mockResolvedValue({ general: {}, experimental: {}, defaultEnvironmentId: null });
     }
+  });
+
+  it("refuses that Runner package before the import creates a company or a secret", async () => {
+    const [fixture] = await agentSvc.list();
+    agentSvc.list.mockResolvedValue([{ ...fixture, adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" } }]);
+    const portability = companyPortabilityService({} as any);
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: true, agents: true, projects: false, issues: false },
+    });
+    agentSvc.list.mockResolvedValue([]);
+    for (const write of [companySvc.create, companySvc.update, secretSvc.create, agentSvc.create]) write.mockClear();
+    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: false });
+    await expect(portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include: { company: true, agents: true, projects: false, issues: false },
+      target: { mode: "new_company", newCompanyName: "Imported" },
+      agents: "all",
+      collisionStrategy: "rename",
+      adapterOverrides: { claudecoder: { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } } },
+    }, "user-1")).rejects.toMatchObject({
+      status: 422,
+      message: expect.stringContaining('Set runner to "legacy"'),
+      details: { code: "paperclip_runner_rollout_disabled" },
+    });
+    for (const write of [companySvc.create, companySvc.update, secretSvc.create, agentSvc.create]) expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex_local", "paperclip_runner"])("imports a Runner package on its direct adapter when the importer picks legacy (%s)", async (adapterType) => {
+    const [fixture] = await agentSvc.list();
+    agentSvc.list.mockResolvedValue([{ ...fixture, adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" } }]);
+    const portability = companyPortabilityService({} as any);
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: false, agents: true, projects: false, issues: false },
+    });
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockClear();
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ id: "agent-created", ...input }));
+    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: false });
+    await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      agents: "all",
+      collisionStrategy: "rename",
+      adapterOverrides: { claudecoder: { adapterType, runner: "legacy" } },
+    }, "user-1");
+    expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterType: "codex_local" }), { createdByUserId: "user-1" });
   });
 
   // RK9 Custom (RK9-705): the fork gates every Runner provider except Dot with enableNativeRunner.

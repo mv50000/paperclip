@@ -261,11 +261,27 @@ export function resolveNewAgentRunner(input: AgentRunnerSelection): { adapterTyp
 }
 
 // --- RK9 Custom (RK9-705): no path may store a Runner agent while enableNativeRunner is off. Dot has its own switch. ---
+const DIRECT_HARNESSES = ["codex_local", "claude_local", "opencode_local", "pi_local"];
+
+export function nativeRunnerDisabledError(adapterType: string, adapterConfig: Record<string, unknown> = {}) {
+  const hint = DIRECT_HARNESSES.includes(agentHarnessType(adapterType, adapterConfig)) ? " Set runner to \"legacy\" to use the direct adapter." : "";
+  return unprocessable(`Paperclip Runner is experimental and disabled on this instance.${hint}`, { code: "paperclip_runner_rollout_disabled" });
+}
+
+/** True when the selection keeps or asks for a Runner agent that only enableNativeRunner may allow. */
+export function selectsGatedNativeRunner(input: AgentRunnerSelection): boolean {
+  const adapterType = input.adapterType ?? "process";
+  if (adapterType === "paperclip_runner" && input.adapterConfig?.provider === "openai_dot") return false;
+  const direct = DIRECT_HARNESSES.includes(agentHarnessType(adapterType, input.adapterConfig));
+  if (direct && input.runner === "legacy") return false;
+  return adapterType === "paperclip_runner" || (direct && input.runner === "paperclip");
+}
+
 export async function assertNativeRunnerAdapterEnabled(db: Db, adapterType: string | null | undefined, adapterConfig: Record<string, unknown>) {
   if (adapterType !== "paperclip_runner" || adapterConfig.provider === "openai_dot") return;
   const { instanceSettingsService } = await import("./instance-settings.js");
   if ((await instanceSettingsService(db).get()).experimental?.enableNativeRunner !== false) return;
-  throw unprocessable("Paperclip Runner is experimental and disabled on this instance.", { code: "paperclip_runner_rollout_disabled" });
+  throw nativeRunnerDisabledError(adapterType, adapterConfig);
 }
 // --- /RK9 Custom ---
 
@@ -277,10 +293,7 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   // choice of Paperclip Runner is refused. Upstream v2026.1106.0 defaults to the Runner whatever the flag says. ---
   const { instanceSettingsService } = await import("./instance-settings.js");
   if ((await instanceSettingsService(db).get()).experimental?.enableNativeRunner === false) {
-    if (input.runner === "paperclip") throw unprocessable(
-      "Paperclip Runner is experimental and disabled on this instance.",
-      { code: "paperclip_runner_rollout_disabled" },
-    );
+    if (input.runner === "paperclip") throw nativeRunnerDisabledError(input.adapterType ?? "process", input.adapterConfig);
     return resolveNewAgentRunner({ ...input, runner: "legacy" });
   }
   // --- /RK9 Custom ---

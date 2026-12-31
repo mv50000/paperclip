@@ -1,6 +1,6 @@
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 import { agentAppearanceSchema, agentHarnessType, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
-import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { nativeRunnerDisabledError, resolveNewAgentRunnerForCompany, selectsGatedNativeRunner } from "./agent-runner-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
@@ -14,6 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type {
+  CompanyPortabilityAdapterOverride,
   CompanyPortabilityAgentManifestEntry,
   CompanyPortabilityBlobManifestEntry,
   CompanyPortabilityEmbeddedAssetManifestEntry,
@@ -3574,6 +3575,38 @@ export function parseGitHubSourceUrl(rawUrl: string) {
 }
 
 
+/** Final adapter and runner of one imported agent. Copies the retained native provider fields into adapterConfig. */
+function selectImportedAgentAdapter(
+  manifestAgent: Pick<CompanyPortabilityAgentManifestEntry, "adapterType" | "adapterConfig" | "runner">,
+  adapterOverride: CompanyPortabilityAdapterOverride | undefined,
+  existingAgent: { adapterType: string; adapterConfig: Record<string, unknown> } | null,
+  adapterConfig: Record<string, unknown>,
+): { adapterType: string; runner: AgentRunnerChoice | undefined } {
+  let selectedAdapterType = adapterOverride?.adapterType ?? manifestAgent.adapterType;
+  const selectedHarness = agentHarnessType(selectedAdapterType, adapterConfig);
+  let runner = adapterOverride?.runner;
+  if (runner === undefined && adapterOverride?.adapterType !== "paperclip_runner") {
+    if (selectedHarness === agentHarnessType(manifestAgent.adapterType, manifestAgent.adapterConfig)) {
+      runner = manifestAgent.runner;
+    }
+    if (runner === undefined && existingAgent
+      && selectedHarness === agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig)) {
+      runner = agentRunner(existingAgent.adapterType);
+    }
+  }
+  const retainedNative = runner === "paperclip" && ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(selectedHarness)
+    ? [manifestAgent, existingAgent].find((agent) => agent?.adapterType === "paperclip_runner"
+      && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
+    : undefined;
+  if (retainedNative) {
+    selectedAdapterType = "paperclip_runner";
+    for (const field of ["provider", "acpxAgent", "acpxMode"]) {
+      if (retainedNative.adapterConfig[field] !== undefined) adapterConfig[field] = retainedNative.adapterConfig[field];
+    }
+  }
+  return { adapterType: selectedAdapterType, runner };
+}
+
 export function companyPortabilityService(db: Db, storage?: StorageService) {
   const companies = companyService(db);
   const agents = agentService(db);
@@ -5293,33 +5326,33 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const include = plan.include;
 
     if (include.agents) {
-      const importedAgentSlugs = new Set(
-        plan.preview.plan.agentPlans
-          .filter((entry) => entry.action !== "skip")
-          .map((entry) => entry.slug),
-      );
-      const runnerSelections = sourceManifest.agents.filter((agent) =>
-        importedAgentSlugs.has(agent.slug)
-        && (input.adapterOverrides?.[agent.slug]?.adapterType ?? agent.adapterType)
-          === "paperclip_runner",
-      );
+      // RK9 Custom (RK9-705): check the final selection. The package or the updated agent can bring the Runner back
+      // after an adapter override, and a refusal must come before the first write.
+      const selections: Array<{ adapterType: string; adapterConfig: Record<string, unknown>; runner?: AgentRunnerChoice }> = [];
+      for (const entry of plan.preview.plan.agentPlans) {
+        const agent = entry.action === "skip" ? undefined : sourceManifest.agents.find((candidate) => candidate.slug === entry.slug);
+        if (!agent) continue;
+        const override = input.adapterOverrides?.[entry.slug];
+        const adapterConfig = { ...(override?.adapterConfig ?? agent.adapterConfig) };
+        const existing = entry.action === "update" && entry.existingAgentId ? await agents.getById(entry.existingAgentId) : null;
+        selections.push({ ...selectImportedAgentAdapter(agent, override, existing, adapterConfig), adapterConfig });
+      }
+      const runnerSelections = selections.filter((selection) =>
+        selection.adapterType === "paperclip_runner" || selectsGatedNativeRunner(selection));
       if (runnerSelections.length > 0) {
         const experimental = await instanceSettingsService(db).getExperimental();
-        for (const agent of runnerSelections) {
-          const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
-          if (config.provider === "muse") {
+        for (const selection of runnerSelections) {
+          const provider = selection.adapterType === "paperclip_runner" ? selection.adapterConfig.provider : undefined;
+          if (provider === "muse") {
             if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse and Paperclip Runner must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
-          } else if (config.provider === "openai_dot") {
+          } else if (provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
               { code: "paperclip_runner_dot_disabled" },
             );
           // RK9 Custom (RK9-705): enableNativeRunner gates every Runner provider except Dot (upstream exempts five).
-          } else if (experimental.enableNativeRunner !== true) {
-            throw unprocessable(
-              "Paperclip Runner is experimental and disabled on this instance.",
-              { code: "paperclip_runner_rollout_disabled" },
-            );
+          } else if (experimental.enableNativeRunner !== true && selectsGatedNativeRunner(selection)) {
+            throw nativeRunnerDisabledError(selection.adapterType, selection.adapterConfig);
           }
         }
       }
@@ -5647,28 +5680,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const desiredSkills = (manifestAgent.skills ?? []).map((skillRef) => desiredSkillRefMap.get(skillRef) ?? skillRef);
           const existingImportAgent = planAgent.action === "update" && planAgent.existingAgentId
             ? await agents.getById(planAgent.existingAgentId) : null;
-          let selectedAdapterType = adapterOverride?.adapterType ?? manifestAgent.adapterType;
-          const selectedHarness = agentHarnessType(selectedAdapterType, baseAdapterConfig);
-          let runner = adapterOverride?.runner;
-          if (runner === undefined && adapterOverride?.adapterType !== "paperclip_runner") {
-            if (selectedHarness === agentHarnessType(manifestAgent.adapterType, manifestAgent.adapterConfig)) {
-              runner = manifestAgent.runner;
-            }
-            if (runner === undefined && existingImportAgent
-              && selectedHarness === agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig)) {
-              runner = agentRunner(existingImportAgent.adapterType);
-            }
-          }
-          const retainedNative = runner === "paperclip" && ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(selectedHarness)
-            ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "paperclip_runner"
-              && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
-            : undefined;
-          if (retainedNative) {
-            selectedAdapterType = "paperclip_runner";
-            for (const field of ["provider", "acpxAgent", "acpxMode"]) {
-              if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
-            }
-          }
+          const { adapterType: selectedAdapterType, runner } = selectImportedAgentAdapter(
+            manifestAgent, adapterOverride, existingImportAgent, baseAdapterConfig,
+          );
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
