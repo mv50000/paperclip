@@ -13,7 +13,7 @@ import { executePaperclipNativeSession } from "./native-session-executor.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { createRunUsageRecorder } from "../usage-receipts.js";
-import { createCostAccountingReconciler } from "../run-cost-accounting.js";
+import { createCostAccountingReconciler, RK9_RECEIPTLESS_SETTLE_AFTER_MS } from "../run-cost-accounting.js";
 import { registerCostAccountingWork } from "../budget-enforcement-worker.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 
@@ -94,7 +94,8 @@ describe("native Stop accounting after the last usage receipt", () => {
       if (!complete) {
         expect((await readRun()).costAccountingPending).toBe(true);
         expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId))).toHaveLength(0);
-        expect(coordinator.nextWakeAt()).toBeNull();
+        // RK9 Custom (RK9-701): upstream never schedules this debt; the fork settles it after the grace period.
+        expect(coordinator.nextWakeAt()).toBeGreaterThan(Date.now() + RK9_RECEIPTLESS_SETTLE_AFTER_MS / 2);
         await usage.capture({ complete: true, provider: "openai", model: "test-model", billingType: "metered_api",
           usageBasis: "per_run", usage: { inputTokens: 120, outputTokens: 10 }, costUsd: 0.25 });
       }

@@ -385,7 +385,8 @@ databaseSuite("CLI challenge authority and transitions (real PostgreSQL)", () =>
     const revoked = (await db.select().from(activityLog).where(eq(activityLog.actorId, f.userId))).filter(row => row.action === "board_api_key.revoked");
     expect(new Set(revoked.map(row => row.companyId))).toEqual(new Set([f.companyId, secondCompanyId]));
     expect(revoked).toHaveLength(2);
-    expect((await request(app).post("/api/cli-auth/revoke-current").set("Authorization", `Bearer ${f.pendingBoardToken}`)).status).toBe(401);
+    // RK9 Custom (RK9-705): the fork hands an unknown opaque bearer to the route as anonymous, so the route answers 400.
+    expect((await request(app).post("/api/cli-auth/revoke-current").set("Authorization", `Bearer ${f.pendingBoardToken}`)).status).toBe(400);
     expect((await db.select().from(activityLog).where(eq(activityLog.action, "board_api_key.revoked"))).filter(row => row.details?.boardApiKeyId === keyId)).toHaveLength(2);
   });
 

@@ -426,6 +426,9 @@ describe("Muse native visibility intersection", () => {
     await db.update(companyMemberships).set({ membershipRole: "operator" }).where(and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.authorizer)));
     await expect(authority.execute(call)).resolves.toMatchObject({ disposition: "applied" });
     await db.update(companyMemberships).set({ status: "inactive" }).where(and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.authorizer)));
+    // RK9 Custom (RK9-313, RK9-705): grant the agent tasks:assign, so the decision reaches the authorizer check.
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId, permissionKey: "tasks:assign", scope: null, grantedByUserId: null }).onConflictDoNothing();
     await expect(authorizationService(db).decide({ actor: f.actor, action: "tasks:assign",
       resource: { type: "issue", companyId: f.companyId, assigneeAgentId: f.agentId }, scope: { assigneeAgentId: f.agentId } }))
       .resolves.toMatchObject({ allowed: false, reason: "deny_missing_membership" });

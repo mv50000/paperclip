@@ -66688,6 +66688,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       [false, true].map((existingDestination) => ({ defaultsMode, existingDestination }))),
   ])("migrates Telegram basic-group reach, topic tasks and $defaultsMode defaults (existing destination: $existingDestination)", async ({ defaultsMode, existingDestination }) => {
     const fixture = await seedCompany();
+    // RK9 Custom (RK9-313, RK9-705): a default project makes upstream 1106 check tasks:assign for the channel's agent.
+    await db.insert(companyMemberships).values({ companyId: fixture.companyId, principalType: "agent", principalId: fixture.assignedAgentId, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values({ companyId: fixture.companyId, principalType: "agent", principalId: fixture.assignedAgentId, permissionKey: "tasks:assign", scope: null, grantedByUserId: null });
     const { callbacks, endpoint, service, wakeup } =
       await configuredTelegramEndpoint(fixture);
     await db

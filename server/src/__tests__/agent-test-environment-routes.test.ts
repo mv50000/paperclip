@@ -51,6 +51,7 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   getExperimental: vi.fn(async (): Promise<{
     enableManagedSandboxOnly: boolean;
     enableOpenAiDot?: boolean;
+    enableNativeRunner?: boolean; // RK9 Custom (RK9-705)
   }> => ({ enableManagedSandboxOnly: false })),
 }));
 
@@ -456,6 +457,8 @@ describe("agent test-environment route", () => {
   });
 
   it.each([null, "33333333-3333-4333-8333-333333333333"])("verifies Copilot on forced Kubernetes before the host selection (%s)", async environmentId => {
+    // RK9 Custom (RK9-705): Copilot runs in the Runner, which the fork gates with this flag.
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner: true });
     const kubernetesId = "11111111-1111-4111-8111-111111111111";
     mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" });
     mockEnvironmentService.findKubernetesEnvironment.mockResolvedValue({ id: kubernetesId });

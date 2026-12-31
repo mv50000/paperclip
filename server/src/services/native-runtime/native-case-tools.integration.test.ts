@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, caseAccessSources, caseDocuments, caseEvents, caseHandoffs, caseIssueLinks, cases, documents, heartbeatRuns, issues, pipelineCases, pipelines, pipelineStages } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companyMemberships, caseAccessSources, caseDocuments, caseEvents, caseHandoffs, caseIssueLinks, cases, documents, heartbeatRuns, issues, pipelineCases, pipelines, pipelineStages, principalPermissionGrants } from "@paperclipai/db";
 import { SYSTEM_ISSUE_DOCUMENT_KEYS } from "@paperclipai/shared";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -24,6 +24,9 @@ describe("native case tools through authenticated production routes", () => {
   });
   async function fixture(mode: "standard" | "planning" | "ask" = "standard") {
     const f = await server.fixture({ apiToolsEnabled: false, disableWakeOnDemand: true, mode });
+    // RK9 Custom (RK9-313, RK9-705): a fork agent needs an explicit tasks:assign grant.
+    await server.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await server.db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId, permissionKey: "tasks:assign", scope: null, grantedByUserId: null }).onConflictDoNothing();
     await server.db.update(heartbeatRuns).set({ issueId: f.issueId }).where(eq(heartbeatRuns.id, f.runId));
     const [record] = await server.db.insert(cases).values({ companyId: f.companyId, caseNumber: 1,
       identifier: `C-${randomUUID()}`, caseType: "receipt", title: "Receipt case", summary: "Two items at $3",

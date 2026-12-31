@@ -117,6 +117,14 @@ async function sleepFixture() {
   await writeFile(source, '#!/bin/sh\nexec /bin/sleep "$@"\n', { mode: 0o755 });
   return { source, cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
+
+// RK9-705: the rebuild test needs two different ELF files, but uutils /bin/echo and /bin/sleep are the same bytes.
+function copyElfFixture(input, output) {
+  const body = input === "/bin/sleep" ? "return argc > 1 ? sleep(atoi(argv[1])) : 1;" : "return puts(argc > 1 ? argv[1] : \"\") < 0;";
+  execFileSync("cc", ["-x", "c", "-", "-o", output], {
+    input: `#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\nint main(int argc, char **argv) { ${body} }\n`,
+  });
+}
 // --- /RK9 Custom ---
 
 test("atomically publishes while the previous executable is running", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
@@ -152,6 +160,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
   const built = path.join(packageRoot, "runner", "target", "release", "paperclip-runnerd");
   await withOwnedChildren(root, async start => {
     const copyHostFixture = async (input, output) => {
+      if (process.platform === "linux") return copyElfFixture(input, output); // RK9 Custom (RK9-705)
       await copyFile(input, output);
       if (process.platform === "darwin") {
         const slices = execFileSync("/usr/bin/lipo", ["-archs", input], { encoding: "utf8" }).trim().split(/\s+/);

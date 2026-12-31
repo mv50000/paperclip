@@ -41,17 +41,18 @@ for (const classic of [false, true]) {
       data: { enableClassicTaskInterface: classic },
     }));
     // This command is deliberately not a model adapter. Heartbeats are disabled
-    // and the agent is paused before assignment, so the journey starts no work.
+    // and the task is already done, so the journey starts no work.
+    // RK9 Custom (52b995085, RK9-705): the fork refuses a paused assignee, so assign first and pause after.
     const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
       name: "Receipt implementation", role: "engineer", adapterType: "process",
       adapterConfig: { command: "/usr/bin/false" },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
     } }));
-    await json(await request.post(`/api/agents/${agent.id}/pause`));
     const task = await json(await request.post(`/api/companies/${company.id}/issues`, { data: {
       title: "Receipt corrected and reviewed", status: "done", assigneeAgentId: agent.id,
       description: "Browser fixture: the saved receipt total is 6 USD. No provider or agent execution is used in this test.",
     } }));
+    await json(await request.post(`/api/agents/${agent.id}/pause`));
     const initialAgent = await json(await request.get(`/api/agents/${agent.id}`));
     expect(initialAgent).toMatchObject({ id: agent.id, status: "paused", pauseReason: "manual" });
     const states: Array<{ requested: string; observed: string; warningVisible: boolean }> = [];

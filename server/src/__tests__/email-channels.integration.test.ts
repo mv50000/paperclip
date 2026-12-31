@@ -1559,6 +1559,9 @@ describe("AgentMail durable email pipeline", () => {
 
   it("places inbound low-trust tasks inside their configured project and rejects unscoped setup", async () => {
     const f = await fixture();
+    // RK9 Custom (RK9-313, RK9-705): a fork agent needs an explicit tasks:assign grant.
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId, permissionKey: "tasks:assign", scope: null, grantedByUserId: null });
     await db
       .update(agents)
       .set({ permissions: { trustPreset: "low_trust_review" } })

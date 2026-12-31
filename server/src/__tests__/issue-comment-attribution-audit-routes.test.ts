@@ -13,6 +13,7 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  principalPermissionGrants,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -68,6 +69,7 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(companyMemberships);
+    await db.delete(principalPermissionGrants);
     await db.delete(agents);
     await db.delete(companies);
     await db.delete(authUsers);
@@ -165,6 +167,9 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
 
   it("records the human recipient for REST task and child creation", async () => {
     const fixture = await seed();
+    // RK9 Custom (RK9-313, RK9-705): a fork agent needs an explicit tasks:assign grant.
+    await db.insert(companyMemberships).values({ companyId: fixture.company.id, principalType: "agent", principalId: fixture.actorAgent.id, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values({ companyId: fixture.company.id, principalType: "agent", principalId: fixture.actorAgent.id, permissionKey: "tasks:assign", scope: null, grantedByUserId: null });
     const app = await createApp(db, agentActor(fixture));
     for (const [path, action] of [
       [`/api/companies/${fixture.company.id}/issues`, "issue.created"],

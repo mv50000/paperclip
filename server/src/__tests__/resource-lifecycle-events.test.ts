@@ -206,7 +206,7 @@ describePostgres("Resource lifecycle events", () => {
     try {
       await expect(createAgent()).rejects.toThrow();
       await expect(projectService(db).create(companyId, { name: "Rejected project" })).rejects.toThrow();
-      await expect(approvalService(db).approve(approval.id, "fixture-board")).rejects.toThrow("resource_lifecycle_events");
+      await expect(approvalService(db).approve(approval.id, "fixture-board")).rejects.toMatchObject({ cause: { message: expect.stringContaining("resource_lifecycle_events") } }); // RK9 Custom (RK9-705): the 0347 trigger writes the event
       expect(await approvalService(db).getById(approval.id)).toMatchObject({ status: "pending" });
       expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toEqual([expect.objectContaining({ id: pending.id, status: "pending_approval" })]);
       expect(await db.select().from(projects).where(eq(projects.companyId, companyId))).toEqual([]);

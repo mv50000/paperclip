@@ -351,7 +351,8 @@ describe("agent permission routes", () => {
     mockGetTelemetryClient.mockReset();
     mockSyncInstructionsBundleConfigFromFilePath.mockReset();
     mockInstanceSettingsService.get.mockReset().mockResolvedValue({ defaultEnvironmentId: null, experimental: {}, general: {} });
-    mockInstanceSettingsService.getExperimental.mockReset().mockResolvedValue({});
+    // RK9 Custom (RK9-705): these upstream cases create Runner agents, which the fork gates with this flag.
+    mockInstanceSettingsService.getExperimental.mockReset().mockResolvedValue({ enableNativeRunner: true });
     mockInstanceSettingsService.getGeneral.mockReset();
     mockEnvironmentService.listBoundCompanyIds.mockReset().mockResolvedValue([]);
     mockRunSshCommand.mockReset().mockResolvedValue({ stdout: "Linux\nx86_64\n", stderr: "", code: 0 });

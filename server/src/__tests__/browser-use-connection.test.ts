@@ -1523,7 +1523,8 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         if (legacy) await db.update(browserUseRuns).set({ result: null }).where(eq(browserUseRuns.id, run.id));
         const scopeId = scopeType === "company" ? f.company.id : scopeType === "agent" ? f.agent.id : project.id;
         const policy = await budgetService(db).upsertPolicy(f.company.id,
-          { scopeType, scopeId, amount: 100, hardStopEnabled: true }, actor.actorId);
+          // RK9 Custom (RK9-701): the fork default is "allow", so ask for the upstream rule.
+          { scopeType, scopeId, amount: 100, hardStopEnabled: true, unpricedUsagePolicy: "block" }, actor.actorId);
         const [row] = await db.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.policyId));
         expect(await computeObservedSpend(db, row)).toMatchObject({ ledgerCents: "0.0000000", effectiveHeldCents: "0.0000000", unknownBrowserRunCount: 1 });
         expect((await computeObservedSpend(db, { ...row, scopeType: "project", scopeId: otherProject.id })).unknownBrowserRunCount).toBe(0);
@@ -1554,7 +1555,7 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
           ...(item.uncapped === undefined ? {} : { uncapped: item.uncapped }),
           ...(item.dispatched ? { dispatchCommittedAt: new Date().toISOString() } : {}) } } });
       const policy = await budgetService(db).upsertPolicy(f.company.id,
-        { scopeType: "company", scopeId: f.company.id, amount: 100, hardStopEnabled: true }, actor.actorId);
+        { scopeType: "company", scopeId: f.company.id, amount: 100, hardStopEnabled: true, unpricedUsagePolicy: "block" }, actor.actorId);
       const [row] = await db.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.policyId));
       expect(await computeObservedSpend(db, row)).toMatchObject({ ledgerCents: "0.0000000", effectiveHeldCents: "0.0000000", unknownBrowserRunCount: item.expected });
       const block = await budgetService(db).getInvocationBlock(f.company.id, f.agent.id);
@@ -1566,7 +1567,7 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
       const uncertain = randomUUID();
       await expect(f.service.execute(f.binding, f.grant, uncertain, "browser_start", { task: "Uncapped" })).rejects.toThrow("could not be confirmed");
       const policy = await budgetService(db).upsertPolicy(f.company.id,
-        { scopeType: "company", scopeId: f.company.id, amount: 100, hardStopEnabled: true }, actor.actorId);
+        { scopeType: "company", scopeId: f.company.id, amount: 100, hardStopEnabled: true, unpricedUsagePolicy: "block" }, actor.actorId);
       const [row] = await db.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.policyId));
       expect(await computeObservedSpend(db, row)).toMatchObject({ ledgerCents: "0.0000000", effectiveHeldCents: "0.0000000", unknownBrowserRunCount: 1 });
       f.request.mockClear();
