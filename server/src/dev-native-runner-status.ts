@@ -6,7 +6,6 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { resolveMigrationConnection } from "@paperclipai/db/migration-runtime";
-import { localPaperclipRunnerSupported } from "./lib/agent-runner-platform.js";
 
 import { instanceSettingsService } from "./services/instance-settings.js";
 
@@ -49,8 +48,11 @@ async function main(): Promise<void> {
 
     console.log(
       JSON.stringify({
-        nativeRunnerRequired: localPaperclipRunnerSupported()
-          || experimental.enableNativeRunner === true
+        // --- RK9 Custom (RK9-705) ---
+        // Upstream v2026.1106.0 also requires the binary on every platform that supports the Runner. Production
+        // starts with `pnpm dev:once` and has no cargo, so that rule makes the service exit on each start.
+        // The fork builds the binary only when a flag or a stored native run needs it.
+        nativeRunnerRequired: experimental.enableNativeRunner === true
           || experimental.enableOpenAiDot === true
           || persistedNativeRun,
         rolloutEnabled: experimental.enableNativeRunner === true,

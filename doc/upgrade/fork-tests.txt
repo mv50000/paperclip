@@ -128,3 +128,6 @@ server/src/services/native-runtime/runtime-mode.test.ts
 server/src/__tests__/adapter-routes.test.ts
 server/src/services/run-cost-accounting.test.ts
 server/src/__tests__/skill-source-sync-gate-rk9.test.ts
+# RK9-705: dev:once ei vaadi cargoa, kun Runner on pois; työtilojen siivouksen oletukset pysyvät ennallaan.
+server/src/__tests__/dev-native-runner-status-rk9.test.ts
+server/src/__tests__/workspace-reaper-cooldown-config.test.ts

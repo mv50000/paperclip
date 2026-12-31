@@ -2579,7 +2579,7 @@ Environment overrides:
 - `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS=<days>` sets how long the
   terminal-workspace reaper waits after an issue tree becomes terminal before it
   archives the execution workspace and deletes the worktree. A person can reopen
-  the work inside this window. The default is `1`. A value of `0` disables the
+  the work inside this window. The fork default is `7` (upstream: `1`). A value of `0` disables the
   cooldown and restores immediate reaping. A negative or non-numeric value falls
   back to the default.
 - `PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS=<hours>` sets how long the reaper
@@ -2587,8 +2587,8 @@ Environment overrides:
   from the workspace (see "Terminal workspace compaction" below). The default is
   `1`. A value of `0` compacts on the next sweep. A negative, empty, or
   non-numeric value falls back to the default.
-- `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED=false` turns compaction off. Any other
-  value keeps it on.
+- `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED=true` turns compaction on. In the fork it
+  is off by default, and any other value keeps it off (upstream: on by default).
 - `PAPERCLIP_SKILL_VERSION_RETENTION_KEEP=<count>` sets how many of the newest
   materialized versions of each skill stay on disk (see "Skill Version Snapshot
   Retention" above). The default is `0`. A negative, empty, or non-numeric value
@@ -3037,6 +3037,7 @@ output, not work. Compaction removes those files and keeps everything else, so a
 finished task does not hold gigabytes while it waits for the reaper (or forever,
 when it has no merged pull request or has leftover files).
 
+In the fork, compaction runs only with `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED=true`.
 The reaper compacts a workspace once per terminal cycle, after
 `PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS`. Server startup waits for the
 reaper's first sweep, so that sweep never compacts; later sweeps do. A workspace
