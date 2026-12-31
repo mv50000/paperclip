@@ -280,7 +280,8 @@ describeEmbeddedPostgres("merged Muse migration histories", () => {
       const common = await Promise.all(journal.entries.filter(entry => entry.idx <= 343).map(async entry => ({
         entry, file: `${entry.tag}.sql`, when: entry.when, hash: await migrationHash(`${entry.tag}.sql`),
       })));
-      const prefixIdentity = common.map(({ entry, hash }) => [entry.idx, entry.version, entry.when, entry.tag, entry.breakpoints, hash]);
+      // RK9 Custom (RK9-705): the hash pins the upstream chain. The fork owns slot 0126, so leave it out here only.
+      const prefixIdentity = common.filter(({ entry }) => entry.tag !== "0126_rk9_email_messages_rename").map(({ entry, hash }) => [entry.idx, entry.version, entry.when, entry.tag, entry.breakpoints, hash]);
       expect(createHash("sha256").update(JSON.stringify(prefixIdentity)).digest("hex")).toBe("18063d01d91c172c556ee0bc7e84eaa35dc7c4b00b07e817c471cdf392393454");
       for (const entry of [...mergedMasterTail, ...canonicalMasterTail]) {
         expect(await migrationHash(entry.file)).toBe(entry.hash);
