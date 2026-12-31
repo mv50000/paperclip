@@ -18,7 +18,7 @@ probed. One session goes to the MX with the lowest preference value: `EHLO`,
 
 | Outcome | Meaning | Draft |
 |---|---|---|
-| `mailbox_unknown` | 5.1.1, 5.1.10, or a 550 whose text names an unknown user | rejected, `recipient_mailbox_unknown` |
+| `mailbox_unknown` | a permanent refusal whose text names an unknown user (5.1.1 or 5.1.10, or a 550 with no specific code) | rejected, `recipient_mailbox_unknown` |
 | `accepted` | address accepted, random address refused (or not settled) | goes on |
 | `catch_all` | a random address in the same session was accepted too | goes on |
 | `policy_rejected` | 5.7.x, or any word about us or a block: IP, PTR, DNS, HELO, sender, callout, relay, TLS | goes on |
@@ -28,6 +28,10 @@ probed. One session goes to the MX with the lowest preference value: `EHLO`,
 
 - A contradictory reply never rejects: 5.1.1 with policy words is
   `policy_rejected`, 5.1.1 with "try again later" is `rejected_other`.
+- 5.1.1 alone never rejects, because the verdict is permanent and servers also
+  send that code for other reasons. The text must name a missing user.
+- A reply that names our own HELO name or `MAIL FROM` address is about us, so it
+  is `policy_rejected`. The `MAIL FROM` mailbox must exist and accept mail.
 - The word list for `policy_rejected` is broad on purpose. "PTR record for your
   IP address does not exist" must not reject a live mailbox for good. A false
   hit only lets a draft through.
@@ -64,6 +68,9 @@ lock, so concurrent requests cannot probe twice or pass the limit.
 Two known limits: an operator whose customers use vanity MX names
 (`mail.firma.fi`) counts as many groups, so only the daily limit covers it. And
 a batch probes in sequence inside one HTTP request, up to 30 s per probe.
+
+The limits belong to the probing IP, so all companies share them. One company's
+batch can defer another company's new prospects for up to 24 hours.
 
 ## Safety
 
@@ -112,7 +119,7 @@ is therefore the operator's decision. Then:
 
 1. Set the identity. Check the PTR, A and SPF records before the first probe.
    Start with `MAX_PER_DAY=15` and `MAX_PER_MX_PER_DAY=8`; at 10 sends a day
-   that does not starve drafting.
+   that covers new addresses unless many share one mail operator.
 2. After a week, count the outcomes:
    `SELECT outcome, count(*) FROM outreach_mailbox_probes GROUP BY 1;`
 3. Keep it on if `mailbox_unknown` finds real dead mailboxes. Turn it off if

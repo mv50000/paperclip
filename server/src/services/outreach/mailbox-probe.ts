@@ -125,7 +125,7 @@ export interface SmtpReply {
 }
 
 const UNKNOWN_USER_ENHANCED = new Set(["5.1.1", "5.1.10"]);
-/** Enhanced codes that say nothing by themselves, so the text decides. */
+/** Enhanced codes that say nothing by themselves. They count only with a plain 550. */
 const GENERIC_ENHANCED = new Set(["5.0.0", "5.1.0"]);
 const UNKNOWN_USER_TEXT =
   /user unknown|unknown user|recipient unknown|unknown recipient|no such (?:user|recipient|mailbox)|no mailbox here|(?:user|mailbox|recipient) ?not ?found|not a valid (?:user|mailbox|recipient)|(?:user|mailbox|recipient|account)\b[^.;]{0,80}(?:does not|doesn't) exist/i;
@@ -138,11 +138,15 @@ const ABOUT_US_TEXT = new RegExp(
   [
     "spam|block|black ?list|deny ?list|reputation|policy|denied|relay|\\bsender|\\brbl\\b|dnsbl|not allowed|authenticat|authori[sz]|too many|rate limit",
     "\\btls\\b|\\bbann?ed\\b|\\bhosts?\\b|\\bclient\\b|\\byour\\b|\\bip\\b|\\bptr\\b|\\br?dns\\b|reverse|lookup (?:fail|for)|\\b(?:helo|ehlo)\\b|\\bspf\\b|\\bdkim\\b|\\bdmarc\\b",
-    "mail ?from|return[- ]?path|envelope|call ?(?:back|out)|verif|connect|\\d{1,3}(?:\\.\\d{1,3}){3}",
+    "mail ?from|\\bfrom\\b|\\bsending\\b|originat|\\bmx\\b|return[- ]?path|envelope|call ?(?:back|out)|verif|connect|\\d{1,3}(?:\\.\\d{1,3}){3}",
   ].join("|"),
   "i",
 );
-const TEMPORARY_TEXT = /try again|temporar|gr[ae]y ?list/i;
+/** Another reason than a missing mailbox, or a hint that a retry could work. */
+const OTHER_REASON_TEXT =
+  /try again|retry|later|temporar|gr[ae]y ?list|unavailable|\bfull\b|quota|country|harvest|unsolicited|disabled|suspended/i;
+/** A 5.7.x code anywhere in the reply, also in brackets or at the end of a line. */
+const POLICY_CODE = /\b5\.7\.\d{1,3}\b/;
 
 function enhancedCodes(text: string): string[] {
   return text.split("\n").flatMap((line) => line.match(/^\s*#?([245]\.\d{1,3}\.\d{1,3})\b/)?.[1] ?? []);
@@ -152,25 +156,29 @@ function enhancedCodes(text: string): string[] {
 export function classifyRefusal(
   reply: SmtpReply,
   atRcpt: boolean,
+  /** Our own HELO name and sender. A reply that names one is about us, not about the recipient. */
+  own: readonly string[] = [],
 ): { outcome: "mailbox_unknown" | "policy_rejected" | "rejected_other" | "transient"; enhancedCode: string | null } {
   const enhanced = enhancedCodes(reply.text.slice(0, MAX_REPLY_CHARS));
   const enhancedCode = enhanced.find((code) => code.startsWith("5.7.")) ?? enhanced[0] ?? null;
   if (reply.code < 500 || reply.code > 599) return { outcome: "transient", enhancedCode };
-  if (enhancedCode?.startsWith("5.7.")) return { outcome: "policy_rejected", enhancedCode };
+  const lower = reply.text.toLowerCase();
+  if (POLICY_CODE.test(reply.text) || own.some((name) => lower.includes(name.toLowerCase()))) {
+    return { outcome: "policy_rejected", enhancedCode };
+  }
   if (reply.text.length > MAX_CLASSIFIED_CHARS) return { outcome: "rejected_other", enhancedCode };
 
   // The server echoes the address; `info@blocked-oy.fi` must not read as a policy text.
   const text = reply.text.replace(/<[^<>]*>/g, " ").replace(/[^\s@]+@[^\s@]+/g, " ").replace(/\s+/g, " ");
   if (ABOUT_US_TEXT.test(text)) return { outcome: "policy_rejected", enhancedCode };
-  if (!atRcpt || TEMPORARY_TEXT.test(text) || enhanced.some((code) => code !== enhancedCode)) {
+  if (!atRcpt || OTHER_REASON_TEXT.test(text) || enhanced.some((code) => code !== enhancedCode)) {
     return { outcome: "rejected_other", enhancedCode };
   }
-  if (enhancedCode && UNKNOWN_USER_ENHANCED.has(enhancedCode)) return { outcome: "mailbox_unknown", enhancedCode };
-  const textDecides = enhancedCode === null || GENERIC_ENHANCED.has(enhancedCode);
-  return {
-    outcome: reply.code === 550 && textDecides && UNKNOWN_USER_TEXT.test(text) ? "mailbox_unknown" : "rejected_other",
-    enhancedCode,
-  };
+  // The text must name a missing user. Servers also send 5.1.1 for other reasons, and the verdict is permanent.
+  const codeAllows =
+    (enhancedCode !== null && UNKNOWN_USER_ENHANCED.has(enhancedCode)) ||
+    (reply.code === 550 && (enhancedCode === null || GENERIC_ENHANCED.has(enhancedCode)));
+  return { outcome: codeAllows && UNKNOWN_USER_TEXT.test(text) ? "mailbox_unknown" : "rejected_other", enhancedCode };
 }
 
 // --- SMTP session -----------------------------------------------------------
@@ -263,7 +271,7 @@ export async function probeSmtp(opts: SmtpProbeOptions): Promise<MailboxProbeRes
   };
   const accepted = (reply: SmtpReply) => reply.code === 250 || reply.code === 251;
   const refused = (reply: SmtpReply): MailboxProbeResult => ({
-    ...classifyRefusal(reply, stage === "rcpt"),
+    ...classifyRefusal(reply, stage === "rcpt", [opts.heloName, opts.mailFrom]),
     stage,
     smtpCode: reply.code,
   });

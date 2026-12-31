@@ -18,7 +18,7 @@ describe("classifyRefusal", () => {
     [550, "5.1.1 <info@firma.fi>: Recipient address rejected: User unknown in virtual mailbox table"],
     [550, "5.1.1 The email account that you tried to reach does not exist. Please try\n5.1.1 double-checking the recipient's email address"],
     [550, "5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup"],
-    [554, "5.1.1 mailbox gone"],
+    [554, "5.1.1 No such mailbox"],
     [550, "No Such User Here"],
     [550, "info@firma.fi is not a valid user"],
     [550, "#5.1.0 unknown user"],
@@ -48,6 +48,11 @@ describe("classifyRefusal", () => {
     [550, "user unknown or not authorized to send from your IP"],
     [550, "5.1.1 Recipient rejected: your host is banned"],
     [550, "No such user (192.0.2.1)"],
+    // A 5.7.x code that is not at the start of a line.
+    [550, "No such user (code 5.7.1)"],
+    [550, "[5.7.1] No such user"],
+    [550, "Sending user does not exist"],
+    [550, "Mail from an account that does not exist"],
   ])("%i %s is policy_rejected", (code, text) => expect(at(code, text)).toBe("policy_rejected"));
 
   it.each([
@@ -58,6 +63,14 @@ describe("classifyRefusal", () => {
     [550, "5.1.1 User unknown, try again later"],
     [550, `5.1.1 user unknown ${"x".repeat(3000)}`],
     [550, "5.1.1 user unknown\n5.2.1 disabled"],
+    // 5.1.1 alone is not enough: the text must name a missing user and no other reason.
+    [554, "5.1.1 mailbox gone"],
+    [550, "5.1.1 Service unavailable"],
+    [550, "5.1.1 Mailbox full"],
+    [550, "5.1.1 Mailbox unavailable, retry later"],
+    [550, "5.1.1 Directory harvest attack detected"],
+    [550, "5.1.1 Unsolicited mail refused"],
+    [550, "5.1.1 User unknown or over quota"],
     [550, ""],
   ])("%i %s is rejected_other", (code, text) => expect(at(code, text)).toBe("rejected_other"));
 
@@ -67,6 +80,12 @@ describe("classifyRefusal", () => {
     [421, "too many connections"],
     [252, "cannot verify"],
   ])("%i %s is transient", (code, text) => expect(at(code, text)).toBe("transient"));
+
+  it.each(["probe@example.fi", "probe.example.fi"])("reads a reply that names our own %s as policy", (own) => {
+    const reply = { code: 550, text: `5.1.1 <${own}>: User unknown` };
+    expect(classifyRefusal(reply, true, ["Probe.example.fi", "probe@example.fi"]).outcome).toBe("policy_rejected");
+    expect(classifyRefusal(reply, true).outcome).toBe("mailbox_unknown");
+  });
 
   it("never yields mailbox_unknown before RCPT", () => {
     expect(classifyRefusal({ code: 550, text: "5.1.1 User unknown" }, false).outcome).toBe("rejected_other");
