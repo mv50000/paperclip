@@ -113,6 +113,11 @@ check_ci_runners() {
     grep -qE '^[[:space:]]*(-[[:space:]]*)?pull_request[[:space:]]*:?[[:space:]]*$|on:.*pull_request' "$f" && is_pr=1
     while IFS= read -r line; do
       local trimmed="${line#"${line%%[![:space:]]*}"}"
+      # Runner-binäärien alustamatriisi (upstream 1106) valitsee koneen kohdealustan mukaan (macOS, ARM).
+      # Ajo on portitettu upstreamin repoon tai workflow_dispatchiin, joten vipu ei koske sitä.
+      if [[ "$trimmed" == 'runs-on: ${{ matrix.host }}' && "$name" =~ /release-(verify|smoke)\.yml$ ]]; then
+        continue
+      fi
       if [[ "$line" != *vars.CI_RUNNER* ]]; then
         errors+=("$name: $trimmed")
       elif [[ "$trimmed" == runs-on:* && "$line" != *"fromJSON("* ]]; then

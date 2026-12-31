@@ -30,10 +30,12 @@ function sentenceCaseStatus(status: string): string {
 export function StatusBadge({
   status,
   label,
+  className,
   adapterType,
 }: {
   status: string;
   label?: string;
+  className?: string;
   // --- RK9 Custom: human-proxy agents ---
   adapterType?: string | null;
 }) {
@@ -47,6 +49,7 @@ export function StatusBadge({
         className={cn(
           "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0",
           statusBadge.human_proxy,
+          className,
         )}
       >
         Human proxy
@@ -57,7 +60,8 @@ export function StatusBadge({
     <span
       className={cn(
         "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0",
-        statusBadge[status] ?? statusBadgeDefault
+        statusBadge[status] ?? statusBadgeDefault,
+        className
       )}
     >
       {label ?? status.replace(/[_-]/g, " ")}
