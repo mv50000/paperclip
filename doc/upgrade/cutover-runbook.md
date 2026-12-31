@@ -175,8 +175,12 @@ sudo systemctl restart paperclip.service
    - Kirjaa ajot, jotka odottavat kulukirjausta: `dbpsql -Atc "select status, count(*), min(coalesce(finished_at, created_at)) from heartbeat_runs where cost_accounting_pending and status in ('succeeded','failed','timed_out','cancelled','interrupted') group by 1"`.
    - Fork ei pysäytä agenttia eikä yritystä pending-ajon takia. Fork kirjaa kuittia vaille jääneen ajon viimeisellä tunnetulla käytöllä 15 min kuluttua ajon päättymisestä (`rk9SettledWithoutReceipt: true`). Kirjauksen tekee ajastettu kulukirjaus (`HEARTBEAT_SCHEDULER_INTERVAL_MS`, oletus 30 s), joten operaattorin ei tarvitse tehdä mitään.
    - Jos sama kysely näyttää 30 min kuluttua ajon, joka päättyi yli 15 min sitten, kirjaa se käsin: `api -X POST "$API/api/companies/<companyId>/costs/retry-accounting" -H 'Content-Type: application/json' -d '{"runId":"<runId>"}'`. Vastaus `{"accounted":true}` tarkoittaa, että ajo on kirjattu. Jos vastaus on `false` tai virhe, kirjaa runId Porraslokiin ja selvitä `accounting_last_error`-sarake.
+7. **Runner ja siivous (porras 1106 alkaen, [RK9-705](/RK9/issues/RK9-705)):**
+   - `dbpsql -Atc "select experimental->>'enableNativeRunner' from instance_settings"` palauttaa `false`. Tarkista tämä jo ennen restarttia: puuttuva avain tarkoittaa arvoa `true`.
+   - `paperclip-start.sh` asettaa `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS=7` ja `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED=false` ennen restarttia.
+   - `PAPERCLIP_SKILL_SOURCE_SYNC_ENABLED` jää asettamatta.
 
-**Go**, kun kaikki kuusi täyttyvät.
+**Go**, kun kaikki seitsemän täyttyvät.
 **No-go**: mikä tahansa epäonnistuu. Älä jatka outreachia. Rollback on vielä sallittu: siirry osioon "Rollback".
 
 ## Vaihe 6 — Jatko ja 24 h seuranta

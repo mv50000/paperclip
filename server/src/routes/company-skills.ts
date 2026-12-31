@@ -1,5 +1,6 @@
 import { projectSkillSetupIdentity } from "../services/project-skill-source-bindings.js";
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from "../services/skill-source-sync.js";
+import { assertSkillSourceAutoSyncEnabled } from "../services/skill-source-sync-gate-rk9.js";
 import { skillAccessRequestContext, skillAccessService } from "../services/skill-access.js";
 import { skillSourceService, type SkillSourceContext } from "../services/skill-sources.js";
 import { skillSourceGitHubReader } from "../services/skill-source-github-access.js";
@@ -353,6 +354,7 @@ export function companySkillRoutes(db: Db) {
   });
   router.post("/companies/:companyId/skill-sources/adopt-project", validate(projectSkillSourceAdoptSchema), async (req, res) => {
     const companyId = String(req.params.companyId);
+    assertSkillSourceAutoSyncEnabled(); // RK9 Custom (RK9-705)
     const result = await sourceOperation(req, companyId, context => adoptProjectSkillRepository(db, companyId, req.body.workspaceId, context.authorize));
     publishActivity(result.publication);
     res.status(202).json({ bindingId: result.bindingId });

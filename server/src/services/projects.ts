@@ -1,7 +1,8 @@
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
+import { detachProjectSkillSource } from "./project-skill-source-bindings.js";
+import { bindProjectSkillSource } from "./skill-source-sync-gate-rk9.js"; // RK9 Custom (RK9-705)
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1185,7 +1186,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           })
           .returning()
           .then((rows) => rows[0] ?? null);
-        if (row) await enqueueProjectSkillSource(tx as unknown as Db, row);
+        if (row) await bindProjectSkillSource(tx as unknown as Db, row);
         return row;
       });
 
@@ -1295,7 +1296,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
         if (row.repoUrl !== existing.repoUrl || row.defaultRef !== existing.defaultRef || row.repoRef !== existing.repoRef) {
-          await enqueueProjectSkillSource(tx as unknown as Db, row);
+          await bindProjectSkillSource(tx as unknown as Db, row);
         }
 
         if (row.isPrimary) return row;

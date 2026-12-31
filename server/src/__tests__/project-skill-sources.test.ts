@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { and, eq, sql } from 'drizzle-orm';
 import { activityLog, agents, authUsers, companies, companyMemberships, companySkillSources, companySkillImportBudgets, companySkills, createDb, projects,
   projectWorkspaces, projectSkillSources, projectAccessMembers } from '@paperclipai/db';
@@ -28,6 +28,8 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
   let db: ReturnType<typeof createDb>;
   let home: string;
   const oldHome = process.env.PAPERCLIP_HOME;
+  // RK9 Custom (RK9-705): the fork keeps automatic skill import off; these cases test it switched on.
+  beforeEach(() => { vi.stubEnv('PAPERCLIP_SKILL_SOURCE_SYNC_ENABLED', 'true'); });
   const companyId = randomUUID();
   const md = (name: string) => `---\nname: ${name}\ndescription: Test workflow\n---\nFollow the workflow.\n`;
   let files: Record<string, string> = {};

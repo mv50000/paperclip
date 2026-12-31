@@ -782,6 +782,79 @@ Käytösmuutos: `pending_approval`-, `terminated`- tai `rejected`-tilassa olevaa
 - Idle sleep -turvatilan lukema ja pluginien drain ovat uusia. Fork ei käytä host-sleepiä.
 - Upstreamin `skills/paperclip` otettiin käyttöön (operaattorin päätös 3.11.2026). @-maininta ei herätä agenttia, `/interactions`-reitit ja `questionSet` ovat dokumentoidut. RK9-433-, RK9-125- ja RK9-315-lohkot säilyvät.
 
+## Porras v2026.1106.0 (RK9-705)
+
+### Runner-oletus kulkee taas `enableNativeRunner`-portin kautta
+
+Upstream 1106 tekee kaksi muutosta:
+- uusi Claude-, Codex-, OpenCode- tai Pi-agentti saa oletuksena adapterin `paperclip_runner`
+- `resolveNativeRunnerMode` ei enää kysy `enableNativeRunner`ia näiltä tarjoajilta eikä Copilotilta
+
+Ilman forkin muutosta arvo `false` ei siis estäisi Runneria. Fork palauttaa 1023:n säännön (ydin, plugin-first-raja 1: ytimen toiminnon keskeytys):
+- `native-runtime/runtime-mode.ts` hylkää jokaisen tarjoajan paitsi Dotin koodilla `paperclip_runner_rollout_disabled`. Dotilla on oma kytkin `enableOpenAiDot` (oletus `false`).
+- `agent-runner-selection.ts` valitsee uudelle agentille vanhan adapterin ja hylkää pyynnön `runner: "paperclip"`.
+- `routes/agents.ts` ja `company-portability.ts` hylkäävät `paperclip_runner`-adapterin luonnissa ja tuonnissa.
+- `routes/adapters.ts` piilottaa Runnerin listalta. Jos asetuksen luku epäonnistuu, Runner on pois.
+
+Raja: jos `enableNativeRunner`-avain puuttuu instanssiasetuksista, arvo on yhä upstreamin `true` (`instance-settings.ts`). Tuotannossa avain on kirjattu arvoon `false` 11.11.2026. Tarkista se ennen cutoveria:
+`dbpsql -Atc "select experimental->>'enableNativeRunner' from instance_settings"` palauttaa `false`.
+
+### Taitolähteiden automaattihaku on pois päältä
+
+Upstream 1106 lukee GitHubia itsestään (`skill-source-sync.ts`). Se tuo taidot jokaisesta projektiin liitetystä reposta ja päivittää asennetut lähteet ajastetusti.
+Taito on tekstiä, jota agentti noudattaa. Repon muutos päätyisi siis agenteille ilman ihmisen päätöstä.
+Fork pitää haun pois (`skill-source-sync-gate-rk9.ts`; ydin, plugin-first-rajat 1 ja 4):
+- palvelin käynnistää työn vain, kun `PAPERCLIP_SKILL_SOURCE_SYNC_ENABLED=true`
+- projektin repo ei mene tuontijonoon, ja repon vaihto poistaa vanhan sidonnan käytöstä
+- `POST /skill-sources/adopt-project` palauttaa 409 ja koodin `skill_source_sync_disabled`
+
+Käsin tehty tuonti ja päivitys toimivat ennallaan. Lukitsee: `skill-source-sync-gate-rk9.test.ts`.
+
+### Muut uudet lähtevät kutsut
+
+| Kutsu | Tila forkissa |
+|---|---|
+| Upstreamin telemetria | ei uusia tapahtumia. `PAPERCLIP_TELEMETRY_DISABLED` ja `DO_NOT_TRACK` toimivat ennallaan. |
+| Yrityskohtainen agenttien OTLP-seuranta (esim. Braintrust) | pois, kunnes board tallentaa kohteen |
+| Sentry | pois ilman DSN:ää |
+| Uudet liittimet (Braintrust, Ditto, Unikraft, Speko) | vain määritelmiä; yhteys vaatii boardin tunnukset |
+| OpenRouterin attribuutio-otsakkeet | vain, kun agentin `ANTHROPIC_BASE_URL` osoittaa OpenRouteriin |
+| Pilvi-instanssin portfoliokutsu (`cloud-tenant-authority.ts`) | vain pilvivuokralaisella, ei omalla palvelimella |
+| CI-profiili Honeycombiin | workflow poistettu forkista |
+| Announcement feed | ei muutosta: `PAPERCLIP_ANNOUNCEMENTS_ENABLED=false` |
+
+Uudet `experimental`-avaimet `enableGrokBot`, `enableMuse`, `enablePaperclipNotebook` ja `enableArtifactsV1` ovat oletuksena `false`.
+
+### Levyn siivous on oletuksena päällä
+
+| Env | Upstream-oletus | Suositus cutoveriin | Miksi |
+|---|---|---|---|
+| `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS` | `1` (ennen `7`) | `7` | valmiin tehtävän työtila poistuisi vuorokaudessa |
+| `PAPERCLIP_WORKSPACE_COMPACTION_ENABLED` | päällä, 1 h valmistumisesta | `false` | poistaa työtilasta riippuvuudet ja build-tulokset; ota käyttöön erikseen, kun käytös on nähty |
+| `PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED` | päällä | ei muutosta | poistaa vain levyvälimuistin, kanta säilyttää versiot |
+| `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED` | päällä, 7 vrk | ei muutosta | koskee vain Runnerin varmuuskopioita |
+
+Git-välimuistin vanhennus ja git-palautuspisteet ovat oletuksena pois.
+
+### Muut käytösmuutokset
+
+- Migraatio `0359` antaa jokaiselle aktiiviselle ihmisjäsenelle oikeuden `commentary:view`. Agentit eivät saa sitä. Fork antaa uudelle agentille yhä nolla oletusgranttia.
+- Migraatio `0343` täyttää `agents.created_by_user_id`:n toimintalokista.
+- Migraatio `0358` lisää laukaisimen, joka kasvattaa tehtävän `status_version`ia, kun vastuullinen vaihtuu.
+- Upstream poisti pipelines-ominaisuuden (reitit, oikeus `pipelines:write` ja asetus `enablePipelines`). Vanha asetusavain ohitetaan luettaessa.
+- Clauden oletusmalli on `claude-opus-5-5`. Se vaatii CLI:n 2.1.280.
+- Budjettipysäytys kirjataan pyynnössä ja toimitetaan heti sen jälkeen omana työnä (`registerBudgetEnforcementWork`).
+
+### Migraatiokoe
+
+Tuoretta tuotantokopiota ei voitu lukea ilman uusia oikeuksia (`/var/backups/paperclip`, 31.12.2026). Koe ajettiin siksi testikannassa (portti 5433) ilman palvelinta:
+- Vanhan masterin 351 migraatiota, synteettinen data (20 000 tehtävää, 80 000 kommenttia, 51 200 ajoa, 25 600 kuluriviä, 192 064 lokiriviä) ja sitten uuden puun migraatiot.
+- 41 odottavaa migraatiota (0334–0374), 0,5 s. Yhtään fork-migraatiota ei odottanut. Rivimäärät ja kulusumma säilyivät.
+- Skeema on sama kuin tyhjästä kannasta luotu (`pg_dump -s`, ei eroja).
+- Testikannat poistettiin.
+
+Puute: oikealla datalla kestoa ja lukkoja ei ole mitattu. Aja ennen cutoveria `db:migration-dry-run` tuoreella dumpilla.
+
 ## Preflight — tarkistuslista RK9-307:lle
 
 Tämä tiketti ei muokkaa preflightia. Kanoninen lähde on

@@ -126,3 +126,4 @@ server/src/services/agent-runner-selection.test.ts
 server/src/services/native-runtime/runtime-mode.test.ts
 server/src/__tests__/adapter-routes.test.ts
 server/src/services/run-cost-accounting.test.ts
+server/src/__tests__/skill-source-sync-gate-rk9.test.ts

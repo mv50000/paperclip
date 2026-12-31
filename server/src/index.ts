@@ -2,6 +2,7 @@ import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
 import { skillSourceSyncService } from "./services/skill-source-sync.js";
+import { skillSourceAutoSyncEnabled } from "./services/skill-source-sync-gate-rk9.js";
 import {
   SKILL_VERSION_RETENTION_INTERVAL_MS,
   SKILL_VERSION_RETENTION_STARTUP_DELAY_MS,
@@ -1459,7 +1460,8 @@ async function startServerWithDatabaseTeardown(
   });
   const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting);
   server.on("close", accountingWorker.stop);
-  skillSourceSync.start(deliveryWork);
+  // RK9 Custom (RK9-705): automatic GitHub skill import and refresh is opt-in in the fork.
+  if (skillSourceAutoSyncEnabled()) skillSourceSync.start(deliveryWork);
   const caseHandoffDeliveries = caseHandoffDeliveryService(db as any, { heartbeat: environmentLeaseCleanupHeartbeat });
   deliveryWork.register(DELIVERY_QUEUES.caseHandoffs, {
     retryMs: 5_000,
