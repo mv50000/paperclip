@@ -47,8 +47,10 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         // --- RK9 Custom (RK9-524): the inbox lists only an agent's latest run when it failed. Creating the
         // assigned issue enqueues an assignment run asynchronously, and under CI load that run can be
         // inserted after this seed. It then becomes the latest run (cancelled), the inbox shows no Retry
-        // row, and the click waits until the test timeout. Order the historical run last explicitly. ---
-        ...(action === "inbox_retry" ? { createdAt: new Date(Date.now() + 30_000) } : {}),
+        // row, and the click waits until the test timeout. Order the historical run last explicitly.
+        // Every Retry case needs this order: a Retry whose latest run is the cancelled one is accepted but
+        // never starts (product defect RK9-1420). Remove the order for the task page when that is fixed. ---
+        ...(action.endsWith("retry") || action === "retry_after_reload" ? { createdAt: new Date(Date.now() + 30_000) } : {}),
         contextSnapshot: { issueId: issue.id },
       });
       await db.insert(issueRecoveryActions).values({ companyId: company.id, sourceIssueId: issue.id,

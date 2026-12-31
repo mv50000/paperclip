@@ -95,7 +95,8 @@ describe("native Stop accounting after the last usage receipt", () => {
         expect((await readRun()).costAccountingPending).toBe(true);
         expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId))).toHaveLength(0);
         // RK9 Custom (RK9-701): upstream never schedules this debt; the fork settles it after the grace period.
-        expect(coordinator.nextWakeAt()).toBeGreaterThan(Date.now() + RK9_RECEIPTLESS_SETTLE_AFTER_MS / 2);
+        // Poll: the coordinator has no deadline while a reconcile pass is still in flight.
+        await expect.poll(() => coordinator.nextWakeAt() ?? 0).toBeGreaterThan(Date.now() + RK9_RECEIPTLESS_SETTLE_AFTER_MS / 2);
         await usage.capture({ complete: true, provider: "openai", model: "test-model", billingType: "metered_api",
           usageBasis: "per_run", usage: { inputTokens: 120, outputTokens: 10 }, costUsd: 0.25 });
       }

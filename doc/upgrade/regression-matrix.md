@@ -968,7 +968,7 @@ Lista on tarkistettavissa: `git merge-tree --write-tree --name-only a93e8e206 v2
 | `scripts/__tests__/{e2e-shard,release-verify-workflow,run-vitest-stable-shard}.test.mjs` | molemmat | upstreamin tapaukset; poistettujen workflowjen testit ohitetaan |
 | `server/src/__tests__/{chat-project-tools,companies-service,company-portability,dot-runner,heartbeat-process-recovery,http-log-redaction,issue-agent-mutation-ownership-routes,issue-closed-workspace-routes,routines-service,server-startup-feedback-export}.test.ts` | molemmat | upstreamin tapaukset + forkin portit ja grantit |
 | `server/src/services/heartbeat/{queue,scheduling}.test.ts`, `native-runtime/runner-api.integration.test.ts` | molemmat | avoimet forkin portit testiriippuvuuksina |
-| `tests/e2e/legacy-failure-continuation.spec.ts` | molemmat | upstreamin kulku + forkin fixture |
+| `tests/e2e/legacy-failure-continuation.spec.ts` | molemmat | upstreamin kulku + forkin fixture; Retry-tapauksissa historiallinen ajo on viimeisin, koska Retry jää muuten jumiin perutun ajon takia (RK9-1420) |
 
 Uudet upstream-workflowt, joita fork ei ota: `ci-profile.yml` (lähettää CI-tietoa Honeycombiin), `ci-routing.yml` ja `ci-work-benchmark.yml`. Niiden testit ohitetaan, kun tiedosto puuttuu.
 
