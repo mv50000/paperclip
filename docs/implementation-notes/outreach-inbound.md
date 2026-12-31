@@ -229,7 +229,9 @@ The rule now:
   company with the oldest route on our domain.
 - **No issue** (RK9-1391) opens in two cases only: the sender is a prospect and
   is on the suppression list, or the sender was on it before this mail and every
-  prospect that the lookup finds is on it. The server log has a line for each
+  prospect that the lookup finds is on it. An entry with the reason
+  `bounce_hard` does not count as on the list here (RK9-1399): the person has not
+  refused, and an answer to a colleague could still leave. The server log has a line for each
   skip. When every prospect found is on the list, the issue marks them `jo
   estolistalla`. The lookup does not find a sibling domain (`posti.yritys.fi`
   and `myynti.yritys.fi`), so the human must search for one.
@@ -373,7 +375,8 @@ sending domain and answered `unknown_route_key`. A company without a
   state is in the row's `headers` (`x-send-attempts`, `x-retry-at`). The delay is
   necessary: the daemon polls again at once after a non-empty queue. After a
   timeout Postfix can have the mail already, so the prospect can get it up to
-  three times.
+  three times. A fetched answer is reserved with the same `x-retry-at`, see
+  "RK9-1399 addendum" in [outreach-sender.md](outreach-sender.md).
 - **Approval.** The route's `approval_required` decides, as on other routes.
 - **Opt-out.** Both lists are checked when the answer is queued and again when
   the daemon fetches it: `email_suppression_list` of the company, and the global
@@ -401,9 +404,6 @@ Known limits:
   on the list. If that address is there only because it bounced, the server does
   not know about the refusal, and only the approver can stop the answer
   (RK9-1365).
-- An opt-out mail to `unsub@` without an aligned DKIM pass opens no review issue
-  when the sender is a prospect on the list, also when the address is there only
-  because it bounced. An answer to a colleague can then still leave.
 - A hard bounce of an answer marks the row and comments on the issue. It adds
   the address to no list and does not count toward the auto-pause.
 - An answer from a paused sender identity waits without a comment. The issue

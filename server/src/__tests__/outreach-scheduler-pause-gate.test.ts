@@ -22,7 +22,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { okResolver } from "./helpers/recipient-domain-resolver.js";
-import { queueDueMessages, listSendQueue } from "../services/outreach/scheduler.js";
+import { listSendQueue, markMessageFailed, queueDueMessages } from "../services/outreach/scheduler.js";
 import { pauseSender, resumeSender } from "../services/outreach/sender-pauses.js";
 import { pauseAllSendersForDnsblListing, runOutreachAutoPauseCheck } from "../services/outreach/auto-pause.js";
 import { getOutreachDnsblState } from "../services/outreach/dnsbl.js";
@@ -546,6 +546,40 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(headerLines).toContain(`List-Unsubscribe: <https://acme-oy.fi/u/${stored.unsubscribeToken}>`);
     expect(headerLines).toContain("List-Unsubscribe-Post: List-Unsubscribe=One-Click");
     expect(item.raw).not.toContain("mailto:");
+  });
+
+  // RK9-1399: the attempt is counted only when the daemon's report arrives.
+  it("a handed-out message is not in the next poll, and the handout is not a delivery error", async () => {
+    companyId = await seedCompany();
+    const seq = await seedSequence("lease@acme-oy.fi");
+    const prospect = await seedProspect("lease1@acme-oy.fi");
+    const { id } = await seedMessage(seq.id, prospect.id, "queued");
+    const poll = () => listSendQueue(db, { limit: 5, unsubscribeBaseUrl: "https://acme-oy.fi" });
+    const stored = async () => (await db.select().from(outreachMessages).where(eq(outreachMessages.id, id)))[0];
+
+    // Polls at the same time: one gets the message, with the stored Message-ID.
+    const items = (await Promise.all([poll(), poll(), poll()])).flat();
+    expect(items.map((item) => item.id)).toEqual([id]);
+    const first = await stored();
+    expect(items[0].raw).toContain(`Message-ID: ${first.messageId}`);
+    expect(first).toMatchObject({ status: "queued", attempts: 0 });
+    const minutes = (first.nextRetryAt!.getTime() - Date.now()) / 60_000;
+    expect(minutes).toBeGreaterThan(20); // 5 min per item of the batch
+    expect(minutes).toBeLessThanOrEqual(25);
+    expect(await poll()).toEqual([]);
+
+    // The lease ends without a report: the same mail again. `updatedAt` stays,
+    // because the auto-pause reads it as the time of the last failed attempt.
+    await db.update(outreachMessages).set({ nextRetryAt: new Date(Date.now() - 1000) }).where(eq(outreachMessages.id, id));
+    expect(await poll()).toHaveLength(1);
+    expect((await stored()).updatedAt).toEqual(first.updatedAt);
+    expect((await stored()).messageId).toBe(first.messageId);
+
+    // A report overrides the lease.
+    expect((await markMessageFailed(db, id, 421, "try later")).ok).toBe(true);
+    const retry = await stored();
+    expect(retry.attempts).toBe(1);
+    expect((retry.nextRetryAt!.getTime() - Date.now()) / 60_000).toBeLessThanOrEqual(5);
   });
 
   it("a paused identity with many queued messages does not starve another identity's newer message out of a small LIMIT", async () => {

@@ -25,6 +25,7 @@ import {
   MAX_SEND_ATTEMPTS,
   classifySmtpCode,
   effectiveDailyCap,
+  handoutLeaseMs,
   isWithinSendWindow,
   remainingDailyCapacity,
   retryDelayMs,
@@ -282,6 +283,9 @@ export interface SendQueueItem {
  * the send-time suppression/contactability re-check the spec requires
  * ("tarkistus lähetyshetkellä, ei vain importissa") — this is the last gate
  * before a message leaves the building.
+ *
+ * RK9-1399: not a plain read. Each returned item is reserved for
+ * `handoutLeaseMs`, so a later poll does not get it again before that.
  */
 export async function listSendQueue(
   db: Db,
@@ -297,13 +301,20 @@ export async function listSendQueue(
   // out of every poll.
   const pausedIdentities = [...new Set((await listActivePauses(db)).map((p) => p.senderIdentity))];
   const limit = Math.max(1, Math.min(50, opts.limit ?? 10));
+  const leaseUntil = new Date(now.getTime() + handoutLeaseMs(limit));
   // RK9-1396: answers to prospects first, because a person waits for them.
   const items: SendQueueItem[] = await listReplyQueue(db, {
     limit,
+    now,
+    leaseUntil,
     pausedIdentities,
     unsubscribeBaseUrl: opts.unsubscribeBaseUrl,
   });
   if (items.length >= limit) return items;
+  const isDue = and(
+    eq(outreachMessages.status, "queued"),
+    or(isNull(outreachMessages.nextRetryAt), lte(outreachMessages.nextRetryAt, now)),
+  );
   const rows = await db
     .select({
       message: outreachMessages,
@@ -316,8 +327,7 @@ export async function listSendQueue(
     .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
     .where(
       and(
-        eq(outreachMessages.status, "queued"),
-        or(isNull(outreachMessages.nextRetryAt), lte(outreachMessages.nextRetryAt, now)),
+        isDue,
         pausedIdentities.length > 0 ? notInArray(outreachSequences.senderIdentity, pausedIdentities) : undefined,
       ),
     )
@@ -370,14 +380,22 @@ export async function listSendQueue(
     }
 
     const domain = row.senderIdentity.split("@")[1] ?? row.senderIdentity;
-    const patch: Record<string, unknown> = {};
+    const patch: Partial<typeof outreachMessages.$inferInsert> = {};
     const unsubscribeToken = row.message.unsubscribeToken ?? generateUnsubscribeToken();
     if (!row.message.unsubscribeToken) patch.unsubscribeToken = unsubscribeToken;
     const messageId = row.message.messageId ?? generateMessageId(domain);
     if (!row.message.messageId) patch.messageId = messageId;
-    if (Object.keys(patch).length > 0) {
-      await db.update(outreachMessages).set({ ...patch, updatedAt: now }).where(eq(outreachMessages.id, row.message.id));
-    }
+    // The lease alone does not touch `updatedAt`: the auto-pause reads it as
+    // the time of the last failed attempt (`countDeliveryErrors`).
+    if (Object.keys(patch).length > 0) patch.updatedAt = now;
+    // RK9-1399: reserve the message before it leaves. `isDue` is checked again
+    // here, so that two polls at the same time cannot both take it.
+    const [reserved] = await db
+      .update(outreachMessages)
+      .set({ ...patch, nextRetryAt: leaseUntil })
+      .where(and(eq(outreachMessages.id, row.message.id), isDue))
+      .returning({ id: outreachMessages.id });
+    if (!reserved) continue;
 
     // RK9-198: opt-out link + privacy pointer in the body itself, per message.
     const body = appendComplianceFooter(row.message.bodyText, row.message.bodyHtml, {

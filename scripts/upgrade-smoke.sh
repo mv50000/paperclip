@@ -198,7 +198,8 @@ check_http() {
   # --- RK9 Custom (RK9-317): sender-avaimen positiivinen polku. 817/831 opetti, että pelkkä 401 ilman
   # avainta ei todista mitään: auth-middleware voi hylätä staattisen avaimen ennen fork-reittiä (#133).
   # limit=1: jonon luku voi tallentaa yhdelle jonossa olevalle viestille unsubscribe-tokenin ja
-  # Message-ID:n, jotka sender tallentaisi joka tapauksessa seuraavalla haullaan. Ei lähetä postia. ---
+  # Message-ID:n, jotka sender tallentaisi joka tapauksessa seuraavalla haullaan. Haku myös varaa viestin
+  # 5 minuutiksi, joten se lähtee sen verran myöhemmin (RK9-1399). Ei lähetä postia. ---
   if [[ -n "${OUTREACH_SENDER_API_KEY:-}" ]]; then
     expect "outreach-send-queue" "200" GET "/api/outreach/send-queue?limit=1" '"items"' \
       -H "Authorization: Bearer $OUTREACH_SENDER_API_KEY"

@@ -93,7 +93,7 @@ Nämä ovat tuotantomuutoksia, ja **operaattori ajaa ne itse**. Tämä tiketti e
 
 Aikaraja: valmis ennen ikkunan alkua. Ei prod-muutoksia paitsi update-holdi.
 
-1. Valitse ikkuna RK9-198:n lähetyserien ulkopuolelta. Katso lähetyserien aikataulu tiketistä [RK9-198](/RK9/issues/RK9-198) ja jonon tila: `scripts/outreach-window-report.sh snapshot --label t-1 --out /tmp/window-t-1.json`. Ikkuna alkaa, kun `jono (queued)` on 0 ja seuraava erä on vähintään ikkunan pituuden päässä. Jono ei saa olla ei-tyhjä: `send-queue` ei lukitse viestiä, joten jonoon jäänyt viesti voi lähteä uudelleen palautuksen jälkeen.
+1. Valitse ikkuna RK9-198:n lähetyserien ulkopuolelta. Katso lähetyserien aikataulu tiketistä [RK9-198](/RK9/issues/RK9-198) ja jonon tila: `scripts/outreach-window-report.sh snapshot --label t-1 --out /tmp/window-t-1.json`. Ikkuna alkaa, kun `jono (queued)` on 0 ja seuraava erä on vähintään ikkunan pituuden päässä. Luku sisältää kylmät viestit ja vastaukset prospekteille (RK9-1399). Jonon pitää olla tyhjä: `send-queue` varaa haetun viestin vain hetkeksi, joten jonoon jäänyt viesti voi lähteä uudelleen palautuksen jälkeen.
 2. Tarkista, ettei käynnissä ole yhtäjaksoisuutta vaativaa ajoa (QUA-1007 paper-forward, QUA-1207 pariteettiajo). Ikkuna on aikaisintaan 4.10.
 3. **Aseta update-holdi** ennen kuin merge-haara avataan: `sudo install -m 644 /dev/null /etc/paperclip/update-hold`. Kirjaa syy: `echo "cutover <porras> <päivämäärä>" | sudo tee /etc/paperclip/update-hold`. Ilman holdia 05:00Z-päivitys deployaa mergen.
 4. Jäädytä masterin merge-liikenne (sääntö 3): ilmoita kanavalla ja lisää PR:ään otsikko `[FREEZE]` kunnes vaihe 6 on valmis.
@@ -119,7 +119,7 @@ Tämä vaihe käynnistää ikkunan. Kello alkaa tästä.
 3. **Pysäytä ulkoinen lähetysdaemoni** (rk9-prod, `outreach-sender.service`). Lähettäjäpause estää uudet viestit `send-queue`sta, mutta daemonilla voi olla viesti kesken (satunnaisviive 30–180 s viestien välillä). Odota 3 min pausen jälkeen ja pysäytä: `ssh <käyttäjä>@100.103.149.19 'sudo journalctl -u outreach-sender.service --since "-5 min" --no-pager | tail -5; sudo systemctl stop outreach-sender.service'`. Käynnistys on vaiheessa 6. Käyttäjä ja ohje: `~/.claude/hosts/rk9-prod/outreach-sender/README.md`.
 4. **SYSTEM_PAUSE päälle:** `api -X POST -H "Content-Type: application/json" -d '{"reason":"cutover <porras>"}' "$API/api/instance/system-pause"`. Uudet agenttiajot ja rutiinit estyvät. Käynnissä olevat ajot päättyvät itsestään.
 5. **Odota tyhjenemistä:** `dbpsql -Atc "select count(*) from heartbeat_runs where status = 'running'"` on 0 (aikaraja 10 min). Jos ajo jää roikkumaan yli 10 min, kirjaa sen id ja jatka: restart katkaisee sen, ja ajo palautuu paluujonoon.
-6. **Todenna pysäytys:** ota toinen snapshot (`--label paused`) ja aja `compare before paused --expect-paused`. Lähetyksiä ei saa tulla lainkaan. Tarkista lisäksi jono uudelleen daemonin pysäytyksen jälkeen: `dbpsql -Atc "select count(*) from outreach_messages where status = 'queued'"` on 0. Jos rivi jäi `queued`-tilaan, daemon ehti ehkä lähettää sen ennen pysäytystä: selvitä `outreach_events` ja lähettäjän loki ennen jatkoa, sillä resume lähettäisi sen toiseen kertaan.
+6. **Todenna pysäytys:** ota toinen snapshot (`--label paused`) ja aja `compare before paused --expect-paused`. Lähetyksiä ei saa tulla lainkaan. Tarkista lisäksi jono uudelleen daemonin pysäytyksen jälkeen: `dbpsql -Atc "select (select count(*) from outreach_messages where status = 'queued') + (select count(*) from rk9_email_messages where direction = 'outbound' and route_key = 'outreach' and status = 'queued')"` on 0 (kylmät viestit ja vastaukset). Jos rivi jäi `queued`-tilaan, daemon ehti ehkä lähettää sen ennen pysäytystä: selvitä `outreach_events` ja lähettäjän loki ennen jatkoa, sillä resume lähettäisi sen toiseen kertaan. Tyhjä `outreach_messages.next_retry_at` (vastauksella `headers`-kentän `x-retry-at`) tarkoittaa, ettei daemon ole hakenut viestiä. Täytetty arvo ei todista lähetystä: sama kenttä asetetaan haussa ja 4xx-virheen jälkeen, joten tarkista lähettäjän loki.
 
 **Go**, kun `compare ... --expect-paused` antaa "ei löydöksiä", kaikki lähettäjät ovat pausella, daemon on pysäytetty ja `heartbeat_runs` `running` = 0.
 **No-go**: lähetyksiä tulee pauseista huolimatta tai pause epäonnistuu. Älä jatka. Tutki: `GET /api/companies/<companyId>/outreach/senders/pauses`. Purku: `POST /api/instance/system-resume` ja jatka vain omat cutover-pausesi (vaihe 6, kohta 2). Ikkuna siirtyy.
@@ -227,14 +227,16 @@ WINDOW_START=<vaiheen 2 alkuaika, ISO, esim. 2026-10-04T05:00:00Z>
 | R10 | Käynnistä palvelu ja todenna. | `sudo systemctl start paperclip.service`, `scripts/upgrade-smoke.sh $API`, sitten `scripts/outreach-window-report.sh snapshot --label after-rollback --out "$SNAP/after-rollback.json"` ja `scripts/outreach-window-report.sh compare /var/backups/paperclip-pre-upgrade/<porras>-before.json "$SNAP/after-rollback.json" --expect-paused` (lähettäjät ovat vielä pausella) |
 | R11 | **Estä hylätyn portaan paluu.** R6 asetti `/opt/paperclip`in vanhaan SHA:han, joka on masterin esi-isä. Seuraava 05:00Z-päivitys vetäisi masterin (hylätyn portaan) takaisin ja käynnistäisi sen migraatioineen. Holdi estää tämän vain niin kauan kuin se on paikallaan. | 1) Holdi pysyy. 2) Revertaa porras masterista PR:llä: merge-commit-mergelle `git revert -m 1 <porras-merge-sha>`, squash-mergelle `git revert <squash-sha>` (ilman `-m`). 3) Mergeä revert. 4) Vie prod samaan tilaan: `sudo -u paperclip git -C /opt/paperclip remote get-url origin` sisältää `mv50000/paperclip` (muuten älä jatka), sitten `sudo -u paperclip git -C /opt/paperclip fetch origin && sudo -u paperclip git -C /opt/paperclip reset --hard origin/master`, `pnpm install --frozen-lockfile` paperclipina ja `sudo systemctl restart paperclip.service`, sitten preflight ja smoke. 5) Poista holdi vasta, kun `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master`. 6) **Ennen saman portaan uutta yritystä** revertaa revert (`git revert <revert-sha>`) tai luo porras uudelleen tuoreesta masterista: muuten `git merge <tagi>` sanoo "Already up to date" ja porras jää hiljaa pois. |
 
-R9, suppressiot (idempotentti; `ON CONFLICT DO NOTHING`; keskeytyy ensimmäiseen virheeseen):
+R9, suppressiot (idempotentti; keskeytyy ensimmäiseen virheeseen). Vienti sisältää ikkunan rivit ja kaikki kiellot niiden iästä riippumatta, koska palautunut osoite (`bounce_hard`) voi vaihtua ikkunassa kielloksi ilman uutta `created_at`-aikaa. Tuonti vaihtaa `bounce_hard`-rivin kielloksi, mutta ei koskaan päinvastoin (RK9-1399). `scripts/outreach-window-report-test.sh` ajaa tämän SQL:n sellaisenaan:
 
 ```bash
-[ "$(wc -l <"$SNAP/window-export/outreach_suppressions.csv")" -gt 1 ] || echo "ei suppressioita ikkunassa (tai vienti puuttuu: tarkista R2)"
+[ "$(wc -l <"$SNAP/window-export/outreach_suppressions.csv")" -gt 1 ] || echo "vienti on tyhjä: tarkista R2 (kieltoja on aina, joten tyhjä tiedosto on virhe)"
 dbpsql -v ON_ERROR_STOP=1 --single-transaction <<SQL
 CREATE TEMP TABLE s (LIKE outreach_suppressions INCLUDING DEFAULTS);
 \copy s FROM '$SNAP/window-export/outreach_suppressions.csv' CSV HEADER
-INSERT INTO outreach_suppressions SELECT * FROM s ON CONFLICT (email) DO NOTHING;
+INSERT INTO outreach_suppressions SELECT * FROM s ON CONFLICT (email) DO UPDATE
+  SET reason = excluded.reason, note = excluded.note
+  WHERE outreach_suppressions.reason = 'bounce_hard' AND excluded.reason <> 'bounce_hard';
 CREATE TEMP TABLE e (LIKE email_suppression_list INCLUDING DEFAULTS);
 \copy e FROM '$SNAP/window-export/email_suppression_list.csv' CSV HEADER
 INSERT INTO email_suppression_list SELECT * FROM e ON CONFLICT (company_id, address) DO NOTHING;
@@ -242,7 +244,7 @@ SQL
 echo "psql exit $? (0 = tuotu; muu = suppressioita EI tuotu, älä jatka lähettäjiä)"
 ```
 
-`ON_ERROR_STOP` estää hiljaisen nolla-rivin tuonnin, jos `\\copy` epäonnistuu (väärä polku tai sarakeero uuden skeeman CSV:n ja vanhan taulun välillä). Jos sarakkeet eroavat, tuo suppressioista vain `email`, `reason`, `note` ja `created_at`.
+`ON_ERROR_STOP` estää hiljaisen nolla-rivin tuonnin, jos `\\copy` epäonnistuu (väärä polku tai sarakeero uuden skeeman CSV:n ja vanhan taulun välillä). Jos sarakkeet eroavat, tuo suppressioista vain `email`, `reason`, `note` ja `created_at`. Säilytä silloinkin `outreach_suppressions`-tuonnin `DO UPDATE ... WHERE` -ehto: `DO NOTHING` hukkaisi kiellon, joka korvasi palautumisen.
 
 R9, muut viennin taulut (`rk9_email_messages`, `outreach_events`, `outreach_prospects`, `outreach_messages`, `outreach_sender_pauses`): tarkista CSV:t käsin ja tuo tarvittavat rivit. Vastausrivit viittaavat issueihin (`issue_id`), joita palautettu kanta ei välttämättä tunne, joten niiden tuonti voi rikkoa viiteavaimen ja vaatii tapauskohtaisen käsittelyn. **Tätä tuontia ei ole harjoiteltu** (todentamatta): se harjoitellaan Node 24 -dry-runissa ([RK9-310](/RK9/issues/RK9-310)). Ilman R2:ta ikkunan vastaukset ja unsubscribet katoavat. 916.1:stä alkaen (RK9-317) forkin Resend-taulu on nimeltään `rk9_email_messages`, joten vienti kirjoittaa tiedoston `rk9_email_messages.csv`. Jos palautettu kanta on 916:ta edeltävä, sama taulu on siellä nimeltään `email_messages`: tuo CSV siihen. Upstreamin AgentMail-taulu `email_messages` (sarake `endpoint_id`) on RK9:ssä tyhjä, eikä sitä viedä.
 

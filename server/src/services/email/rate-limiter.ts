@@ -23,14 +23,18 @@ async function bumpAndCheck(
   windowStart: Date,
 ): Promise<{ ok: true; count: number } | { ok: false; count: number }> {
   // Single atomic upsert; the RETURNING clause gives us the new count.
-  const rows = await db.execute(sql`
+  const result = await db.execute(sql`
     INSERT INTO email_rate_limits (company_id, agent_id, window_start, count)
     VALUES (${companyId}::uuid, ${agentKey}::uuid, ${windowStart.toISOString()}::timestamptz, 1)
     ON CONFLICT (company_id, agent_id, window_start)
     DO UPDATE SET count = email_rate_limits.count + 1
     RETURNING count
   `);
-  const count = Number((rows as unknown as { rows?: Array<{ count: number }> }).rows?.[0]?.count ?? 0);
+  // RK9-1398: postgres-js returns the row array itself, without the `.rows` of
+  // node-postgres. No fallback to 0: that would turn the limit off silently.
+  const [row] = result as unknown as Array<{ count: number }>;
+  const count = Number(row?.count);
+  if (!Number.isInteger(count)) throw new Error("email rate limit: the counter returned no count");
   if (count > limit) {
     // Roll back the bump so retries with a different scope still see the right value.
     await db.execute(sql`

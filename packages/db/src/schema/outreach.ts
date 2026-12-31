@@ -143,7 +143,7 @@ export const outreachMessages = pgTable(
     attempts: integer("attempts").notNull().default(0),
     /** Last SMTP failure response, for operator triage. */
     lastError: text("last_error"),
-    /** Backoff target for a `queued` message that failed with a retryable (4xx) response. */
+    /** A `queued` message is not handed out before this: the backoff after a 4xx, or the lease of a handout (RK9-1399). */
     nextRetryAt: timestamp("next_retry_at", { withTimezone: true }),
     /**
      * One-click unsubscribe token (RFC 8058). Assigned lazily by the

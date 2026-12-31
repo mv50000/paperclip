@@ -13,7 +13,7 @@ import { addressDomain, isSharedMailboxDomain } from "./inbound-classify.js";
 import type { ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
 import { isProspectEmail } from "./prospects.js";
-import { findOutreachSuppressed } from "./suppressions.js";
+import { findOutreachRefused } from "./suppressions.js";
 
 export const OPT_OUT_REVIEW_ORIGIN_KIND = "outreach_opt_out_review";
 
@@ -46,7 +46,7 @@ type ProspectMatch = {
   companyId: string;
   orgName: string;
   email: string | null;
-  /** The address is on the suppression list already. */
+  /** The address is on the suppression list with a refusal. A hard bounce does not count. */
   listed: boolean;
 };
 
@@ -80,7 +80,7 @@ async function findRelatedProspects(db: Db, email: string): Promise<ProspectMatc
           ),
     )
     .orderBy(desc(sql`${outreachProspects.email} = ${email}`), desc(outreachProspects.updatedAt));
-  const listed = await findOutreachSuppressed(db, rows.flatMap((p) => (p.email ? [p.email] : [])));
+  const listed = await findOutreachRefused(db, rows.flatMap((p) => (p.email ? [p.email] : [])));
   return rows.map((p) => ({ ...p, listed: p.email !== null && listed.has(p.email) }));
 }
 
@@ -309,7 +309,7 @@ async function openInCompany(
  * fallback company. Never throws: the relay has no retry for a processing
  * error, so a failure here is logged as an error with the sender in it.
  * Returns the issues of the request. `senderJustListed`: this same mail put the
- * sender on the suppression list, so that entry does not settle the request.
+ * sender's refusal on the list, so that entry does not settle the request.
  */
 export async function openOptOutReview(
   db: Db,
@@ -323,7 +323,7 @@ export async function openOptOutReview(
   try {
     const logSkip = (why: string) =>
       logger.info({ from: parsed.from, reason, why }, "outreach inbound: opt-out request needs no review issue");
-    const senderListed = !input.senderJustListed && (await findOutreachSuppressed(db, [email])).size > 0;
+    const senderListed = !input.senderJustListed && (await findOutreachRefused(db, [email])).size > 0;
     if (reason === "unauthenticated" && senderListed && (await isProspectEmail(db, email))) {
       logSkip("the sender is a prospect and is on the suppression list");
       return issueIds;

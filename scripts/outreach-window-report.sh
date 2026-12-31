@@ -9,7 +9,8 @@
 #   DATABASE_URL=postgres://... scripts/outreach-window-report.sh export --since <ISO-aika> --out <hakemisto>
 #
 # snapshot tulostaa ja tallentaa (--out, 0600):
-#   - jonon syvyys: outreach_messages.status = 'queued' (metriikan queueDepth laskee lisäksi jonossa olevat vastaukset, RK9-1396) ja 'approved'
+#   - jonon syvyys kuten metriikka queueDepth: outreach_messages.status = 'queued' ja jonossa olevat vastaukset
+#     (rk9_email_messages, RK9-1399); lisäksi 'approved'
 #   - lähetetyt viestit yhteensä ja viimeisin onnistunut lähetys (sent_at)
 #   - aktiiviset lähettäjäpysäytykset (outreach_sender_pauses) ja järjestelmäpysäytys (SYSTEM_PAUSE)
 #   - saapuneet vastaukset: rk9_email_messages inbound yhteensä, ja käsittelemättömät (route_key ja
@@ -27,6 +28,8 @@
 #
 # export --since <aika> --out <hakemisto> tallentaa CSV:nä kaikki ikkunan aikana syntyneet tai muuttuneet
 # outreach-, suppression- ja saapuvan postin rivit (rollbackin data: runbook, osio Rollback).
+# outreach_suppressions sisältää lisäksi KAIKKI kiellot iästä riippumatta: bounce_hard-rivi voi vaihtua ikkunassa
+# kielloksi, eikä created_at silloin muutu (RK9-1399). Runbookin R9-tuonti nostaa syyn, ei koskaan laske sitä.
 # Poistumiskoodi: 0 = ei löydöksiä, 1 = löydös, 2 = käyttövirhe.
 set -euo pipefail
 
@@ -35,7 +38,7 @@ die() { echo "[outreach-window-report] VIRHE: $*" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || die "jq puuttuu"
 
 MODE=${1:-}
-[ -n "$MODE" ] || { sed -n '2,35p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,33p' "$0"; exit 2; }
 shift || true
 
 need_db() {
@@ -52,6 +55,8 @@ ro_psql() { PGOPTIONS="-c default_transaction_read_only=on" pg_with "$DATABASE_U
 QUERY=$(cat <<'SQL'
 SELECT json_build_object(
   'queued',        (SELECT count(*) FROM outreach_messages WHERE status = 'queued'),
+  'queued_replies', (SELECT count(*) FROM rk9_email_messages
+                     WHERE direction = 'outbound' AND route_key = 'outreach' AND status = 'queued'),
   'approved',      (SELECT count(*) FROM outreach_messages WHERE status = 'approved'),
   'sent_total',    (SELECT count(*) FROM outreach_messages WHERE status = 'sent'),
   'last_sent_at',  (SELECT max(sent_at) FROM outreach_messages WHERE status = 'sent'),
@@ -84,7 +89,7 @@ snapshot() {
   json=$(ro_psql -c "$QUERY" | tail -n 1)
   json=$(jq -c --arg label "$label" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '. + {label: $label, taken_at: $at}' <<<"$json")
   jq -r '"Outreach-tila" + (if .label != "" then " (" + .label + ")" else "" end) + " " + .taken_at,
-    "  jono (queued):              \(.queued)",
+    "  jono (queued):              \(.queued + .queued_replies) (kylmiä \(.queued), vastauksia \(.queued_replies))",
     "  hyväksytty, ei jonossa:     \(.approved)",
     "  lähetetty yhteensä:         \(.sent_total)",
     "  viimeisin onnistunut lähetys: \(.last_sent_at // "ei koskaan")",
@@ -125,7 +130,8 @@ compare() {
   lost=$(jq '.lost | length' <<<"$diff"); reverted=$(jq '.reverted | length' <<<"$diff"); moved=$(jq '.moved | length' <<<"$diff")
 
   echo "Ikkunan ero (ennen $(n "$before" taken_at) -> jälkeen $(n "$after" taken_at))"
-  echo "  jono:        $(n "$before" queued) -> $(n "$after" queued)   hyväksytty: $(n "$before" approved) -> $(n "$after" approved)"
+  local depth='queued + (.queued_replies // 0)'
+  echo "  jono:        $(n "$before" "$depth") -> $(n "$after" "$depth")   hyväksytty: $(n "$before" approved) -> $(n "$after" approved)"
   echo "  lähetetty:   $s0 -> $s1 (+$((s1 - s0))); ikkunan aikana jonosta lähteneitä: $moved"
   echo "  vastaukset:  $i0 -> $i1 (+$((i1 - i0)))"
   echo "  unrouted:    $u0 -> $u1 (+$((u1 - u0)))"
@@ -159,7 +165,7 @@ compare() {
 }
 
 export_window() {
-  local since="" out="" t spec file rows
+  local since="" out="" t spec file rows where
   while [ $# -gt 0 ]; do
     case "$1" in
       --since) since=${2:-}; shift 2 ;;
@@ -174,8 +180,10 @@ export_window() {
   # Taulu:aikasarake. created_at riittää taulussa, jonka rivejä ei päivitetä.
   for spec in outreach_suppressions:created_at email_suppression_list:created_at outreach_events:created_at rk9_email_messages:created_at \
               outreach_prospects:updated_at outreach_messages:updated_at outreach_sender_pauses:updated_at; do
-    t=${spec%%:*}; file="$out/$t.csv"
-    ( umask 077; ro_psql -c "\\copy (SELECT * FROM public.\"$t\" WHERE ${spec##*:} >= '$since') TO '$file' CSV HEADER" >/dev/null )
+    t=${spec%%:*}; file="$out/$t.csv"; where="${spec##*:} >= '$since'"
+    # Syyn vaihto kielloksi ei muuta created_at-aikaa, joten jokainen kielto viedään (RK9-1399).
+    [ "$t" != outreach_suppressions ] || where="$where OR reason <> 'bounce_hard'"
+    ( umask 077; ro_psql -c "\\copy (SELECT * FROM public.\"$t\" WHERE $where) TO '$file' CSV HEADER" >/dev/null )
     rows=$(( $(wc -l <"$file") - 1 ))
     echo "  $t: $rows riviä -> $file"
   done
@@ -186,6 +194,6 @@ case "$MODE" in
   snapshot) snapshot "$@" ;;
   compare) compare "$@" ;;
   export) export_window "$@" ;;
-  -h|--help) sed -n '2,35p' "$0" ;;
+  -h|--help) sed -n '2,33p' "$0" ;;
   *) die "tuntematon komento: $MODE (snapshot | compare | export)" ;;
 esac
