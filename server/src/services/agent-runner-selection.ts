@@ -260,7 +260,17 @@ export function resolveNewAgentRunner(input: AgentRunnerSelection): { adapterTyp
   return { adapterType: "paperclip_runner", adapterConfig: config };
 }
 
+// --- RK9 Custom (RK9-705): no path may store a Runner agent while enableNativeRunner is off. Dot has its own switch. ---
+export async function assertNativeRunnerAdapterEnabled(db: Db, adapterType: string | null | undefined, adapterConfig: Record<string, unknown>) {
+  if (adapterType !== "paperclip_runner" || adapterConfig.provider === "openai_dot") return;
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  if ((await instanceSettingsService(db).get()).experimental?.enableNativeRunner !== false) return;
+  throw unprocessable("Paperclip Runner is experimental and disabled on this instance.", { code: "paperclip_runner_rollout_disabled" });
+}
+// --- /RK9 Custom ---
+
 export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & { defaultEnvironmentId?: string | null }) {
+  if (input.runner !== "legacy") await assertNativeRunnerAdapterEnabled(db, input.adapterType, input.adapterConfig ?? {}); // RK9 Custom (RK9-705)
   if (!["codex_local", "claude_local", "opencode_local", "pi_local"].includes(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
     || input.runner === "legacy" || (input.adapterType === "paperclip_runner" && (input.runner === undefined || input.runner === "paperclip"))) return resolveNewAgentRunner(input);
   // --- RK9 Custom (RK9-705): with enableNativeRunner off, a new agent stays on its direct adapter and an explicit

@@ -743,7 +743,7 @@ Käytösmuutos operaattorille: kuun vaihtuessa budjetin takia pausettu agentti t
 ### Agentin yksityinen avain ei mene taint-ajolle (RK9-319)
 
 1023 antaa jokaiselle hallitulle ajolle `PAPERCLIP_AGENT_PRIVATE_KEY`-avaimen (agentin identiteetti, 0308). Avain elää pidempään kuin ajo. Prompt-injektoitu ajo (saapuvan sähköpostin herätys) voisi kopioida sen ulos.
-Fork jättää avaimen pois ajolta, jonka `resolveRunTaint` merkitsee taint-ajoksi (`server/src/services/heartbeat.ts`). Claim-hook merkitsee taintin ennen ajoympäristön rakentamista. Raja: kesken ajon syntyvä taint ei poista jo annettua avainta (sama raja kuin RK9-156, agentilla on Bash). Lisäksi myöhempi ajo, joka jatkaa kesken ajon taintatun ajon sessiota, saa avaimen: tarkistus tehdään ennen kuin `sessionIdBefore` on asetettu, ja ajo merkitään taint-ajoksi vasta porteissa.
+Fork jättää avaimen pois ajolta, jonka `resolveRunTaint` merkitsee taint-ajoksi (`server/src/services/heartbeat/execution-configuration.ts`, ennen porrasta 1106 `heartbeat.ts`). Claim-hook merkitsee taintin ennen ajoympäristön rakentamista. Raja: kesken ajon syntyvä taint ei poista jo annettua avainta (sama raja kuin RK9-156, agentilla on Bash). Lisäksi myöhempi ajo, joka jatkaa kesken ajon taintatun ajon sessiota, saa avaimen: tarkistus tehdään ennen kuin `sessionIdBefore` on asetettu, ja ajo merkitään taint-ajoksi vasta porteissa.
 Sivuvaikutus: taint-ajon sessiofingerprint ei sisällä `agentIdentityKeyId`:tä, joten taint-ajo ja sitä seuraava puhdas ajo aloittavat uuden session.
 Lukitsee: `agent-identity-taint-rk9.test.ts` (puhdas ajo saa avaimen, sähköpostin herättämä ajo ei). Ennen korjausta taint-tapaus kaatui.
 
@@ -788,15 +788,16 @@ Käytösmuutos: `pending_approval`-, `terminated`- tai `rejected`-tilassa olevaa
 
 Upstream 1106 tekee kaksi muutosta:
 - uusi Claude-, Codex-, OpenCode- tai Pi-agentti saa oletuksena adapterin `paperclip_runner`
-- `resolveNativeRunnerMode` ei enää kysy `enableNativeRunner`ia näiltä tarjoajilta eikä Copilotilta
+- `resolveNativeRuntimeMode` ei enää kysy `enableNativeRunner`ia näiltä tarjoajilta eikä Copilotilta
 
 Ilman forkin muutosta arvo `false` ei siis estäisi Runneria. Fork palauttaa 1023:n säännön (ydin, plugin-first-raja 1: ytimen toiminnon keskeytys):
 - `native-runtime/runtime-mode.ts` hylkää jokaisen tarjoajan paitsi Dotin koodilla `paperclip_runner_rollout_disabled`. Dotilla on oma kytkin `enableOpenAiDot` (oletus `false`).
 - `agent-runner-selection.ts` valitsee uudelle agentille vanhan adapterin ja hylkää pyynnön `runner: "paperclip"`.
-- `routes/agents.ts` ja `company-portability.ts` hylkäävät `paperclip_runner`-adapterin luonnissa ja tuonnissa.
+- `assertNativeRunnerAdapterEnabled` (`agent-runner-selection.ts`) hylkää `paperclip_runner`-adapterin jokaisella polulla, joka valitsee agentin adapterin: luonti, hire, tuonti (myös silloin, kun tuoja vaihtaa adapterin mutta paketti pyytää Runneria) ja sisäänrakennetut agentit. `routes/agents.ts` ja `company-portability.ts` tarkistavat saman ennen kirjoitusta.
+- Poikkeus: hallituksen hyväksymä raaka `hire_agent`-pyyntö tallentaa adapterin sellaisenaan, kuten masterissa. Ajonaikainen portti estää silti sen ajot.
 - `routes/adapters.ts` piilottaa Runnerin listalta. Jos asetuksen luku epäonnistuu, Runner on pois.
 
-Raja: jos `enableNativeRunner`-avain puuttuu instanssiasetuksista, arvo on yhä upstreamin `true` (`instance-settings.ts`). Tuotannossa avain on kirjattu arvoon `false` 11.11.2026. Tarkista se ennen cutoveria:
+Raja: jos `enableNativeRunner`-avain puuttuu instanssiasetuksista tai `experimental`-riviä ei voi jäsentää, arvo on yhä upstreamin `true` (`instance-settings.ts`). Tuotannossa avain on kirjattu arvoon `false` 11.11.2026. Tarkista se ennen cutoveria:
 `dbpsql -Atc "select experimental->>'enableNativeRunner' from instance_settings"` palauttaa `false`.
 
 ### Taitolähteiden automaattihaku on pois päältä

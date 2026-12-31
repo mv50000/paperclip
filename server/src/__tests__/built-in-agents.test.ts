@@ -335,6 +335,30 @@ describeEmbeddedPostgres("built-in agents", () => {
     expect(edited.agent).toMatchObject({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" } });
   });
 
+  // RK9 Custom (RK9-705): provisioning passes through no route check, so the service refuses the Runner itself.
+  it("refuses a Runner built-in agent on create and on change while enableNativeRunner is off", async () => {
+    runnerSelectionSpy?.mockRestore(); // the real company resolver reads the instance flag
+    await instanceSettingsService(db).updateExperimental({ enableNativeRunner: false });
+    try {
+      const refused = { status: 422, details: { code: "paperclip_runner_rollout_disabled" } };
+      const native = { adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" } };
+      const companyId = await seedCompany({ requireApproval: false });
+      const svc = builtInAgentService(db);
+      await expect(svc.ensure(companyId, "briefs", native)).rejects.toMatchObject(refused);
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      const created = await svc.ensure(companyId, "briefs", { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+      expect(created).toMatchObject({ status: "ready", agent: { adapterType: "codex_local" } });
+      // The same harness stays on its direct adapter; a change to another harness skips the resolver.
+      expect((await svc.ensure(companyId, "briefs", native)).agent?.adapterType).toBe("codex_local");
+      await expect(svc.ensure(companyId, "briefs", {
+        adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" },
+      })).rejects.toMatchObject(refused);
+      expect((await svc.get(companyId, "briefs")).agent?.adapterType).toBe("codex_local");
+    } finally {
+      await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true });
+    }
+  });
+
   it("freezes Codex built-in execution in the reviewed hire through service restart", async () => {
     const companyId = await seedCompany({ requireApproval: true });
     const result = await builtInAgentService(db).provision(companyId, "briefs", { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } }, { requestedByUserId: "board-user" });

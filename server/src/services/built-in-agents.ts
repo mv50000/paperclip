@@ -18,7 +18,7 @@ import { agentInstructionRevisionService } from "./agent-instruction-revisions.j
 import type { AuthorizationActor } from "./authorization.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import { agentService } from "./agents.js";
-import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { assertNativeRunnerAdapterEnabled, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { approvalService } from "./approvals.js";
 import {
   readBuiltInAgentMarker,
@@ -1799,6 +1799,7 @@ export function builtInAgentService(db: Db) {
             defaultEnvironmentId: existing.defaultEnvironmentId,
           })
           : { adapterType, adapterConfig });
+        await assertNativeRunnerAdapterEnabled(db, patch.adapterType, patch.adapterConfig ?? {}); // RK9 Custom (RK9-705)
         if (hasCompleteAdapterConfig(patch.adapterType ?? existing.adapterType, patch.adapterConfig ?? existing.adapterConfig)) {
           patch.metadata = { ...patch.metadata, paperclipBuiltInSetupRequired: false };
         }

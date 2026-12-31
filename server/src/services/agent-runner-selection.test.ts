@@ -8,7 +8,7 @@ vi.mock("./environments.js", () => ({ environmentService: () => ({ getById: stat
 vi.mock("./environment-probe.js", () => ({ readSandboxPlatformQualification: state.sandboxQualification }));
 vi.mock("./environment-config.js", () => ({ resolveEnvironmentDriverConfigForRuntime: state.resolveEnvironment }));
 vi.mock("@paperclipai/adapter-utils/ssh", () => ({ runSshCommand: state.ssh }));
-import { AGENT_RUNNER_SSH_PLATFORM_COMMAND, agentRunnerAvailability, resolveAgentRunnerTargetForCompany, resolveNewAgentRunner, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { AGENT_RUNNER_SSH_PLATFORM_COMMAND, agentRunnerAvailability, resolveAgentRunnerTargetForCompany, resolveNewAgentRunner, assertNativeRunnerAdapterEnabled, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { buildCodexAcpConfig, resolveCodexExecutionEngine } from "@paperclipai/adapter-codex-local/server";
 import { secretService } from "./secrets.js";
 import * as localPlatform from "../lib/agent-runner-platform.js";
@@ -45,6 +45,21 @@ describe("server-owned Codex runner selection", () => {
     }
     await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType, adapterConfig, runner: "paperclip" }))
       .rejects.toThrow("disabled on this instance");
+  });
+  it.each([
+    { provider: "codex" }, { provider: "acpx", acpxAgent: "claude" }, { provider: "opencode" }, { provider: "copilot" },
+  ])("refuses a stored Runner adapter ($provider) while enableNativeRunner is off", async adapterConfig => {
+    state.settings = { experimental: { enableNativeRunner: false } };
+    for (const runner of [undefined, "paperclip"] as const) {
+      await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", adapterConfig: { ...adapterConfig, model: "gpt-5.4" }, runner }))
+        .rejects.toMatchObject({ status: 422, details: { code: "paperclip_runner_rollout_disabled" } });
+    }
+  });
+  it("leaves Dot to its own switch and lets a Runner agent go back to its direct adapter", async () => {
+    state.settings = { experimental: { enableNativeRunner: false } };
+    await expect(assertNativeRunnerAdapterEnabled({} as never, "paperclip_runner", { provider: "openai_dot" })).resolves.toBeUndefined();
+    expect(await resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" }, runner: "legacy" }))
+      .toMatchObject({ adapterType: "codex_local" });
   });
   // --- /RK9 Custom ---
   it.each([[undefined, false], ["2.38", false], ["2.39", true], ["3.0", true], [" 2.39 ", true], ["malformed", false], ["", false]] as const)("uses the measured local libc version (%s) for creation", async (glibcVersionRuntime, native) => {
