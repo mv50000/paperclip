@@ -126,7 +126,7 @@ describe("claude_local ACP host key guard (RK9-228)", () => {
 
   it("runs an unset engine on the CLI while a host key is present", async () => {
     process.env[KEY] = "sk-test";
-    const ctx = buildContext();
+    const ctx = buildContext({ model: "claude-opus-5" });
 
     const result = await execute(ctx as never);
 

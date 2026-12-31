@@ -2050,6 +2050,7 @@ describe("claude execute", () => {
  */
 async function writeEnvCapturingClaudeCommand(commandPath: string): Promise<void> {
   const script = `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("2.1.286 (Claude Code)"); process.exit(0); }
 const fs = require("node:fs");
 const capturePath = process.env.PAPERCLIP_TEST_CAPTURE_PATH;
 const pick = (key) => (Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : null);
