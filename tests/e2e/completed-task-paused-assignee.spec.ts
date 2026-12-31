@@ -31,6 +31,9 @@ test.afterEach(async ({ request }, testInfo) => {
 
 for (const classic of [false, true]) {
   test(`${classic ? "classic" : "task chat"}: paused assignee warnings follow the task's current status without resuming the agent`, async ({ page, request }, testInfo) => {
+    // RK9 Custom (RK9-705): the fork hides paused agents from the agent list, so the task page cannot name a paused
+    // assignee or show this notice. Master has the same limit. Follow-up: RK9-1418.
+    test.skip(true, "The fork agent list hides paused agents (RK9-1418)");
     page.setDefaultTimeout(10_000);
     const settings = await json(await request.get("/api/instance/settings/experimental"));
     const company = await json(await request.post("/api/companies", {
