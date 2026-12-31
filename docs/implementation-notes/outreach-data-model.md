@@ -14,6 +14,7 @@ and enrichment arrive in later tickets (RK9-196+).
 | `outreach_messages` | company (denormalised `company_id`) | A drafted/approved/sent e-mail to one prospect. `sequence_id` (nullable, `ON DELETE SET NULL`) links it to its `outreach_sequences` row — RK9-224: `POST .../messages/draft` always resolves one at creation time now, since the scheduler only ever reaches a message through a sequence's join (`outreach-sender.md`). `approved_by` + `approved_at` record the reviewer; `reject_reason` is reserved for RK9-196; `message_id` is the RFC 5322 id assigned at send time. |
 | `outreach_events` | company | Inbound signals: `bounce_hard`, `bounce_soft`, `reply`, `unsubscribe`, `complaint`, `dsn`. Payload is the raw provider object. |
 | `outreach_suppressions` | **GLOBAL** | Permanent opt-out list keyed on lower-cased e-mail. Never deleted. |
+| `outreach_mailbox_probes` | **GLOBAL** | One row per probed address (hash, MX operator, outcome). Off by default, see [outreach-mailbox-probe.md](./outreach-mailbox-probe.md) (RK9-1288). |
 
 Indexes: `(company_id, email)` unique on prospects, `(company_id, name)`
 unique on sequences, `email` unique on suppressions, plus company+status

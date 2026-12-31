@@ -21,13 +21,16 @@ probed. One session goes to the MX with the lowest preference value: `EHLO`,
 | `mailbox_unknown` | 5.1.1, 5.1.10, or a 550 whose text names an unknown user | rejected, `recipient_mailbox_unknown` |
 | `accepted` | address accepted, random address refused (or not settled) | goes on |
 | `catch_all` | a random address in the same session was accepted too | goes on |
-| `policy_rejected` | 5.7.x, blocklist, relay, TLS or sender text: about us, not the mailbox | goes on |
+| `policy_rejected` | 5.7.x, or any word about us or a block: IP, PTR, DNS, HELO, sender, callout, relay, TLS | goes on |
 | `rejected_other` | other permanent refusal, for example "mailbox unavailable" | goes on |
 | `transient` | 4xx, timeout, closed connection, DNS failure | goes on |
 | `unsafe_target` | the MX is not a public IPv4 host; no connection made | goes on |
 
 - A contradictory reply never rejects: 5.1.1 with policy words is
   `policy_rejected`, 5.1.1 with "try again later" is `rejected_other`.
+- The word list for `policy_rejected` is broad on purpose. "PTR record for your
+  IP address does not exist" must not reject a live mailbox for good. A false
+  hit only lets a draft through.
 - The random address is asked only after the real one was accepted. A second
   unknown recipient after a refusal looks like address harvesting.
 - Microsoft 365 can answer an unknown user with `5.4.1 Access denied`. That
@@ -36,9 +39,13 @@ probed. One session goes to the MX with the lowest preference value: `EHLO`,
 ## Once per address, rate limited
 
 The verdict is stored in `outreach_mailbox_probes` (migration 9018) and the
-address is never probed again, whatever the outcome. The table is global, like
-`outreach_suppressions`. It holds a SHA-256 of the address and codes, not the
-address or the server's text. To allow a new probe, delete the row:
+address is never probed again, whatever the outcome. (If the second MX lookup
+fails, no probe starts, so there is no row and the draft goes on.) The table is
+global, like `outreach_suppressions`. It holds a SHA-256 of the address, the MX
+operator and codes, not the address or the server's text. The hash is
+pseudonymous, not anonymous: a guess such as `info@` plus the MX domain can be
+checked against it. The rows have no retention job yet. To allow a new probe,
+delete the row:
 
 ```sql
 DELETE FROM outreach_mailbox_probes
@@ -49,8 +56,14 @@ The limits cover a rolling 24 hours and count started probes. The MX limit is
 per operator (`outlook.com`, `google.com`), because Microsoft 365 gives every
 tenant its own MX name. Over the limit the prospect is skipped for this run
 with `recipient_mailbox_probe_deferred`, and a later run takes it. It is not
-drafted unchecked. The row is written before the connection, under an advisory
+drafted unchecked. **So the limits also cap drafting to new addresses while the
+probe is on**, even when every answer is useless. A limit of 0 stops drafting
+to unprobed addresses; it does not turn the probe off. The row is written before the connection, under an advisory
 lock, so concurrent requests cannot probe twice or pass the limit.
+
+Two known limits: an operator whose customers use vanity MX names
+(`mail.firma.fi`) counts as many groups, so only the daily limit covers it. And
+a batch probes in sequence inside one HTTP request, up to 30 s per probe.
 
 ## Safety
 
@@ -73,7 +86,8 @@ lock, so concurrent requests cannot probe twice or pass the limit.
 | `OUTREACH_MAILBOX_PROBE_MAX_PER_DAY` | 30 | |
 | `OUTREACH_MAILBOX_PROBE_MAX_PER_MX_PER_DAY` | 10 | |
 
-Without a valid HELO and FROM the probe stays off and logs an error.
+With a missing HELO or FROM, or an invalid limit, the probe stays off and logs an
+error.
 
 ## Where it may run
 
@@ -86,9 +100,9 @@ paperclip-01. The connection leaves from that machine's public IP.
 | **paperclip-01, its own connection** | Harmless for the sending IP, but probably of little use. An IP without a mail identity (PTR, SPF) tends to get 5.7.x or a timeout, and both let the address through. Whether port 25 is open outbound is **not verified**. |
 | **A separate small server with its own IP** | **Right place.** Own PTR, an own probe host name and `MAIL FROM` domain, SPF for that IP, and no shared IP range or domain with `outreach.rk9.fi`. Route outbound port 25 of paperclip-01 through it (for example WireGuard); the code needs no change. |
 
-A block on the separate IP costs only the probe: its answers become
-`policy_rejected` or `transient`, and drafting works as without a probe. The
-`MAIL FROM` domain must also be separate, because domain reputation follows the
+A block on the separate IP does not touch the sending IP. The answers become
+`policy_rejected` or `transient`, which let drafts through, but the limits
+still cap drafting. Turn the probe off then. The `MAIL FROM` domain must also be separate, because domain reputation follows the
 name and not only the IP.
 
 ## Recommendation
@@ -96,7 +110,9 @@ name and not only the IP.
 Keep it off for now. Turn it on only with a separate IP, which costs money and
 is therefore the operator's decision. Then:
 
-1. Set the identity and start with `MAX_PER_DAY=10` and `MAX_PER_MX_PER_DAY=3`.
+1. Set the identity. Check the PTR, A and SPF records before the first probe.
+   Start with `MAX_PER_DAY=15` and `MAX_PER_MX_PER_DAY=8`; at 10 sends a day
+   that does not starve drafting.
 2. After a week, count the outcomes:
    `SELECT outcome, count(*) FROM outreach_mailbox_probes GROUP BY 1;`
 3. Keep it on if `mailbox_unknown` finds real dead mailboxes. Turn it off if

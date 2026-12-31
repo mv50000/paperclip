@@ -28,7 +28,7 @@ import {
 
 const SMTP_PORT = 25;
 const CONNECT_TIMEOUT_MS = 10_000;
-/** Hard limit for a whole session, so a tarpit cannot hold a draft request. */
+/** Hard limit for one session. A batch probes in sequence, so tarpits add up to this much per probed prospect. */
 const SESSION_TIMEOUT_MS = 30_000;
 const DNS_TIMEOUT_MS = 5_000;
 const MAX_REPLY_CHARS = 8_192;
@@ -85,9 +85,11 @@ export function probeableAddress(email: string): string | null {
   return LOCAL_PART_RE.test(address.slice(0, at)) && HOSTNAME_RE.test(address.slice(at + 1)) ? address : null;
 }
 
-function limitFrom(raw: string | undefined, fallback: number): number {
+/** Null for a set but invalid value: a typo must not raise a limit to the default. */
+function limitFrom(raw: string | undefined, fallback: number): number | null {
   const value = raw?.trim();
-  return value && /^\d{1,6}$/.test(value) ? Number(value) : fallback;
+  if (!value) return fallback;
+  return /^\d{1,6}$/.test(value) ? Number(value) : null;
 }
 
 /**
@@ -98,17 +100,19 @@ export function mailboxProbeConfig(env: NodeJS.ProcessEnv = process.env): Mailbo
   if (env.OUTREACH_MAILBOX_PROBE_ENABLED !== "true") return null;
   const heloName = env.OUTREACH_MAILBOX_PROBE_HELO?.trim().toLowerCase() ?? "";
   const mailFrom = probeableAddress(env.OUTREACH_MAILBOX_PROBE_FROM ?? "");
-  if (!HOSTNAME_RE.test(heloName) || !mailFrom) {
+  const maxPerDay = limitFrom(env.OUTREACH_MAILBOX_PROBE_MAX_PER_DAY, DEFAULT_MAX_PROBES_PER_DAY);
+  const maxPerMxPerDay = limitFrom(env.OUTREACH_MAILBOX_PROBE_MAX_PER_MX_PER_DAY, DEFAULT_MAX_PROBES_PER_MX_PER_DAY);
+  if (!HOSTNAME_RE.test(heloName) || !mailFrom || maxPerDay === null || maxPerMxPerDay === null) {
     logger.error(
-      "outreach mailbox probe is enabled but OUTREACH_MAILBOX_PROBE_HELO or OUTREACH_MAILBOX_PROBE_FROM is missing or invalid; the probe stays off",
+      "outreach mailbox probe is enabled but an OUTREACH_MAILBOX_PROBE_* value (HELO, FROM or a limit) is missing or invalid; the probe stays off",
     );
     return null;
   }
   return {
     heloName,
     mailFrom,
-    maxPerDay: limitFrom(env.OUTREACH_MAILBOX_PROBE_MAX_PER_DAY, DEFAULT_MAX_PROBES_PER_DAY),
-    maxPerMxPerDay: limitFrom(env.OUTREACH_MAILBOX_PROBE_MAX_PER_MX_PER_DAY, DEFAULT_MAX_PROBES_PER_MX_PER_DAY),
+    maxPerDay,
+    maxPerMxPerDay,
   };
 }
 
@@ -124,9 +128,20 @@ const UNKNOWN_USER_ENHANCED = new Set(["5.1.1", "5.1.10"]);
 /** Enhanced codes that say nothing by themselves, so the text decides. */
 const GENERIC_ENHANCED = new Set(["5.0.0", "5.1.0"]);
 const UNKNOWN_USER_TEXT =
-  /user unknown|unknown user|recipient unknown|unknown recipient|no such (?:user|recipient|mailbox)|no mailbox here|(?:user|mailbox|recipient) ?not ?found|not a valid (?:user|mailbox|recipient)|(?:user|mailbox|recipient|account|address)\b[^.;]{0,80}(?:does not|doesn't) exist/i;
-const POLICY_TEXT =
-  /spam|block|black ?list|deny ?list|reputation|policy|denied|relay|\bsender\b|\brbl\b|dnsbl|client host|not allowed|authenticat|\btls\b|too many|rate limit/i;
+  /user unknown|unknown user|recipient unknown|unknown recipient|no such (?:user|recipient|mailbox)|no mailbox here|(?:user|mailbox|recipient) ?not ?found|not a valid (?:user|mailbox|recipient)|(?:user|mailbox|recipient|account)\b[^.;]{0,80}(?:does not|doesn't) exist/i;
+/**
+ * Any word about us (our IP, PTR, HELO, sender) or about a block. Broad on
+ * purpose: a false hit only lets a draft through, while a miss rejects a live
+ * mailbox for good, for example "PTR record for your IP address does not exist".
+ */
+const ABOUT_US_TEXT = new RegExp(
+  [
+    "spam|block|black ?list|deny ?list|reputation|policy|denied|relay|\\bsender|\\brbl\\b|dnsbl|not allowed|authenticat|authori[sz]|too many|rate limit",
+    "\\btls\\b|\\bbann?ed\\b|\\bhosts?\\b|\\bclient\\b|\\byour\\b|\\bip\\b|\\bptr\\b|\\br?dns\\b|reverse|lookup (?:fail|for)|\\b(?:helo|ehlo)\\b|\\bspf\\b|\\bdkim\\b|\\bdmarc\\b",
+    "mail ?from|return[- ]?path|envelope|call ?(?:back|out)|verif|connect|\\d{1,3}(?:\\.\\d{1,3}){3}",
+  ].join("|"),
+  "i",
+);
 const TEMPORARY_TEXT = /try again|temporar|gr[ae]y ?list/i;
 
 function enhancedCodes(text: string): string[] {
@@ -146,7 +161,7 @@ export function classifyRefusal(
 
   // The server echoes the address; `info@blocked-oy.fi` must not read as a policy text.
   const text = reply.text.replace(/<[^<>]*>/g, " ").replace(/[^\s@]+@[^\s@]+/g, " ").replace(/\s+/g, " ");
-  if (POLICY_TEXT.test(text)) return { outcome: "policy_rejected", enhancedCode };
+  if (ABOUT_US_TEXT.test(text)) return { outcome: "policy_rejected", enhancedCode };
   if (!atRcpt || TEMPORARY_TEXT.test(text) || enhanced.some((code) => code !== enhancedCode)) {
     return { outcome: "rejected_other", enhancedCode };
   }
@@ -364,7 +379,7 @@ async function probeExchange(
 
 // --- Stored verdicts and rate limit -----------------------------------------
 
-/** The table keeps a hash, so it needs no retention rule for addresses. */
+/** Pseudonymous, not anonymous: a guessed address can be hashed and compared. */
 export function mailboxEmailHash(address: string): string {
   return createHash("sha256").update(address).digest("hex");
 }

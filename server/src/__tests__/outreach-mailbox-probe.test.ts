@@ -22,6 +22,7 @@ describe("classifyRefusal", () => {
     [550, "No Such User Here"],
     [550, "info@firma.fi is not a valid user"],
     [550, "#5.1.0 unknown user"],
+    [550, "The email account that you tried to reach does not exist"],
     // The echoed address must not turn a clear answer into a policy block.
     [550, "5.1.1 <spam@block-policy.fi>: User unknown"],
   ])("%i %s is mailbox_unknown", (code, text) => expect(at(code, text)).toBe("mailbox_unknown"));
@@ -35,6 +36,18 @@ describe("classifyRefusal", () => {
     [550, "5.4.1 Recipient address rejected: Access denied"],
     [550, "5.1.0 Sender address rejected: User unknown"],
     [530, "5.7.0 Must issue a STARTTLS command first"],
+    // About our IP, name or sender, in words that also fit a missing user.
+    [550, "PTR record for your IP address does not exist"],
+    [550, "Reverse DNS record for your IP address does not exist"],
+    [550, "5.1.0 reverse lookup for your address does not exist"],
+    [550, "MAIL FROM address does not exist"],
+    [550, "Return-path address does not exist"],
+    [550, "Your address does not exist in DNS"],
+    [550, "Callback verification failed: user unknown"],
+    [550, "Callout verification failed for <probe@example.fi>: no such user"],
+    [550, "user unknown or not authorized to send from your IP"],
+    [550, "5.1.1 Recipient rejected: your host is banned"],
+    [550, "No such user (192.0.2.1)"],
   ])("%i %s is policy_rejected", (code, text) => expect(at(code, text)).toBe("policy_rejected"));
 
   it.each([
@@ -81,7 +94,7 @@ describe("configuration and input", () => {
     });
   });
 
-  it("reads limits and ignores bad ones", () => {
+  it("reads limits and stays off on a bad one", () => {
     const limits = (day: string, mx: string) => {
       const config = mailboxProbeConfig({
         ...env,
@@ -91,7 +104,10 @@ describe("configuration and input", () => {
       return [config?.maxPerDay, config?.maxPerMxPerDay];
     };
     expect(limits("5", "0")).toEqual([5, 0]);
-    expect(limits("-1", "lots")).toEqual([30, 10]);
+    expect(limits("", "")).toEqual([30, 10]);
+    // A typo turns the probe off instead of raising the limit.
+    expect(limits("1O", "3")).toEqual([undefined, undefined]);
+    expect(limits("10", "-1")).toEqual([undefined, undefined]);
   });
 
   it("refuses an address that could carry an SMTP command", () => {
