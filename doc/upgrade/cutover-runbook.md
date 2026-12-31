@@ -28,6 +28,7 @@ vastauksia. Kaksi tosiasiaa ohjaa koko järjestystä:
 ## Työkalut
 
 Aja skriptit masterin kloonista (operaattorin masterin klooni), ei `/opt/paperclip`ista: tuotantopuu ei sisällä niitä ennen kuin tämä PR on deployattu.
+Vaiheen 1 tauko pitää masterin kloonin `~/paperclip` vanhassa versiossa. Siksi vaiheesta 4 alkaen ja rollbackissa kaikki suhteelliset polut (`scripts/...`, `doc/...`) ajetaan worktreestä `~/cutover-<porras>`, joka luodaan vaiheessa 4. Tämän portaan runbook on ennen mergeä vain porras-haarassa: `git -C ~/paperclip fetch origin && git -C ~/paperclip show origin/upgrade/<porras>:doc/upgrade/cutover-runbook.md`.
 Kaikki skriptit ovat vain luku -tilassa lähdekantaan; snapshot kirjoittaa vain omaan hakemistoonsa ja väliaikaiseen scratch-kantaan.
 
 | Työkalu | Tehtävä |
@@ -101,8 +102,14 @@ Aikaraja: valmis ennen ikkunan alkua. Ei prod-muutoksia paitsi update-holdi.
 5. Tarkista puun tila: `scripts/prod-untracked-check.sh --repo /opt/paperclip --target origin/master` (kohteena on porras-branch mergen jälkeen `origin/master`).
 6. Aja preflight kuivana: `sudo -u paperclip /usr/local/bin/paperclip-preflight.sh`.
 7. Aja savutesti nykytilaa vasten: `scripts/upgrade-smoke.sh --offline --fork-tests`.
+8. **Runner on pois (porras 1106 alkaen, [RK9-705](/RK9/issues/RK9-705)).** Tarkista tämä ennen käynnistystä: palvelun PATHissa ei ole `cargo`a, joten yksikin ehto päällä kaataa käynnistyksen Runnerin buildiin.
+   ```bash
+   dbpsql -Atc "select coalesce(experimental->>'enableNativeRunner','PUUTTUU'), coalesce(experimental->>'enableOpenAiDot','puuttuu') from instance_settings"
+   dbpsql -Atc "select count(*) from heartbeat_runs r left join native_run_finalizations f on f.run_id = r.id where r.runtime_mode = 'native' and (r.status in ('queued','running','scheduled_retry') or (r.status = 'failed' and f.phase = 'retryable_failure' and f.result_id is null))"
+   ```
+   Ensimmäisen kyselyn tulos on `false|puuttuu` tai `false|false`. `PUUTTUU` ensimmäisessä sarakkeessa tarkoittaa arvoa `true`, samoin nolla riviä. Toisen kyselyn tulos on `0`. Tila 31.12.2026: `false`, puuttuu, 0 riviä.
 
-**Go**, kun: (a) `jono (queued)` on 0 ja seuraava erä on ikkunan ulkopuolella, (b) `prod-untracked-check.sh` exit 0, (c) preflight exit 0, (d) update-holdi on paikallaan ja skillien tuntipäivitys on tauolla, (e) porras-PR:n kaikki checkit ovat vihreitä ja harjoitusinstanssin tarkistukset on kirjattu Porraslokiin.
+**Go**, kun: (a) `jono (queued)` on 0 ja seuraava erä on ikkunan ulkopuolella, (b) `prod-untracked-check.sh` exit 0, (c) preflight exit 0, (d) update-holdi on paikallaan ja skillien tuntipäivitys on tauolla, (e) porras-PR:n kaikki checkit ovat vihreitä ja harjoitusinstanssin tarkistukset on kirjattu Porraslokiin, (f) Runner on pois: kohdan 8 molemmat kyselyt antavat odotetun tuloksen.
 **No-go**: mikä tahansa yllä oleva puuttuu. Siirrä ikkunaa. Mitään ei ole vielä muutettu, joten rollbackia ei tarvita.
 
 ## Vaihe 2 — Outreach ja heartbeatit pysäytetään (T+0, aikaraja 15 min)
@@ -142,44 +149,56 @@ Pysyvä SHA-kirjaus (ei `/tmp`): lisää rivi osioon "Porrasloki" tiedostossa `d
 
 **No-go**: `SNAPSHOT_OK` puuttuu, vertailu antaa eroja tai scratch-palautus epäonnistuu. **Älä jatka.** Dumpia ei voi käyttää rollbackiin. Korjaa syy (levytila, `CREATEDB`, pysäyttämätön kirjoittaja: skripti varoittaa, jos rivimäärät muuttuivat dumpin aikana) ja aja uudelleen. Purkuvaihe 2:n mukaan, jos ikkuna venyy yli 45 min.
 
-## Vaihe 4 — Fetch, reset, install, restart (aikaraja 30 min)
+## Vaihe 4 — Fetch, pysäytys, reset, install, käynnistys (aikaraja 30 min)
 
 Edellytys: porras-PR on mergetty masteriin, ja update-holdi on yhä paikallaan. Holdi asetettiin ennen mergeä (vaihe 1, kohta 3).
 
 ```bash
+# 1. Palvelu on vielä käynnissä. Nämä eivät muuta tuotantopuun tiedostoja.
+git -C ~/paperclip fetch origin
+git -C ~/paperclip worktree add --detach ~/cutover-<porras> origin/master
+cd ~/cutover-<porras>                                            # suhteelliset polut tästä eteenpäin
 sudo -u paperclip git -C /opt/paperclip fetch origin
 scripts/prod-untracked-check.sh --repo /opt/paperclip --target origin/master   # exit 0, muuten älä jatka
+# 2. Käyttökatko alkaa.
+sudo systemctl stop paperclip.service
+systemctl is-active paperclip.service                            # inactive, muuten älä jatka
+dbpsql -Atc "select count(*) from drizzle.__drizzle_migrations"  # kirjaa luku Porraslokiin
 sudo -u paperclip git -C /opt/paperclip reset --hard origin/master
 sudo -u paperclip bash -c 'cd /opt/paperclip && pnpm install --frozen-lockfile'
-sudo -u paperclip /usr/local/bin/paperclip-preflight.sh          # kuivana ennen restarttia
-sudo systemctl restart paperclip.service
+sudo -u paperclip /usr/local/bin/paperclip-preflight.sh          # kuivana ennen käynnistystä
+# 3. Käynnistys ajaa migraatiot. Käyttökatko päättyy, kun /api/health vastaa.
+sudo systemctl start paperclip.service
 ```
+
+**Pysäytä palvelu ennen resetiä.** Tuotannossa asetus `autoRestartDevServerWhenIdle` on päällä. Käynnissä oleva dev-runner havaitsee muuttuneet tiedostot, ajaa uudet migraatiot ja käynnistää palvelimen uudelleen itse (`maybeAutoRestartChild`, `scripts/dev-runner.ts`). Se voi tapahtua kesken `pnpm install`in ja ennen kuivaa preflightia.
+**Kanta on koskematon vain, jos palvelu oli pysäytetty ennen resetiä eikä sitä ole käynnistetty sen jälkeen.** Todenna: migraatioiden määrä on sama kuin pysäytyksen jälkeen kirjattu luku.
 
 `fetch` hakee remotesta `origin` (tuotannossa `mv50000/paperclip`; `paperclip-update.sh` tunnistaa remoten URL:llä). Palvelin ajaa odottavat migraatiot käynnistyksessä (`applyPendingMigrations`, `server/src/index.ts`). Seuraa lokia: `sudo tail -f /var/log/paperclip.log`.
 
-**Porras v2026.1012.0 ja myöhemmät (#14869):** restore-lukot ovat SQLite-tiedostolukkoja, eivätkä vanha ja uusi versio saa kirjoittaa samaan instanssiin yhtä aikaa. `systemctl restart` pysäyttää koko palvelun cgroupin, myös `agents/`-lehden agenttiprosessit (`doc/upgrade/agent-cgroup.md`), ennen uuden version käynnistystä. Älä käynnistä toista palvelinta tai workeria samalla `PAPERCLIP_HOME`lla ikkunan aikana. Tarkista ennen restarttia, ettei hakemistossa `~paperclip/.paperclip/instances/default/locks/directory-merge/` ole vanhoja `<hash>.lock/`-hakemistoja (12.11.2026: ei yhtään). Sama koskee rollbackia.
+**Porras v2026.1012.0 ja myöhemmät (#14869):** restore-lukot ovat SQLite-tiedostolukkoja, eivätkä vanha ja uusi versio saa kirjoittaa samaan instanssiin yhtä aikaa. `systemctl stop` pysäyttää koko palvelun cgroupin, myös `agents/`-lehden agenttiprosessit (`doc/upgrade/agent-cgroup.md`), ennen uuden version käynnistystä. Älä käynnistä toista palvelinta tai workeria samalla `PAPERCLIP_HOME`lla ikkunan aikana. Tarkista ennen käynnistystä, ettei hakemistossa `~paperclip/.paperclip/instances/default/locks/directory-merge/` ole vanhoja `<hash>.lock/`-hakemistoja (12.11.2026: ei yhtään). Sama koskee rollbackia.
 
 `ExecStartPre` ajaa preflightin jokaisella käynnistyksellä. Jos se epäonnistuu, palvelu ei käynnisty, ja `journalctl -u paperclip.service` näyttää rivin `[paperclip-preflight] FAIL <tunniste>`. Tunnisteet ja poistumiskoodit: 11 branch, 12 ankkuritiedosto puuttuu, 13 migraatio 9010 puuttuu, 14 host-env-suodatin puuttuu, 15 Node < 24.11, 16 git ei lue repoa.
 
-**Go**, kun `systemctl is-active paperclip.service` on `active` ja `curl -fsS $API/api/health` palauttaa 200 viimeistään 5 min restartin jälkeen.
+**Go**, kun `systemctl is-active paperclip.service` on `active` ja `curl -fsS $API/api/health` palauttaa 200 viimeistään 5 min käynnistyksen jälkeen.
 **No-go**: preflight epäonnistuu (älä kiertä sitä, korjaa syy tai tee rollback), palvelu ei nouse 5 min sisällä, tai lokissa on migraatiovirhe. Siirry osioon "Rollback".
 
 ## Vaihe 5 — Migraatiot, preflight ja smoke (aikaraja 30 min)
 
-1. **Migraatiot:** `dbpsql -Atc "select count(*) from drizzle.__drizzle_migrations"` pitäisi olla sama kuin `packages/db/src/migrations/meta/_journal.json`in `entries`-määrä (`jq '.entries | length' packages/db/src/migrations/meta/_journal.json`). Tarkista, ettei lokissa ole `migration`-virhettä: `sudo grep -i 'migrat' /var/log/paperclip.log | tail`.
+1. **Migraatiot:** `dbpsql -Atc "select count(*) from drizzle.__drizzle_migrations"` pitäisi olla sama kuin tuotantopuun journalin `entries`-määrä: `jq '.entries | length' /opt/paperclip/packages/db/src/migrations/meta/_journal.json` (porras 1106: 392). Älä lue journalia kloonista `~/paperclip`: se on tauon takia vanhassa versiossa (351). Tarkista, ettei lokissa ole `migration`-virhettä: `sudo grep -i 'migrat' /var/log/paperclip.log | tail`.
 2. **Preflight:** `sudo -u paperclip /usr/local/bin/paperclip-preflight.sh` tulostaa `OK`-rivin. Kirjaa rivin SHA:t Porraslokiin.
-3. **Smoke:** `scripts/upgrade-smoke.sh $API` (`OUTREACH_METRICS_API_KEY` asetettuna, jolloin digest ja `/metrics` vaaditaan 200:ksi). Jokaisessa portaassa ajetaan lisäksi yksi `claude_local`-heartbeat per aktiivinen yritys, kun SYSTEM_PAUSE on poistettu vaiheessa 6 (katso vaihe 6 kohta 1).
+3. **Smoke** worktreestä `~/cutover-<porras>`: `scripts/upgrade-smoke.sh $API` (`OUTREACH_METRICS_API_KEY` asetettuna, jolloin digest ja `/metrics` vaaditaan 200:ksi). Jokaisessa portaassa ajetaan lisäksi yksi `claude_local`-heartbeat per aktiivinen yritys, kun SYSTEM_PAUSE on poistettu vaiheessa 6 (katso vaihe 6 kohta 1).
 4. **Outreach-tila:** `scripts/outreach-window-report.sh snapshot --label after-restart --out ...` ja `compare before after-restart --expect-paused`.
-5. **Regressiomatriisi:** portaan pakolliset tarkistukset `doc/upgrade/regression-matrix.md`:stä ovat vihreitä.
+5. **Regressiomatriisi:** portaan pakolliset tarkistukset worktreen `~/cutover-<porras>` tiedostosta `doc/upgrade/regression-matrix.md` ovat vihreitä.
 6. **Budjetti ja kulukirjanpito (porras 1023 alkaen, [RK9-701](/RK9/issues/RK9-701)):**
    - Migraatio 9017 vaihtoi oletuksen. Tämä kysely palauttaa `0`: `dbpsql -Atc "select count(*) from budget_policies where unpriced_usage_policy = 'block'"`. Jos tulos on yli 0, 9017 ei ole ajettu loppuun. Tarkista kohta 1 ja lokin `lock timeout` -rivi, ja aja palvelun restart vasta selvityksen jälkeen.
    - Kirjaa ajot, jotka odottavat kulukirjausta: `dbpsql -Atc "select status, count(*), min(coalesce(finished_at, created_at)) from heartbeat_runs where cost_accounting_pending and status in ('succeeded','failed','timed_out','cancelled','interrupted') group by 1"`.
    - Fork ei pysäytä agenttia eikä yritystä pending-ajon takia. Fork kirjaa kuittia vaille jääneen ajon viimeisellä tunnetulla käytöllä 15 min kuluttua ajon päättymisestä (`rk9SettledWithoutReceipt: true`). Kirjauksen tekee kulukirjaustyö (`registerCostAccountingWork`), joka herää itse, kun 15 min täyttyy (ennen porrasta 1106: ajastin `HEARTBEAT_SCHEDULER_INTERVAL_MS`), joten operaattorin ei tarvitse tehdä mitään.
    - Jos sama kysely näyttää 30 min kuluttua ajon, joka päättyi yli 15 min sitten, kirjaa se käsin: `api -X POST "$API/api/companies/<companyId>/costs/retry-accounting" -H 'Content-Type: application/json' -d '{"runId":"<runId>"}'`. Vastaus `{"accounted":true}` tarkoittaa, että ajo on kirjattu. Jos vastaus on `false` tai virhe, kirjaa runId Porraslokiin ja selvitä `accounting_last_error`-sarake.
 7. **Runner ja siivous (porras 1106 alkaen, [RK9-705](/RK9/issues/RK9-705)):**
-   - `dbpsql -Atc "select experimental->>'enableNativeRunner' from instance_settings"` palauttaa `false`. Tarkista tämä jo ennen restarttia: puuttuva avain tarkoittaa arvoa `true`.
+   - Runner on yhä pois: vaiheen 1 kohdan 8 kyselyt antavat saman tuloksen kuin ennen käynnistystä.
    - `dbpsql -Atc "select provider, status, count(*) from chat_endpoints group by 1, 2"`. Jos rivillä `agentmail` on aktiivisia kanavia ja kanavan agentti on low-trust, anna agentille `tasks:assign`. Muuten saapuva viesti ei luo tehtävää (`defaults-hardening.md`, porras 1106).
-   - Lokissa ei ole riviä `building paperclip runner native binary`: `sudo grep -c 'runner native binary' /var/log/paperclip.log` ei kasva restartissa. Palvelun PATHissa ei ole `cargo`a, joten Runnerin build kaataisi käynnistyksen. Build tarvitaan vain, kun `enableNativeRunner` tai `enableOpenAiDot` on päällä tai kannassa on kesken jäänyt Runner-ajo.
+   - Lokissa ei ole riviä `building paperclip runner native binary`: `sudo grep -c 'runner native binary' /var/log/paperclip.log` ei kasva käynnistyksessä.
    - Työtilojen siivous ei vaadi muutosta `paperclip-start.sh`:iin. Forkin oletukset ovat koodissa: siivous 7 vrk:n jälkeen, tiivistys pois.
    - `PAPERCLIP_SKILL_SOURCE_SYNC_ENABLED` jää asettamatta.
 
@@ -193,7 +212,7 @@ Tähän vaiheeseen mennään vain, kun vaiheen 5 go on annettu. **Tämän jälke
 1. **SYSTEM_PAUSE pois:** `api -X POST "$API/api/instance/system-resume"`. Odota yksi heartbeat-kierros ja tarkista, että ajot käynnistyvät.
 2. **Outreach jatkuu:** jatka vain ne lähettäjät, jotka pausetit vaiheessa 2 (`POST .../outreach/senders/<sender>/resume`). Älä jatka lähettäjiä, jotka olivat pausella jo ennen ikkunaa. Käynnistä sen jälkeen daemon: `ssh <käyttäjä>@100.103.149.19 'sudo systemctl start outreach-sender.service'`, ja tarkista sen loki.
 3. **Skillien tuntipäivitys takaisin**, kun vaiheen 5 go on annettu: `crontab -l | sed 's/^#HOLD-CUTOVER //' | crontab -`. Todenna: `crontab -l | grep checkout-pull` alkaa taas merkinnällä `7 *`.
-   **Update-holdi pois** vasta, kun 24 h seuranta on vihreä ja `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master` (haun jälkeen): `sudo rm /etc/paperclip/update-hold`. Hold ilmoittaa Telegramiin 72 h:n jälkeen. Poista holdi vasta, kun seuraavan portaan merge-haara ei ole auki.
+   **Update-holdi pois** vasta, kun 24 h seuranta on vihreä ja `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master` (haun jälkeen): `sudo rm /etc/paperclip/update-hold`. Hold ilmoittaa Telegramiin 72 h:n jälkeen. Poista holdi vasta, kun seuraavan portaan merge-haara ei ole auki. Poista samalla worktree: `git -C ~/paperclip worktree remove ~/cutover-<porras>`.
 4. **Master vapautetaan** (sääntö 3) kirjaamalla Porraslokiin, että porras on tuotannossa.
 5. **Jälkeen-raportti:** heti jatkon jälkeen ja 1 h, 6 h ja 24 h kohdalla: `scripts/outreach-window-report.sh snapshot --label after-resume --out ...` ja `compare before after-resume`. Tulos "ei löydöksiä" tarkoittaa, ettei viestejä ole hävinnyt eikä kaksinkertaistunut, ja että saapuneet vastaukset ovat säilyneet ([RK9-234](/RK9/issues/RK9-234): vastaus talletetaan ennen reititystä).
 6. **24 h seuranta:** tarkista `/metrics` kohta `outreach_inbound_unrouted` (pitää pysyä ennallaan tai laskea), `outreach_inbound_reply_unmatched` (ei uusia rivejä), `journalctl -u paperclip.service --since <ikkuna>` (ei `[paperclip-preflight] FAIL`-rivejä eikä toistuvia restarteja), yön digest (`outreach-digest.sh`, 05:00Z) ja `sudo tail /var/log/paperclip-update.log`.
@@ -207,14 +226,16 @@ Päätös tehdään ennen outreachin jatkamista (vaiheet 4–5). Aikaraja päät
 
 | Tilanne | Päätös |
 |---|---|
-| Preflight epäonnistuu eikä syytä saa korjattua 15 min:ssä | Rollback |
-| Palvelu ei nouse 5 min:ssä restartista | Rollback |
+| Preflight epäonnistuu ennen käynnistystä eikä syytä saa korjattua 15 min:ssä | Rollback. Pelkkä koodi riittää, jos kanta on koskematon (alla) |
+| Palvelu ei nouse 5 min:ssä käynnistyksestä | Rollback koodi **ja** kanta |
 | Migraatio epäonnistui kesken (kanta osittain migroitu) | Rollback koodi **ja** kanta |
 | Smoke-tarkistus punainen fork-kyvyssä (outreach, resend/ses-inbound, webhookit) | Rollback |
 | Smoke-tarkistus punainen upstream-kyvyssä, joka ei kosketa forkin toimintaa | Ei rollbackia; korjaa eteenpäin tai jatka operaattorin päätöksellä |
 | Löydös vasta vaiheen 6 jälkeen | **Ei rollbackia.** Korjaa eteenpäin. Poikkeus: ikkunan data exportataan ja replayataan (alla) |
 
-**Palautus on aina koodi ja kanta yhdessä (porras 1106 alkaen).** Migraatiot 0347, 0348, 0354–0356, 0358 ja 0372 lisäävät triggereitä, muun muassa tauluihin `agents`, `activity_log` ja `issues`. Jos vain koodi palautetaan, triggerit jäävät kantaan ja ajetaan vanhan koodin kirjoituksissa. Vanhaa koodia ei ole testattu niiden kanssa. Aja siksi R1–R11 kokonaan, myös silloin, kun vika on vain koodissa. Skillien tuntipäivitys pysyy tauolla R11:n loppuun.
+**Palautus on koodi ja kanta yhdessä, kun uusi versio on ehtinyt käynnistyä (porras 1106 alkaen).** Migraatiot 0347, 0348, 0354–0356, 0358 ja 0372 lisäävät triggereitä, muun muassa tauluihin `agents`, `activity_log` ja `issues`. Jos vain koodi palautetaan, triggerit jäävät kantaan ja ajetaan vanhan koodin kirjoituksissa. Vanhaa koodia ei ole testattu niiden kanssa. Aja siksi R1–R11 kokonaan, myös silloin, kun vika on vain koodissa. Skillien tuntipäivitys pysyy tauolla R11:n kohtaan 5 asti.
+
+**Poikkeus: kanta on koskematon.** Jos palvelu pysäytettiin ennen resetiä, sitä ei ole käynnistetty ja migraatioiden määrä on sama kuin vaiheessa 4 kirjattu luku, aja vain R6, R7, R10 ja R11.
 
 **Rollback ennen jatkoa.** Vaiheet ajetaan tässä järjestyksessä. Palvelu pysyy pysäytettynä vaiheeseen R10 asti, jotta kantaan ei tule uusia kirjoituksia viennin, todennuksen ja tuonnin välissä. **Update-holdi pysyy paikallaan koko rollbackin ajan** (R11).
 
@@ -235,7 +256,7 @@ WINDOW_START=<vaiheen 2 alkuaika, ISO, esim. 2026-10-04T05:00:00Z>
 | R8 | Todenna palautus ennen palvelun käynnistystä. | `scripts/pre-upgrade-snapshot.sh --verify "$SNAP"` tulostaa `VERIFY_OK` tai erot (taulumäärä, migraatiomäärä, avaintaulujen rivit). Tarkistus ei näe yksittäistä saraketta: R4 (tyhjä kanta) takaa, ettei vanhaa skeemaa jää sekaan. |
 | R9 | Tuo ikkunan data takaisin **ennen palvelun käynnistystä ja ennen kuin yhtään lähettäjää jatketaan**. Suppressiot ensin: palautettu kanta ei tiedä ikkunan aikana kirjautuneista unsubscribeista, ja jatko lähettäisi niille viestejä. | Ks. alla |
 | R10 | Käynnistä palvelu ja todenna. | `sudo systemctl start paperclip.service`, `scripts/upgrade-smoke.sh $API`, sitten `scripts/outreach-window-report.sh snapshot --label after-rollback --out "$SNAP/after-rollback.json"` ja `scripts/outreach-window-report.sh compare /var/backups/paperclip-pre-upgrade/<porras>-before.json "$SNAP/after-rollback.json" --expect-paused` (lähettäjät ovat vielä pausella) |
-| R11 | **Estä hylätyn portaan paluu.** R6 asetti `/opt/paperclip`in vanhaan SHA:han, joka on masterin esi-isä. Seuraava 05:00Z-päivitys vetäisi masterin (hylätyn portaan) takaisin ja käynnistäisi sen migraatioineen. Holdi estää tämän vain niin kauan kuin se on paikallaan. | 1) Holdi pysyy. 2) Revertaa porras masterista PR:llä: merge-commit-mergelle `git revert -m 1 <porras-merge-sha>`, squash-mergelle `git revert <squash-sha>` (ilman `-m`). 3) Mergeä revert. 4) Vie prod samaan tilaan: `sudo -u paperclip git -C /opt/paperclip remote get-url origin` sisältää `mv50000/paperclip` (muuten älä jatka), sitten `sudo -u paperclip git -C /opt/paperclip fetch origin && sudo -u paperclip git -C /opt/paperclip reset --hard origin/master`, `pnpm install --frozen-lockfile` paperclipina ja `sudo systemctl restart paperclip.service`, sitten preflight ja smoke. 5) Poista holdi vasta, kun `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master`. 6) **Ennen saman portaan uutta yritystä** revertaa revert (`git revert <revert-sha>`) tai luo porras uudelleen tuoreesta masterista: muuten `git merge <tagi>` sanoo "Already up to date" ja porras jää hiljaa pois. |
+| R11 | **Estä hylätyn portaan paluu.** R6 asetti `/opt/paperclip`in vanhaan SHA:han, joka on masterin esi-isä. Seuraava 05:00Z-päivitys vetäisi masterin (hylätyn portaan) takaisin ja käynnistäisi sen migraatioineen. Holdi estää tämän vain niin kauan kuin se on paikallaan. | 1) Holdi pysyy. 2) Revertaa porras masterista PR:llä: merge-commit-mergelle `git revert -m 1 <porras-merge-sha>`, squash-mergelle `git revert <squash-sha>` (ilman `-m`). 3) Mergeä revert. 4) Vie prod samaan tilaan: `sudo -u paperclip git -C /opt/paperclip remote get-url origin` sisältää `mv50000/paperclip` (muuten älä jatka), sitten `sudo -u paperclip git -C /opt/paperclip fetch origin`, `sudo systemctl stop paperclip.service` (ennen resetiä, sama syy kuin vaiheessa 4), `sudo -u paperclip git -C /opt/paperclip reset --hard origin/master`, `sudo -u paperclip bash -c 'cd /opt/paperclip && pnpm install --frozen-lockfile'`, `sudo -u paperclip /usr/local/bin/paperclip-preflight.sh`, `sudo systemctl start paperclip.service` ja lopuksi smoke. 5) Kun `sudo -u paperclip git -C /opt/paperclip rev-parse HEAD` on sama kuin `origin/master`, poista holdi (`sudo rm /etc/paperclip/update-hold`) ja palauta skillien tuntipäivitys: `crontab -l \| sed 's/^#HOLD-CUTOVER //' \| crontab -`. Todenna: `crontab -l \| grep checkout-pull` alkaa merkinnällä `7 *`. Älä palauta sitä ennen revertin mergeä: se hakisi hylätyn portaan skillit. 6) **Ennen saman portaan uutta yritystä** revertaa revert (`git revert <revert-sha>`) tai luo porras uudelleen tuoreesta masterista: muuten `git merge <tagi>` sanoo "Already up to date" ja porras jää hiljaa pois. |
 
 R9, suppressiot (idempotentti; keskeytyy ensimmäiseen virheeseen). Vienti sisältää ikkunan rivit ja kaikki kiellot niiden iästä riippumatta, koska palautunut osoite (`bounce_hard`) voi vaihtua ikkunassa kielloksi ilman uutta `created_at`-aikaa. Tuonti vaihtaa `bounce_hard`-rivin kielloksi, mutta ei koskaan päinvastoin (RK9-1399). `scripts/outreach-window-report-test.sh` ajaa tämän SQL:n sellaisenaan:
 
