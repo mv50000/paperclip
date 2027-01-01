@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { eq, like } from "drizzle-orm";
 import express from "express";
 import type { Server } from "node:http";
-import {
+import fs, {
   appendFileSync,
   copyFileSync,
   mkdirSync,
@@ -48,7 +48,8 @@ import type { SmtpResult, SmtpSendOptions } from "../services/outreach/smtp-clie
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const OK: SmtpResult = { ok: true, code: 250, response: "250 OK" };
-const failed = (code: number, response: string): SmtpResult => ({ ok: false, code, response });
+/** A refusal of the recipient. */
+const failed = (code: number, response: string): SmtpResult => ({ ok: false, code, response, recipientRefused: true });
 
 beforeEach(() => {
   for (const method of ["log", "warn", "error"] as const) vi.spyOn(console, method).mockImplementation(() => {});
@@ -69,6 +70,13 @@ describe("toSendReport", () => {
     expect(reportOutreachSendResultSchema.parse(report)).toEqual(report);
     expect(report).toMatchObject({ outcome: "failed", smtpCode });
     expect(JSON.stringify(report)).not.toMatch(/\\u(0000|d[89ab])/i);
+  });
+
+  // RK9-1439
+  it("is no bounce when the 5xx is not about the recipient", () => {
+    const report = toSendReport({ ok: false, code: 554, response: "554 no service" }, 1, "matti@y.fi");
+    expect(report).toEqual({ outcome: "failed", smtpCode: UNEXPECTED_SMTP_CODE, response: "(SMTP code 554) 554 no service", attempt: 1 });
+    expect(toSendReport({ ok: false, code: 450, response: "450 busy" })).toMatchObject({ smtpCode: 450, response: "450 busy" });
   });
 
   it("keeps the original code in the text, and a normal failure as it is", () => {
@@ -132,6 +140,7 @@ describe("runOutreachSender", () => {
       onPoll,
       onDial,
       onSent,
+      onSleep,
       envelopeTo = () => "matti@y.fi",
     }: {
       journal?: SendJournal;
@@ -140,6 +149,7 @@ describe("runOutreachSender", () => {
       onPoll?: (poll: number) => void;
       onDial?: (id: string) => void;
       onSent?: (id: string) => void;
+      onSleep?: () => void;
       envelopeTo?: (id: string) => string;
     } = {},
   ) {
@@ -193,6 +203,7 @@ describe("runOutreachSender", () => {
       sendMail,
       sleep: async (ms) => {
         sleeps.push(ms);
+        onSleep?.();
         if (ms !== 7) steps.push("pause");
         if (sleeps.filter((s) => s === 7).length === 12) stop.abort();
       },
@@ -429,10 +440,23 @@ describe("runOutreachSender", () => {
   });
 
   it("never sends a mail again when the final reply was lost, and pauses before the next one", async () => {
-    const { posted, sends, sleeps } = await run([["m1", "m2"], ["m1"], []], [], [LOST_REPLY]);
-    expect(sends).toBe(1);
-    expect(posted).toEqual([unconfirmed("m1"), unconfirmed("m1")]);
-    expect(sleeps[0]).toBe(UNCONFIRMED_PAUSE_MS);
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const pollTimes: number[] = [];
+      const { posted, sends } = await run([["m1", "m2"], ["m1"], []], [500, 500, 500, 500, 500], [LOST_REPLY], {
+        onPoll: () => pollTimes.push(now),
+        onSleep: () => {
+          now += UNCONFIRMED_PAUSE_MS / 6;
+        },
+      });
+      expect(sends).toBe(1);
+      expect(pollTimes[1] - pollTimes[0]).toBeGreaterThanOrEqual(UNCONFIRMED_PAUSE_MS);
+      // The report goes on during the pause, and the queue hands m1 out once more after it.
+      expect(posted).toEqual(Array(7).fill(unconfirmed("m1")));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("logs no address and no text of the mail server", async () => {
@@ -618,6 +642,37 @@ describe("runOutreachSender", () => {
       });
       expect(atHandover).toContain('"m1"');
       expect(atHandover).toContain('"m2"');
+    });
+
+    it("writes the open report back also in the long pause after an unknown outcome", async () => {
+      const journal = withBackup();
+      let sleeps = 0;
+      let inPause = "";
+      await run([["m1"], []], Array(100).fill(500), [LOST_REPLY], {
+        journal,
+        onSleep: () => {
+          sleeps += 1;
+          // After the three retries of the report and one poll interval.
+          if (sleeps === 5) truncateSync(file());
+          if (sleeps === 6) inPause = readFileSync(file(), "utf8");
+        },
+      });
+      expect(inPause).toContain('"m1"');
+    });
+
+    // The line of m1 is in the file, but the process does not know that, and m1 never left.
+    it.each([["with", true], ["without", false]])("sends a mail once when the disk failed right before its handover (%s a restart)", async (_name, restarts) => {
+      const first = restart();
+      const fsync = vi.spyOn(fs, "fsyncSync").mockImplementationOnce(() => {
+        throw new Error("EIO");
+      });
+      const polls = restarts ? [["m1"], []] : [["m1"], ["m1"], []];
+      const { sends, posted } = await run(polls, [], [], { journal: first });
+      fsync.mockRestore();
+      expect({ sends, posted }).toEqual(restarts ? { sends: 0, posted: [] } : { sends: 1, posted: [sent("m1")] });
+      if (!restarts) return;
+      const next = await run([["m1"], []], [], [], { journal: restart() });
+      expect(next).toMatchObject({ sends: 1, posted: [sent("m1")] });
     });
 
     it("does not lose an open report when the file is removed and the process then dies", async () => {

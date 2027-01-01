@@ -482,15 +482,23 @@ Not changed, on purpose:
 - **A file that names a mail that the daemon does not know** ends the process, like a
   replaced file. This happens when somebody restores a backup over a lost journal. The
   new process reads it.
+- **A failed write before the handover** means that the mail is not handed over. The line
+  can be in the file all the same, so the next check corrects it.
 - **A file that cannot be read or written** stops the sending: `sending is on hold until
   the journal works again`.
 - **What is left:** the file is cleared, and the process dies suddenly (SIGKILL, out of
   memory, a power cut) before the next check. The check runs every 30 seconds when the
-  queue is empty. Inside a batch the gap is one pause between two mails, at most about
-  three minutes. Only a mail whose report is open at that moment can go out again.
+  queue is empty, when the sending is on hold, and in the 30 minutes after an unknown
+  outcome. Inside a batch the gap is a few minutes: the pause between two mails, or the
+  first tries of a report. Only a mail whose report is open at that moment can go out again.
 
 **Whom a 5xx is about**
 
+- **Only an answer to `RCPT TO` is about the recipient.** Another 5xx (the greeting, the
+  sender, the content, a milter) goes to the server as 451 with the original code in the
+  text: a retry, and `failed` after three tries. Before this, one wrong setting of Postfix
+  put each recipient on the permanent list. A bounce from the recipient's own server comes
+  later as its own mail and is not affected.
 - **The report of a 5xx has `envelopeTo`**, the address that the mail server refused. An
   older server ignores it.
 - **The server takes the address** when it is the prospect's present one, or the one that

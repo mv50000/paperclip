@@ -269,7 +269,15 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
     handover: (id) => {
       verify();
       const line: JournalLine = { id, at: at(), event: "handover" };
-      append(line);
+      try {
+        append(line);
+      } catch (err) {
+        // The line can be in the file all the same, and it would say that the mail may have left. So `verify`
+        // must know better: the mail is not handed over, and nothing about it is open.
+        const report: SendReport = { outcome: "failed", smtpCode: 451, response: "" };
+        if (!entries.has(id)) entries.set(id, { report, at: line.at, settled: true });
+        throw err;
+      }
       applyLine(entries, line);
     },
     outcome: (id, report) => tryAppend({ id, at: at(), event: "outcome", report: withoutAddress(report) }),

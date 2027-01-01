@@ -49,7 +49,9 @@ export function toSendReport(result: SmtpResult, attempt?: number, envelopeTo?: 
   const sentAt = new Date().toISOString();
   if (result.ok) return { outcome: "sent", sentAt };
   if (result.unconfirmed) return { outcome: "sent", sentAt, confirmed: false };
-  const codeAllowed = Number.isInteger(result.code) && result.code >= 400 && result.code <= 599;
+  // RK9-1439: a 5xx to the greeting, the sender or the content is no bounce. The server would suppress the recipient for it.
+  const highest = result.recipientRefused ? 599 : 499;
+  const codeAllowed = Number.isInteger(result.code) && result.code >= 400 && result.code <= highest;
   const text = codeAllowed ? result.response : `(SMTP code ${result.code}) ${result.response}`;
   const response = text
     // Postgres stores neither a NUL character nor half of a surrogate pair (a cut
@@ -131,6 +133,8 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   /** RK9-1437: false for an older server, which does not have the clearance route. */
   let serverClears = false;
   let warnedOldServer = false;
+  /** The end of the pause after an unknown outcome. */
+  let pausedUntil = 0;
   /** Set when only a new process can go on. */
   let fatal: Error | undefined;
 
@@ -296,7 +300,8 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     await deliverReport(item.id, report, REPORT_RETRY_DELAYS_MS);
     if (!result.unconfirmed) return "sent";
     console.error(`outreach-sender: pausing ${UNCONFIRMED_PAUSE_MS / 60_000} minutes, check the mail server`);
-    await sleep(UNCONFIRMED_PAUSE_MS);
+    // Not a sleep here: the loop goes on with the journal and the open reports.
+    pausedUntil = Date.now() + UNCONFIRMED_PAUSE_MS;
     return "stop";
   }
 
@@ -322,6 +327,10 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     if (fatal || !maySend() || !journalWorks) {
       const until = journalWorks ? `the server takes the ${unreported.size} open report(s)` : "the journal works again";
       console.error(`outreach-sender: sending is on hold until ${until}`);
+      await sleep(opts.pollMs);
+      continue;
+    }
+    if (Date.now() < pausedUntil) {
       await sleep(opts.pollMs);
       continue;
     }

@@ -17,6 +17,8 @@ export interface SmtpResult {
    * nobody knows whether the server took it. Never send the same mail again.
    */
   unconfirmed?: true;
+  /** RK9-1439: the refusal is the answer to RCPT TO. Only that one is about the recipient. */
+  recipientRefused?: true;
   /** What went wrong without a reply from the server. Our own text, so it holds no address of a person. */
   localError?: string;
 }
@@ -151,7 +153,7 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     write(socket, `RCPT TO:<${opts.envelopeTo}>`);
     const rcptTo = await readResponse(socket, timeoutMs);
     if (rcptTo.code !== 250 && rcptTo.code !== 251) {
-      return finish(socket, { ok: false, code: rcptTo.code, response: rcptTo.text });
+      return finish(socket, { ok: false, code: rcptTo.code, response: rcptTo.text, recipientRefused: true });
     }
 
     write(socket, "DATA");

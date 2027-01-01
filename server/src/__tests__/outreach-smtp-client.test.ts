@@ -116,8 +116,7 @@ describe("sendMail (raw SMTP dialog)", () => {
       data: "Subject: hi\r\n\r\nHello.",
     });
 
-    expect(result.ok).toBe(false);
-    expect(result.code).toBe(550);
+    expect(result).toMatchObject({ ok: false, code: 550, recipientRefused: true });
   });
 
   it("classifies a 4xx DATA rejection as a retryable failure", async () => {
@@ -194,6 +193,16 @@ describe("sendMail (raw SMTP dialog)", () => {
       const { result } = await send((s) => s.write("451 4.3.0 try later\r\n"));
       expect(result).toMatchObject({ ok: false, code: 451 });
       expect(result.unconfirmed).toBeUndefined();
+    });
+
+    // RK9-1439: a wrong setting of the mail server must not look like a dead address.
+    it.each<[string, (socket: Socket) => void, ((socket: Socket) => void)?]>([
+      ["the content", (s) => s.write("550 5.7.1 rejected by milter\r\n")],
+      ["DATA", () => {}, (s) => s.write("554 no valid recipients\r\n")],
+    ])("a 5xx to %s is not about the recipient", async (_name, atEnd, atData) => {
+      const { result } = await send(atEnd, atData);
+      expect(result.code).toBeGreaterThanOrEqual(550);
+      expect(result.recipientRefused).toBeUndefined();
     });
 
     it("a connection that breaks before the handover is a normal retry", async () => {
