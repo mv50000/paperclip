@@ -257,3 +257,30 @@ export const outreachSenderPauses = pgTable(
     identityIdx: index("outreach_sender_pauses_identity_idx").on(table.senderIdentity),
   }),
 );
+
+/**
+ * RK9-1288: SMTP `RCPT TO` probe verdicts, one row per address, migration
+ * 9018. GLOBAL — no company_id — like `outreachSuppressions`: an address is
+ * probed once for the whole instance, and the daily limits protect one shared
+ * IP. Holds a hash of the address and codes only, never the address or the
+ * remote server's text. See docs/implementation-notes/outreach-mailbox-probe.md.
+ */
+export const outreachMailboxProbes = pgTable(
+  "outreach_mailbox_probes",
+  {
+    /** SHA-256 hex of the lower-cased address. */
+    emailHash: text("email_hash").primaryKey(),
+    /** Mail operator: the last two labels of the MX host. */
+    mxGroup: text("mx_group").notNull(),
+    /** `pending` while the probe runs, then a `MailboxProbeOutcome`. */
+    outcome: text("outcome").notNull(),
+    stage: text("stage"),
+    smtpCode: integer("smtp_code"),
+    enhancedCode: text("enhanced_code"),
+    probedAt: timestamp("probed_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    probedAtIdx: index("outreach_mailbox_probes_probed_at_idx").on(table.probedAt),
+  }),
+);

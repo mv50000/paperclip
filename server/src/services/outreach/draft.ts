@@ -9,13 +9,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Db } from "@paperclipai/db";
-import type { OutreachTemplateCompany } from "@paperclipai/shared";
+import type { OutreachProspectStatus, OutreachTemplateCompany } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { findOutreachSuppressed } from "./suppressions.js";
 import { getProspect } from "./prospects.js";
 import { createDraftMessage, rejectMessage } from "./messages.js";
 import { runQualityGate } from "./quality-gate.js";
 import { checkRecipientDomain, type RecipientDomainResolver } from "./recipient-domain.js";
+import { checkRecipientMailbox, defaultMailboxProbeDeps, type MailboxProbeDeps } from "./mailbox-probe.js";
+import { PROSPECT_TERMINAL_STATUSES } from "./logic.js";
 import { getSequence, listActiveSequencesForTemplate } from "./sequences.js";
 import { formatFindingsForPrompt, readStoredAudit, type AuditDisqualifyReason, type StoredAuditFinding } from "./site-audit.js";
 
@@ -474,6 +476,8 @@ export type DraftOutcome =
         | "missing_email"
         | "recipient_domain_unresolvable"
         | "recipient_domain_transient"
+        | "recipient_mailbox_unknown"
+        | "recipient_mailbox_probe_deferred"
         | "sequence_not_found"
         | "prospect_not_contactable"
         | AuditDisqualifyReason
@@ -494,6 +498,7 @@ export async function draftMessageForProspect(
   prospectId: string,
   sequenceId: string,
   recipientResolver?: RecipientDomainResolver,
+  mailboxProbe: MailboxProbeDeps = defaultMailboxProbeDeps(recipientResolver),
 ): Promise<DraftOutcome> {
   const prospect = await getProspect(db, companyId, prospectId);
   if (!prospect) return { ok: false, reason: "prospect_not_found", costUsd: 0 };
@@ -540,6 +545,20 @@ export async function draftMessageForProspect(
       return { ok: false, reason: stored.qualification.reason, costUsd: 0 };
     }
     auditFindings = stored.findings;
+  }
+
+  // RK9-1288 (off by default): one SMTP RCPT probe per address, last of the
+  // free checks so that a prospect skipped above costs no connection. A
+  // prospect we may not contact is never probed; createDraftMessage refuses it.
+  if (
+    mailboxProbe.config &&
+    !PROSPECT_TERMINAL_STATUSES.has(prospect.status as OutreachProspectStatus) &&
+    (await findOutreachSuppressed(db, [prospect.email])).size === 0
+  ) {
+    const mailbox = await checkRecipientMailbox(db, prospect.email, mailboxProbe);
+    logger.info({ prospectId, mailbox }, "outreach draft: recipient mailbox check");
+    if (mailbox.status === "reject") return { ok: false, reason: "recipient_mailbox_unknown", costUsd: 0 };
+    if (mailbox.status === "defer") return { ok: false, reason: "recipient_mailbox_probe_deferred", costUsd: 0 };
   }
 
   const system = loadTemplate(company);

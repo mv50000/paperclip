@@ -358,13 +358,11 @@ syytä" is the look of a false bounce. The alert text changes only after the
 rule is updated on skynet (`~/.claude/hosts/skynet/outreach-metrics/`); the
 digest needs nothing.
 
-**Option 2 of RK9-1226 (a per-address check before drafting) is not built
-here.** The MX check above already rejects dead domains; the three
+**Option 2 of RK9-1226 (a per-address check before drafting) is built but off
+(RK9-1288).** The MX check above already rejects dead domains; the three
 bounces of 9.–14.12. were live domains with a dead mailbox, which only an
-SMTP `RCPT TO` probe can see. That probe needs a host and IP decision first:
-from paperclip-01 it tests the wrong host (see the RK9-1125 note in
-`outreach-sender.md`), and from rk9-prod it probes Microsoft 365 and Google
-from the sending IP whose reputation this rule protects. Follow-up ticket.
+SMTP `RCPT TO` probe can see. It must not run from rk9-prod, the sending IP.
+See [outreach-mailbox-probe.md](./outreach-mailbox-probe.md).
 
 ## DNSBL check
 
