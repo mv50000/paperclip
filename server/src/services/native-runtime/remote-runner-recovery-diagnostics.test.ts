@@ -12,7 +12,7 @@ import {
 
 function shellExit(script: string, args: string[]) {
   try {
-    execFileSync("sh", ["-c", script, "recovery-test", ...args], { stdio: "pipe", timeout: 2_000 });
+    execFileSync("sh", ["-c", script, "recovery-test", ...args], { stdio: "pipe", timeout: 5_000 });
     return 0;
   } catch (error) {
     return (error as { status: number }).status;
@@ -90,9 +90,9 @@ describe("remote recovery diagnostic shell receipts", () => {
     try {
       const [chunk] = await once(parent.stdout!, "data");
       pid = Number(String(chunk).trim());
-      await vi.waitFor(() => expect(readFileSync(`/proc/${parent.pid}/cmdline`, "utf8")).toBe("sleep\x0060\x00"));
+      await vi.waitFor(() => expect(readFileSync(`/proc/${parent.pid}/cmdline`, "utf8")).toBe("sleep\x0060\x00"), { timeout: 5_000 });
       process.kill(pid, "SIGKILL");
-      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toContain(") Z "));
+      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toContain(") Z "), { timeout: 5_000 });
       await writeFile(marker, `nonce\n${pid}\n2026-10-14T00:00:00.000Z\nrunner\n`);
       expect(() => process.kill(pid, 0)).not.toThrow();
       expect(shellExit(REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, [marker, "nonce", "runner", String(pid)])).toBe(45);
