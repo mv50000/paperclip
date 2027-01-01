@@ -327,6 +327,15 @@ describe("runOutreachSender", () => {
       expect(restart().handedOver.size).toBe(0);
     });
 
+    it("hands nothing over after a second process has replaced the file", () => {
+      const first = restart();
+      first.handover("m1");
+      const second = restart();
+      expect(() => first.handover("m2")).toThrow("another process");
+      second.handover("m3");
+      expect([...restart().unreported.keys()]).toEqual(["m1", "m3"]);
+    });
+
     it("survives a line that a crash has cut, also when a new line follows it", () => {
       const journal = restart();
       journal.handover("m1");

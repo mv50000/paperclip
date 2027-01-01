@@ -422,11 +422,12 @@ describe("answer to an outreach reply", () => {
       });
 
       it.each([
-        [450, noneLeft],
-        [421, oneEach], // also the code of a broken connection: the mail may have left
-      ])("after SMTP %i and then a refusal", async (first, expected) => {
+        [450, undefined, noneLeft],
+        [421, undefined, oneEach], // an old daemon reports a broken connection so too: the mail may have left
+        [421, 1, noneLeft], // RK9-1434: this daemon would have said that it does not know
+      ])("after SMTP %i (attempt %s) and then a refusal", async (first, attempt, expected) => {
         const id = await queuedByAgent();
-        expect((await report(id, refused(first))).body.status).toBe("queued");
+        expect((await report(id, { ...refused(first), attempt })).body.status).toBe("queued");
         expect((await report(id, refused(550))).body.status).toBe("failed");
         expect(await used()).toEqual(expected);
       });
@@ -562,6 +563,13 @@ describe("answer to an outreach reply", () => {
         expect(await comments(parent.issueId!)).toEqual([expect.stringContaining(rfc822Id)]);
         expect(await openReplies()).toBe(1);
         expect(await quota()).toEqual([1]);
+      });
+
+      it.each(["done", "cancelled"])("opens an issue for it when the reply's own issue is %s", async (status) => {
+        const { id, parent } = await queued();
+        await db.update(issues).set({ status }).where(eq(issues.id, parent.issueId!));
+        await report(id, { outcome: "sent", confirmed: false });
+        expect(await db.select().from(issues).where(eq(issues.originKind, "outreach_send_unconfirmed"))).toHaveLength(1);
       });
 
       it("opens an issue for it when the thread has none", async () => {

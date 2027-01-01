@@ -132,7 +132,9 @@ echo "== viesti, jonka lähtöä ei tiedetä (RK9-1434)"
 sql "UPDATE outreach_messages SET status='unknown' WHERE id='$(u 4)'"
 U="$TMP/unknown.json"; "$SUT" snapshot --out "$U" >/dev/null
 OUT=$("$SUT" compare "$B" "$U" 2>&1); RC=$?
-[ "$RC" = 0 ] && ok "queued -> unknown ei ole löydös" || bad "exit $RC: $OUT"
+[ "$RC" = 0 ] && has "queued -> unknown on huomautus" "$OUT" "HUOM: 1 viestin lähtöä ei tiedetä" || bad "exit $RC: $OUT"
+OUT=$("$SUT" compare "$B" "$U" --expect-paused 2>&1); RC=$?
+[ "$RC" = 1 ] && has "pysäytetyssä ikkunassa se on löydös" "$OUT" "PYSÄYTYS: 1 viestiä on ehkä lähtenyt" || bad "exit $RC: $OUT"
 sql "UPDATE outreach_messages SET status='queued' WHERE id='$(u 4)'"
 "$SUT" snapshot --out "$A" >/dev/null
 OUT=$("$SUT" compare "$U" "$A" 2>&1); RC=$?

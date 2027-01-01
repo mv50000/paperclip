@@ -130,6 +130,11 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   syncDirectory(dir);
 
   const log = fs.openSync(file, "a", 0o600);
+  const inode = fs.fstatSync(log).ino;
+  /** A second process, or a person, replaced the file: the next process would not see what this one writes. */
+  function assertStillTheFile(): void {
+    if (fs.statSync(file).ino !== inode) throw new Error(`another process has replaced ${file}`);
+  }
   function append(line: JournalLine): void {
     // The line break comes first too: a full disk can leave half a line behind, and this line must not join it.
     fs.writeFileSync(log, `\n${toLine(line)}`);
@@ -147,7 +152,10 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   return {
     handedOver,
     unreported,
-    handover: (id) => append({ id, at: at(), event: "handover" }),
+    handover: (id) => {
+      assertStillTheFile();
+      append({ id, at: at(), event: "handover" });
+    },
     outcome: (id, report) => tryAppend({ id, at: at(), event: "outcome", report: withoutResponse(report) }),
     settled: (id) => tryAppend({ id, at: at(), event: "settled" }),
     close: () => fs.closeSync(log),

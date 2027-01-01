@@ -115,7 +115,7 @@ compare() {
   [ -f "$before" ] && [ -f "$after" ] || die "compare vaatii kaksi JSON-tiedostoa"
   [ "${3:-}" != "--expect-paused" ] || expect_paused=1
   n() { jq -r ".$2" "$1"; }
-  local i0 i1 u0 u1 r0 r1 dup1 s0 s1 diff lost reverted moved rlost rreverted rmoved
+  local i0 i1 u0 u1 r0 r1 dup1 s0 s1 diff lost reverted moved unclear rlost rreverted rmoved
   i0=$(n "$before" inbound_total); i1=$(n "$after" inbound_total)
   u0=$(n "$before" inbound_unrouted); u1=$(n "$after" inbound_unrouted)
   r0=$(n "$before" reply_unmatched); r1=$(n "$after" reply_unmatched)
@@ -133,6 +133,9 @@ compare() {
       lost:     [$B | to_entries[] | select((.value == "queued" or .value == "approved" or .value == "sent" or .value == "unknown") and ($A[.key] == null)) | .key],
       reverted: [$B | to_entries[] | select((.value == "sent" or .value == "unknown") and $A[.key] != null and $A[.key] != "sent" and $A[.key] != .value) | .key],
       moved:    [$B | to_entries[] | select((.value == "queued" or .value == "approved") and $A[.key] == "sent") | .key],
+      # Kylmät viestit ja vastaukset, joiden lähtö jäi ikkunan aikana epäselväksi.
+      unclear:  ([$A | to_entries[] | select(.value == "unknown" and $B[.key] != "unknown") | .key]
+                 + [$RA | to_entries[] | select($R and .value == "unknown" and $RB[.key] != "unknown") | .key]),
       # Vastauksen tilat: queued -> sent -> bounced, queued -> failed tai queued -> unknown. Löydös on tila, josta jono voi lähettää uudelleen.
       rlost:     [$RB | to_entries[] | select($R and .value != "failed" and $RA[.key] == null) | .key],
       rreverted: [$RB | to_entries[] | select($RA[.key] != null and (
@@ -140,7 +143,7 @@ compare() {
                     or ((.value == "failed" or .value == "unknown") and $RA[.key] == "queued"))) | .key],
       rmoved:    [$RA | to_entries[] | select($R and (.value == "sent" or .value == "bounced") and $RB[.key] != "sent" and $RB[.key] != "bounced") | .key]
     }')
-  lost=$(jq '.lost | length' <<<"$diff"); reverted=$(jq '.reverted | length' <<<"$diff"); moved=$(jq '.moved | length' <<<"$diff")
+  lost=$(jq '.lost | length' <<<"$diff"); reverted=$(jq '.reverted | length' <<<"$diff"); moved=$(jq '.moved | length' <<<"$diff"); unclear=$(jq '.unclear | length' <<<"$diff")
   rlost=$(jq '.rlost | length' <<<"$diff"); rreverted=$(jq '.rreverted | length' <<<"$diff"); rmoved=$(jq '.rmoved | length' <<<"$diff")
 
   echo "Ikkunan ero (ennen $(n "$before" taken_at) -> jälkeen $(n "$after" taken_at))"
@@ -182,6 +185,14 @@ compare() {
   if [ "$expect_paused" = 1 ] && [ "$rmoved" -gt 0 ]; then
     echo "  PYSÄYTYS: $rmoved vastausta prospektille lähti pysäytetyn ikkunan aikana: $(jq -r '.rmoved[:5] | join(", ")' <<<"$diff")" >&2
     findings=$((findings + 1))
+  fi
+  if [ "$unclear" -gt 0 ]; then
+    if [ "$expect_paused" = 1 ]; then
+      echo "  PYSÄYTYS: $unclear viestiä on ehkä lähtenyt pysäytetyn ikkunan aikana (tila unknown): $(jq -r '.unclear[:5] | join(", ")' <<<"$diff")" >&2
+      findings=$((findings + 1))
+    else
+      echo "  HUOM: $unclear viestin lähtöä ei tiedetä (tila unknown). Digest nimeää tiketin."
+    fi
   fi
   [ "$(n "$before" replies)" != null ] && [ "$(n "$after" replies)" != null ] || echo "  HUOM: vastauksia prospekteille ei verrattu, koska toinen tiedosto on otettu vanhalla skriptillä."
   [ "$r1" -le "$r0" ] || echo "  HUOM: $((r1 - r0)) uutta reply_unmatched-riviä (vastaus pudotettu, ei säilytetty; RK9-235). Tarkista käsin."

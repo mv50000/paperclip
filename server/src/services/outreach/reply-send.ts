@@ -15,6 +15,7 @@ import {
   emailOutboundAudit,
   emailRoutes,
   issueComments,
+  issues,
   outreachEvents,
   outreachMessages,
   outreachProspects,
@@ -28,11 +29,12 @@ import { buildRawMime } from "../email/mime.js";
 import { checkAndConsumeRateLimit, releaseRateLimit } from "../email/rate-limiter.js";
 import { renderMarkdown, validateOutboundHeaders } from "../email/render.js";
 import { findSuppressed } from "../email/suppression.js";
+import { visibleIssueCondition } from "../issue-visibility.js";
 import { normalizeEmail } from "./logic.js";
 import { buildUnsubscribeHeaders, generateMessageId } from "./message-format.js";
 import { getMessagesByRfc822Ids } from "./messages.js";
 import { MAX_SEND_ATTEMPTS, classifySmtpCode, isCountedAttempt, retryDelayMs } from "./scheduler-logic.js";
-import { inReportTransaction, plausibleSentAt, reportUnconfirmedSend } from "./send-report.js";
+import { inReportTransaction, plausibleSentAt, reportUnconfirmedSend, type ReportTx } from "./send-report.js";
 
 type MailRow = typeof rk9EmailMessages.$inferSelect;
 type OutreachMessageRow = typeof outreachMessages.$inferSelect;
@@ -63,7 +65,7 @@ const QUOTA_DAY_KEY = "x-quota-day";
 const UNREPORTED_KEY = "x-unreported";
 
 /**
- * Codes that do not prove a refusal: the daemon reports them also for a broken
+ * Codes that do not prove a refusal: a daemon older than RK9-1434 reports them also for a broken
  * connection (421, `sendMail`) and for an odd reply (451, `UNEXPECTED_SMTP_CODE`).
  */
 const UNCERTAIN_SMTP_CODES = [421, 451];
@@ -452,7 +454,8 @@ export async function reportReplySend(
     const isRetry = classifySmtpCode(report.smtpCode) === "retry";
     if (isRetry && isCountedAttempt(report.attempt, counted)) return { id, status: row.status };
     delete stored[UNREPORTED_KEY];
-    if (UNCERTAIN_SMTP_CODES.includes(report.smtpCode)) delete stored[QUOTA_DAY_KEY];
+    // RK9-1434: a daemon that names the try reports a broken connection as `confirmed: false`, so its codes are certain.
+    if (report.attempt === undefined && UNCERTAIN_SMTP_CODES.includes(report.smtpCode)) delete stored[QUOTA_DAY_KEY];
     const attempts = counted + 1;
     if (isRetry && attempts < MAX_SEND_ATTEMPTS) {
       const retryAt = new Date(Date.now() + retryDelayMs(attempts)).toISOString();
@@ -469,7 +472,7 @@ export async function reportReplySend(
 
 /** The mail server has the answer, or (`confirmed: false`) may have it. Either way it never goes out again. */
 async function settleHandedOver(
-  tx: Db,
+  tx: ReportTx,
   publications: ActivityPublication[],
   row: MailRow,
   report: Extract<ReportOutreachSendResult, { outcome: "sent" }>,
@@ -489,7 +492,7 @@ async function settleHandedOver(
   if (status === "sent") {
     // The issue already says that the answer did not arrive, or that nobody knows.
     if (row.status !== "queued") await commentOnIssue(tx, publications, row, "✅ Korjaus: vastaus lähti sittenkin.");
-  } else if (row.issueId) {
+  } else if (await hasOpenIssue(tx, row)) {
     await commentOnIssue(
       tx,
       publications,
@@ -505,6 +508,16 @@ async function settleHandedOver(
     });
   }
   return { id: row.id, status };
+}
+
+/** Nobody reads a comment on a closed or hidden issue, and the digest does not name it. */
+async function hasOpenIssue(tx: Db, row: MailRow): Promise<boolean> {
+  if (!row.issueId) return false;
+  const open = await tx
+    .select({ id: issues.id })
+    .from(issues)
+    .where(and(eq(issues.id, row.issueId), notInArray(issues.status, ["done", "cancelled"]), visibleIssueCondition()));
+  return open.length > 0;
 }
 
 /** A hard DSN for an answer that Postfix had accepted. False: `rfc822Id` is not an answer of ours. */

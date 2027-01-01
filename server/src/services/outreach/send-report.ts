@@ -6,10 +6,13 @@ import type { Db } from "@paperclipai/db";
 import { companies, issueComments, issues } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
-import { allocateIssueIdentifier } from "../issue-number.js";
+import { allocateIssueIdentifier, type Tx } from "../issue-number.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 
 export const UNCONFIRMED_SEND_ORIGIN_KIND = "outreach_send_unconfirmed";
+
+/** A transaction that the services written for a `Db` take too. */
+export type ReportTx = Tx & Db;
 
 /**
  * Everything that one report changes, or nothing. When `fn` throws, the message
@@ -19,10 +22,10 @@ export const UNCONFIRMED_SEND_ORIGIN_KIND = "outreach_send_unconfirmed";
  */
 export async function inReportTransaction<T>(
   db: Db,
-  fn: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
+  fn: (tx: ReportTx, publications: ActivityPublication[]) => Promise<T>,
 ): Promise<T> {
   const publications: ActivityPublication[] = [];
-  const result = await db.transaction((tx) => fn(tx as unknown as Db, publications));
+  const result = await db.transaction((tx) => fn(tx as ReportTx, publications));
   for (const publication of publications) {
     try {
       publishActivity(publication);
@@ -44,7 +47,7 @@ export function plausibleSentAt(reported: Date | undefined, earliest: Date, now:
  * company: when Postfix hangs, every message of the day ends up here.
  */
 export async function reportUnconfirmedSend(
-  tx: Db,
+  tx: ReportTx,
   publications: ActivityPublication[],
   mail: { companyId: string; messageId: string; rfc822Id: string | null; handedOverAt: Date },
 ): Promise<void> {

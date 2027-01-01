@@ -361,7 +361,7 @@ mail out again.
 - **`unknown` is a state.** `confirmed: false` moves a cold message or an answer to
   `unknown`. It uses the daily cap, keeps its quota and never returns to the
   queue. An answer gets a comment on its issue, and the issue stays on the
-  digest. Everything else gets an issue (`origin_kind =
+  digest. A cold message, or an answer whose issue is closed or missing, gets an issue (`origin_kind =
   outreach_send_unconfirmed`), one open issue per company, and the digest names it.
 - **A late `sent` wins over the queue.** When the lease ends without a report and
   the prospect is no longer contactable, the queue marks the message `rejected`
@@ -377,11 +377,11 @@ mail out again.
 - **Journal.** `send-journal.ts` writes the message id to
   `$STATE_DIRECTORY/send-journal.jsonl` before the mail is handed over, and the
   outcome after it. A new process reads the file, reports what is open and never
-  sends a mail that is in it. An id without an outcome means a crash during the
-  handover, so it is reported with `confirmed: false`. Settled ids stay for 90
-  days: a restored database can put an old mail back in the queue.
-- **No journal, no mail.** When the line cannot be written, the mail is not handed
-  over. When the directory cannot be used, the process does not start. Without
+  sends a mail that may have left. An id without an outcome means a crash during the
+  handover, so it is reported with `confirmed: false`. Settled ids of such mails stay
+  for 90 days: a restored database can put an old mail back in the queue.
+- **No journal, no mail.** When the line cannot be written, or another process has
+  replaced the file, the mail is not handed over. When the directory cannot be used, the process does not start. Without
   `STATE_DIRECTORY` the daemon runs as before RK9-1434 and logs a warning.
 - **A pause after an unknown outcome**, 30 minutes. A Postfix that hangs does the
   same to every mail, and none of them is sent again.
@@ -390,6 +390,8 @@ mail out again.
 
 Known limits:
 
+- A settled 5xx is not kept in the journal. After a rollback the import of the
+  suppressions (step R9 of the cutover runbook) keeps that address out of the queue.
 - A single message whose report always gets a 5xx blocks the whole queue. This is
   on purpose: the queue waits for a person, and nobody gets the same mail twice.
 - A daemon from before RK9-1434 still counts one failure many times and reports a

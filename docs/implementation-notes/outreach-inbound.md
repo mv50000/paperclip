@@ -368,19 +368,20 @@ sending domain and answered `unknown_route_key`. A company without a
   send window and the daily cap do not apply to them, but a paused sender
   identity holds them.
 - **Queue.** The outbound `rk9_email_messages` row itself: `queued`, then `sent`,
-  `failed` or `bounced`. Only `sent` drops the issue from the digest. On
-  `failed` and `bounced` the issue gets a comment. `outreach_queue_depth` counts
+  `failed`, `bounced` or `unknown`. Only `sent` drops the issue from the digest. On
+  `failed`, `bounced` and `unknown` the issue gets a comment. `outreach_queue_depth` counts
   the queued answers too.
 - **Retry.** Same as a cold message: three attempts, 5 and 30 minutes apart. The
   state is in the row's `headers` (`x-send-attempts`, `x-retry-at`). The delay is
-  necessary: the daemon polls again at once after a non-empty queue. After a
-  timeout Postfix can have the mail already, so the prospect can get it up to
-  three times. A fetched answer is reserved with the same `x-retry-at`, see
+  necessary: the daemon polls again at once after a non-empty queue. When the
+  connection breaks after the handover, Postfix can have the mail already: the
+  answer becomes `unknown` and is not sent again (RK9-1434). A fetched answer is reserved with the same `x-retry-at`, see
   "RK9-1399 addendum" in [outreach-sender.md](outreach-sender.md).
 - **Daily quota.** Taken when the answer is queued. The row's `headers` keep the
   day (`x-quota-day`), and a final failure gives the quota back to that day
-  (RK9-1433). SMTP 421 and 451 remove the key: the daemon reports them also for
-  a broken connection, and then the mail may have left. The same applies to an
+  (RK9-1433). SMTP 421 and 451 remove the key when the report has no `attempt`: a
+  daemon older than RK9-1434 reports them also for a broken connection, and then
+  the mail may have left. The same applies to an
   answer that the daemon fetched and never reported (`x-unreported`).
 - **Approval.** The route's `approval_required` decides, as on other routes.
 - **Opt-out.** Both lists are checked when the answer is queued and again when
