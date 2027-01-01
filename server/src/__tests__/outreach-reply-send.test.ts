@@ -544,6 +544,29 @@ describe("answer to an outreach reply", () => {
         },
       );
 
+      // RK9-1437
+      it.each([
+        ["gives the quota back when a pause held the answer and it never left", false, [0]],
+        ["keeps the quota when an earlier copy may have left before the pause", true, [1]],
+      ])("%s", async (_name, hasEarlierCopy, expected) => {
+        const { id } = await queued();
+        await queue();
+        if (hasEarlierCopy) {
+          await endLease(id);
+          await queue();
+        }
+        await db.insert(outreachSenderPauses).values({ senderIdentity: `rk9@${DOMAIN}`, reason: "manual" });
+        expect(await clear(id)).toEqual({ send: false, reason: "sender_paused" });
+        await db.delete(outreachSenderPauses);
+        await endLease(id);
+        await refuse("a@example.com");
+        expect(await queue()).toEqual([]);
+        expect((await mailById(id)).status).toBe("failed");
+        expect(await quota()).toEqual(expected);
+        // The report of the earlier copy can still come.
+        expect((await report(id, { outcome: "sent" })).status).toBe(hasEarlierCopy ? 200 : 404);
+      });
+
       it("corrects the issue when the answer had left before the queue stopped it", async () => {
         const { id, parent } = await queued();
         await queue();

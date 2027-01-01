@@ -89,11 +89,12 @@ export function isApprovalPayloadHttpRequest(method: string | undefined, url: st
 /**
  * RK9 Custom (RK9-1437): the sender daemon posts what the mail server answered,
  * and the recipient of a mail. Both can name a person, and a failed query
- * repeats them in its error message.
+ * repeats them in its error message. So does a query of the send queue.
  */
 function isOutreachSenderHttpRequest(method: string | undefined, url: string | undefined): boolean {
-  if (method?.toUpperCase() !== "POST" || !url) return false;
+  if (!method || !url) return false;
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  if (method.toUpperCase() !== "POST") return /^\/api\/outreach\/send-queue\/?$/i.test(pathname);
   return /^\/api\/outreach\/messages\/[^/]+\/(?:report|clearance)\/?$/i.test(pathname);
 }
 

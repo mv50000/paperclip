@@ -51,6 +51,12 @@ export interface SendJournal {
   handover(id: string): void;
   outcome(id: string, report: SendReport): void;
   settled(id: string): void;
+  /**
+   * For the end of the process: when the file is no longer this process's own,
+   * puts what the process knows into the file that the next one reads. False: the
+   * next process would send a mail again whose report is still open.
+   */
+  handToNextProcess(): boolean;
   close(): void;
 }
 
@@ -114,6 +120,11 @@ function read(file: string): Map<string, Entry> {
 
 const toLine = (line: JournalLine) => `${JSON.stringify(line)}\n`;
 
+function toLines(id: string, { report, at, settled }: Entry): string {
+  const outcome = toLine({ id, at, event: "outcome", report: withoutResponse(report) });
+  return settled ? outcome + toLine({ id, at, event: "settled" }) : outcome;
+}
+
 function withoutResponse(report: SendReport): SendReport {
   return report.outcome === "failed" ? { ...report, response: "" } : report;
 }
@@ -133,13 +144,18 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   const oldest = new Date(now.getTime() - KEEP_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const finished = new Map<string, SendReport>();
   const unreported = new Map<string, SendReport>();
+  /** What the file should hold. It outlives the file, which somebody can remove. */
+  const entries = read(file);
   let kept = "";
-  for (const [id, { report, at, settled }] of read(file)) {
-    if (settled && (!isFinal(report) || at < oldest)) continue;
+  for (const [id, entry] of entries) {
+    const { report, at, settled } = entry;
+    if (settled && (!isFinal(report) || at < oldest)) {
+      entries.delete(id);
+      continue;
+    }
     if (isFinal(report)) finished.set(id, report);
     if (!settled) unreported.set(id, report);
-    kept += toLine({ id, at, event: "outcome", report: withoutResponse(report) });
-    if (settled) kept += toLine({ id, at, event: "settled" });
+    kept += toLines(id, entry);
   }
 
   // A new file instead of the old one: it drops what is too old and a line that a crash has cut.
@@ -154,8 +170,8 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   fs.renameSync(next, file);
   syncDirectory(dir);
 
-  const log = fs.openSync(file, "a", 0o600);
-  const inode = fs.fstatSync(log).ino;
+  let log = fs.openSync(file, "a", 0o600);
+  let inode = fs.fstatSync(log).ino;
   /** A second process, or a person, replaced the file: the next process would not see what this one writes. */
   function assertStillTheFile(): void {
     const current = fs.statSync(file, { throwIfNoEntry: false });
@@ -170,10 +186,38 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   }
   /** After the handover the process still has its memory, so a failed write is no reason to stop. */
   function tryAppend(line: JournalLine): void {
+    applyLine(entries, line);
     try {
       append(line);
     } catch (err) {
       console.error(`outreach-sender: could not write "${line.event}" of ${line.id} to the journal`, err);
+    }
+  }
+  function handToNextProcess(): boolean {
+    let next: number | undefined;
+    try {
+      const current = fs.statSync(file, { throwIfNoEntry: false });
+      if (current?.ino === inode) return true;
+      const known = current ? read(file) : new Map<string, Entry>();
+      let lines = "\n";
+      for (const [id, entry] of entries) {
+        const other = known.get(id);
+        // Another process can have sent the mail after this one failed to.
+        if (other && isFinal(other.report) && !isFinal(entry.report)) continue;
+        lines += toLines(id, entry);
+      }
+      next = fs.openSync(file, "a", 0o600);
+      fs.writeFileSync(next, lines);
+      fs.fsyncSync(next);
+      syncDirectory(dir);
+      fs.closeSync(log);
+      log = next;
+      inode = fs.fstatSync(log).ino;
+      return true;
+    } catch (err) {
+      if (next !== undefined && next !== log) fs.closeSync(next);
+      console.error(`outreach-sender: could not write the open reports to ${file}`, err);
+      return false;
     }
   }
   const at = () => new Date().toISOString();
@@ -182,10 +226,13 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
     unreported,
     handover: (id) => {
       assertStillTheFile();
-      append({ id, at: at(), event: "handover" });
+      const line: JournalLine = { id, at: at(), event: "handover" };
+      append(line);
+      applyLine(entries, line);
     },
     outcome: (id, report) => tryAppend({ id, at: at(), event: "outcome", report: withoutResponse(report) }),
     settled: (id) => tryAppend({ id, at: at(), event: "settled" }),
+    handToNextProcess,
     close: () => fs.closeSync(log),
   };
 }

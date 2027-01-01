@@ -436,8 +436,12 @@ The same ticket closed these gaps:
 - **A late 5xx for a rejected message** now records the bounce and the suppression, and
   the message becomes `failed`. Two exceptions still get a 409: a message that the
   daemon never had or a person rejected, and a message that no longer matches its
-  approved content (RK9-475). The report does not name the address. If somebody has
-  edited the recipient, the new address would go on a list whose entries are permanent.
+  approved content (RK9-475) or has no hash of it. The report does not name the address.
+  If somebody has edited the recipient, the new address would go on a list whose entries
+  are permanent.
+- **A 5xx for a queued message whose recipient was edited** ends the message as `failed`,
+  without a bounce or a suppression. The old address is then not on the list. The log has
+  `a bounce of a message whose recipient may have changed`.
 - **Two polls at the same time.** A poll no longer rejects a message that another poll
   has just reserved.
 - **A rejection and its activity row** are one transaction.
@@ -446,13 +450,19 @@ The same ticket closed these gaps:
   the suppression, the daemon repeats the refusal instead of sending.
 - **A replaced or removed journal ends the process** with exit 1, and systemd starts a
   new one that reads the right file. Before this it kept fetching and sent nothing.
+  First the old process writes what it knows into the file, because a mail whose report
+  the server refused is known nowhere else. When it cannot write that, it stays, sends
+  nothing and keeps trying the open reports.
 - **A lost journal is loud.** A missing, empty or damaged file gives a line with `WARNING`.
   At the very first start it is normal. At any other start, check the open ids first
   ("Install the daemon", steps 3–5). The first start after this update can also warn
   about an empty file, when the old process had sent nothing.
-- **The HTTP log of the report and clearance routes** keeps neither the body nor the error
-  text. Both can name the recipient. For a failed report the log has the id and the
-  Postgres code (`outreach report failed`).
+- **The HTTP log of the sender's routes** keeps neither the body nor the error text. Both
+  can name the recipient. The log has the id and the Postgres code instead (`outreach
+  report failed`, `outreach clearance failed`, `outreach send-queue failed`).
+- **An answer that a pause held at the clearance** keeps its right to get the quota back.
+  After a clearance that failed (an error or a timeout) it loses that right, because the
+  server does not know that the daemon did not send.
 
 Not changed, on purpose:
 

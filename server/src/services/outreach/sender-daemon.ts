@@ -269,9 +269,12 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     return "stop";
   }
 
-  while (!signal.aborted && !fatal) {
+  // RK9-1437: the process ends only when the next one will know the mails whose
+  // report is open. Otherwise it stays, sends nothing and keeps trying the reports.
+  while (!signal.aborted && !(fatal && journal?.handToNextProcess())) {
     await deliverOpenReports();
-    if (!maySend()) {
+    if (fatal && unreported.size === 0) break;
+    if (fatal || !maySend()) {
       console.error(`outreach-sender: sending is on hold until the server takes the ${unreported.size} open report(s)`);
       await sleep(opts.pollMs);
       continue;
@@ -302,6 +305,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     if (waitForPoll && !fatal) await sleep(opts.pollMs);
   }
 
+  const nextKnows = journal?.handToNextProcess() ?? false;
   if (unreported.size > 0) {
     // The server still has these in the queue. Name them before the last try, because systemd can
     // kill the process while it waits for an answer.
@@ -310,7 +314,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     await deliverOpenReports();
     if (unreported.size === 0) console.log("outreach-sender: all reports delivered");
     else {
-      const next = journal ? "the next process reports these" : "a restart can send these again";
+      const next = nextKnows ? "the next process reports these" : "a restart can send these again";
       console.error(`outreach-sender: stopped with undelivered reports, ${next}: ${list()}`);
     }
   }

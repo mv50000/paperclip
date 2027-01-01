@@ -84,6 +84,13 @@ describe("reports of the sender daemon", () => {
         sequenceId,
         subject: "s",
         bodyText: "b",
+        approvedContentHash: computeApprovedContentHash({
+          subject: "s",
+          bodyText: "b",
+          bodyHtml: null,
+          inReplyTo: null,
+          recipientEmail: email,
+        }),
         status,
         queuedAt: status === "queued" ? new Date(Date.now() - 60 * MINUTE) : null,
       })
@@ -143,6 +150,26 @@ describe("reports of the sender daemon", () => {
       expect((await stored(id)).status).toBe("failed");
       expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
     });
+  });
+
+  // RK9-1437: the report does not name the address, and a suppression is permanent.
+  it("does not suppress the new address of a prospect who was edited before the report of a 5xx", async () => {
+    const { id, prospectId } = await seed("queued");
+    await poll();
+    await db.update(outreachProspects).set({ email: "uusi@putki.example" }).where(eq(outreachProspects.id, prospectId));
+    expect((await markMessageFailed(db, id, 550, "no such user", 1)).ok).toBe(true);
+    expect(await suppressed()).toEqual([]);
+    expect(await db.select().from(outreachEvents)).toEqual([]);
+    expect(await stored(id)).toMatchObject({ status: "failed", lastError: "no such user" });
+    await endLease(id);
+    expect(await poll()).toEqual([]);
+  });
+
+  it("suppresses the address of a message from before the approved content had a hash", async () => {
+    const { id } = await seed("queued");
+    await db.update(outreachMessages).set({ approvedContentHash: null }).where(eq(outreachMessages.id, id));
+    expect((await markMessageFailed(db, id, 550, "no such user", 1)).ok).toBe(true);
+    expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
   });
 
   // RK9-1437
@@ -297,15 +324,6 @@ describe("reports of the sender daemon", () => {
     // RK9-1437, the second acceptance criterion. The prospect has answered, so the address is not on the list yet.
     async function rejectedAfterAnswer() {
       const { id, prospectId } = await seed("queued");
-      const { subject, bodyText } = await stored(id);
-      const approvedContentHash = computeApprovedContentHash({
-        subject,
-        bodyText,
-        bodyHtml: null,
-        inReplyTo: null,
-        recipientEmail: EMAIL,
-      });
-      await db.update(outreachMessages).set({ approvedContentHash }).where(eq(outreachMessages.id, id));
       expect(await poll()).toHaveLength(1);
       await endLease(id);
       await db.update(outreachProspects).set({ status: "replied" });
@@ -339,6 +357,13 @@ describe("reports of the sender daemon", () => {
     it("does not suppress the new address of a prospect whose address was edited", async () => {
       const { id, prospectId } = await rejectedAfterAnswer();
       await db.update(outreachProspects).set({ email: "uusi@putki.example" }).where(eq(outreachProspects.id, prospectId));
+      expect(await markMessageFailed(db, id, 550, "no such user", 1)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect(await suppressed()).toEqual([]);
+    });
+
+    it("does not suppress an address that nobody can check", async () => {
+      const { id } = await rejectedAfterAnswer();
+      await db.update(outreachMessages).set({ approvedContentHash: null }).where(eq(outreachMessages.id, id));
       expect(await markMessageFailed(db, id, 550, "no such user", 1)).toEqual({ ok: false, reason: "invalid_transition" });
       expect(await suppressed()).toEqual([]);
     });

@@ -18,6 +18,16 @@ export type SendClearance =
   | { send: true }
   | { send: false; reason: "not_queued" | "sender_paused" | "recipient_changed" | "not_contactable" };
 
+/**
+ * RK9-1437: what the log may keep of a failed query. Its message repeats the
+ * values, and here they name the recipient.
+ */
+export function errorFields(err: unknown) {
+  const { name: errorName, cause } = (err ?? {}) as Error & { cause?: Record<string, unknown> };
+  const { code, table_name: table, constraint_name: constraint } = cause ?? {};
+  return { errorName, code, table, constraint };
+}
+
 /** A transaction that the services written for a `Db` take too. */
 export type ReportTx = Tx & Db;
 

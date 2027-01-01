@@ -16,6 +16,7 @@ import { listReplyQueue } from "./reply-send.js";
 import { logActivity } from "../activity-log.js";
 import {
   correctSharedIssue,
+  errorFields,
   inReportTransaction,
   plausibleSentAt,
   reportUnconfirmedSend,
@@ -394,7 +395,7 @@ export async function listSendQueue(
         });
       } catch (err) {
         // The next poll tries again. One message must not stop the others.
-        logger.error({ err, messageId: row.message.id }, "outreach send-queue: could not reject the changed message");
+        logger.error({ ...errorFields(err), messageId: row.message.id }, "outreach send-queue: could not reject the changed message");
       }
       continue;
     }
@@ -511,15 +512,22 @@ function mayHaveLeft(message: typeof outreachMessages.$inferSelect): boolean {
 
 /**
  * RK9-1437: suppression entries are permanent, and the report does not name the
- * address. So a late bounce counts only while the message is as it was approved:
+ * address. So a bounce counts only while the message is as it was approved:
  * an edited recipient would put the new, working address on the list.
+ *
+ * A message from before RK9-475 has no hash, so nobody can tell. Its bounce
+ * counts while it is in the queue, as before, but not after a rejection.
  */
 async function hasApprovedRecipient(tx: Db, message: typeof outreachMessages.$inferSelect): Promise<boolean> {
   const [prospect] = await tx
     .select({ email: outreachProspects.email })
     .from(outreachProspects)
     .where(eq(outreachProspects.id, message.prospectId));
-  return verifyApprovedContent(message.approvedContentHash, { ...message, recipientEmail: prospect?.email ?? null }).ok;
+  const verdict = verifyApprovedContent(message.approvedContentHash, {
+    ...message,
+    recipientEmail: prospect?.email ?? null,
+  });
+  return verdict.ok && (!verdict.legacy || message.status === "queued");
 }
 
 /** `reportedAt`: when the mail server took the mail. The report itself can come much later. */
@@ -601,12 +609,12 @@ export async function markMessageFailed(
     const message = await lockMessage(tx, id);
     if (!message) return { ok: false, reason: "not_found" };
     const isHardBounce = classifySmtpCode(smtpCode) === "bounce_hard";
-    if (message.status !== "queued") {
-      if (!isHardBounce || !rejectedAfterHandout(message)) return { ok: false, reason: "invalid_transition" };
-      if (!(await hasApprovedRecipient(tx, message))) {
-        logger.warn({ messageId: id, smtpCode }, "outreach report: a late bounce of a message whose recipient may have changed");
-        return { ok: false, reason: "invalid_transition" };
-      }
+    const isQueued = message.status === "queued";
+    if (!isQueued && !(isHardBounce && rejectedAfterHandout(message))) return { ok: false, reason: "invalid_transition" };
+    const isSuppressible = isHardBounce && (await hasApprovedRecipient(tx, message));
+    if (isHardBounce && !isSuppressible) {
+      logger.warn({ messageId: id, smtpCode }, "outreach report: a bounce of a message whose recipient may have changed");
+      if (!isQueued) return { ok: false, reason: "invalid_transition" };
     }
     const now = new Date();
 
@@ -616,6 +624,7 @@ export async function markMessageFailed(
         .set({ status: "failed", lastError: response, updatedAt: now })
         .where(eq(outreachMessages.id, id))
         .returning();
+      if (!isSuppressible) return { ok: true, message: updated };
       const event = await recordEvent(tx, message.companyId, {
         prospectId: message.prospectId,
         messageId: message.id,

@@ -36,6 +36,7 @@ import { getMessagesByRfc822Ids } from "./messages.js";
 import { MAX_SEND_ATTEMPTS, classifySmtpCode, isCountedAttempt, retryDelayMs } from "./scheduler-logic.js";
 import {
   correctSharedIssue,
+  errorFields,
   inReportTransaction,
   plausibleSentAt,
   reportUnconfirmedSend,
@@ -394,7 +395,21 @@ export async function clearReply(db: Db, id: string): Promise<SendClearance | nu
     );
   if (!row) return null;
   if (row.status !== "queued") return { send: false, reason: "not_queued" };
-  if (await isSenderPaused(db, row.fromAddress)) return { send: false, reason: "sender_paused" };
+  if (await isSenderPaused(db, row.fromAddress)) {
+    // The daemon gives this copy up, so the next handout must not take it for a mail that may have left: it
+    // would keep the quota. Without `QUOTA_DAY_KEY` an earlier copy may have left, and its report can still come.
+    await db
+      .update(rk9EmailMessages)
+      .set({ headers: sql`${rk9EmailMessages.headers} - ${UNREPORTED_KEY}::text` })
+      .where(
+        and(
+          eq(rk9EmailMessages.id, id),
+          queuedReply(),
+          sql`${rk9EmailMessages.headers}->>${sql.raw(`'${QUOTA_DAY_KEY}'`)} is not null`,
+        ),
+      );
+    return { send: false, reason: "sender_paused" };
+  }
   const checked = await checkReply(db, row);
   if ("thread" in checked) return { send: true };
   await stopReply(db, row, ...checked.stop);
@@ -622,7 +637,7 @@ export async function markReplyBounced(db: Db, rfc822Id: string): Promise<boolea
     );
   } catch (err) {
     // The relay does not try again, so the stored bounce must stay.
-    logger.warn({ err, issueId: row.issueId }, "outreach reply: could not tell about the bounce on an issue");
+    logger.warn({ ...errorFields(err), issueId: row.issueId }, "outreach reply: could not tell about the bounce on an issue");
   }
   return true;
 }
@@ -664,7 +679,7 @@ async function stopReply(db: Db, row: MailRow, why: string, auditStatus: string,
       failReply(tx, publications, row, why, auditStatus, { condition }),
     );
   } catch (err) {
-    logger.error({ err, companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply: could not stop the answer");
+    logger.error({ ...errorFields(err), companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply: could not stop the answer");
   }
 }
 

@@ -458,6 +458,53 @@ describe("runOutreachSender", () => {
       expect(vi.mocked(console.log).mock.calls.flat()).toContain("outreach-sender: all reports delivered");
     });
 
+    // The server refuses the report of m1, so only this process and its journal know that m1 left.
+    it.each<[string, () => void]>([
+      ["removed", () => rmSync(file())],
+      ["emptied and replaced", () => {
+        rmSync(file());
+        writeFileSync(file(), "");
+      }],
+      ["replaced by an older copy", () => {
+        rmSync(file());
+        writeFileSync(file(), `${JSON.stringify({ id: "m0", at: new Date().toISOString(), event: "handover" })}\n`);
+      }],
+    ])("does not send a mail again after the file was %s while its report was open", async (_name, change) => {
+      const clearance = (id: string) => {
+        if (id === "m2") change();
+        return Response.json({ send: true });
+      };
+      const journal = restart();
+      await expect(run([["m1", "m2"], []], Array(100).fill(400), [], { journal, clearance })).rejects.toThrow(JournalReplacedError);
+      expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("the next process reports these: m1 (sent)");
+      const { posted, steps } = await run([["m1", "m2"], []], [], [], { journal: restart(), clearance: () => Response.json({ send: true }) });
+      expect(steps.filter((step) => step.startsWith("send"))).toEqual(["send m2"]);
+      expect(posted).toContainEqual(sent("m1"));
+    });
+
+    it("stays and sends nothing when it cannot pass on an open report, and ends after the server took it", async () => {
+      const clearance = (id: string) => {
+        if (id === "m2") rmSync(dir, { recursive: true });
+        return Response.json({ send: true });
+      };
+      const polls = [["m1", "m2"], ["m3"], []];
+      const journal = restart();
+      await expect(run(polls, [400, 400, 400], [], { journal, clearance })).rejects.toThrow(JournalReplacedError);
+      expect(polls).toEqual([["m3"], []]);
+      const log = vi.mocked(console.error).mock.calls.flat().join("\n");
+      expect(log).toContain("sending is on hold until the server takes the 1 open report(s)");
+      expect(log).not.toContain("the next process reports these");
+    });
+
+    it("does not forget that another process has sent the mail", () => {
+      const first = restart();
+      first.outcome("m1", { outcome: "failed", smtpCode: 450, response: "450 busy" });
+      const second = restart();
+      second.handover("m1");
+      expect(first.handToNextProcess()).toBe(true);
+      expect([...restart().finished.keys()]).toEqual(["m1"]);
+    });
+
     it("remembers a final refusal after a restart, when a restored database has lost it", async () => {
       await run([["m1"], []], [], [failed(550, "550 <matti@y.fi> unknown")], { journal: restart(), attempt: 1 });
       const { posted, sends } = await run([["m1"], []], [], [], { journal: restart(), attempt: 1 });

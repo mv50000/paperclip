@@ -205,8 +205,10 @@ describe("outreach sender machine API", () => {
       .set("authorization", `Bearer ${API_KEY}`)
       .send({ envelopeTo: "matti@y.fi" })
       .expect(500);
+    mockScheduler.listSendQueue.mockRejectedValueOnce(new Error("Failed query: select params: matti@y.fi"));
+    await request(app).get("/api/outreach/send-queue?limit=5").set("authorization", `Bearer ${API_KEY}`).expect(500);
 
-    expect(log.match(/"statusCode":(409|500|400)/g)).toHaveLength(4);
+    expect(log.match(/"statusCode":(409|500|400)/g)).toHaveLength(5);
     expect(log).not.toMatch(/matti|y\.fi/);
   });
 

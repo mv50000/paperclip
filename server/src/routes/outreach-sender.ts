@@ -20,6 +20,7 @@ import {
 } from "../services/outreach/scheduler.js";
 import { getMessageById } from "../services/outreach/messages.js";
 import { clearReply, reportReplySend } from "../services/outreach/reply-send.js";
+import { errorFields } from "../services/outreach/send-report.js";
 
 // RK9-194: machine-to-machine API for the small `outreach-sender` daemon that
 // runs on rk9-prod (Postfix there is loopback-only — see
@@ -37,19 +38,17 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 /**
- * RK9-1437: the log of this route hides the error text, because it repeats the
- * report (`http-log-policy.ts`). A report that fails every time stops all
- * sending, so the log must still tell why: these fields hold no content.
+ * RK9-1437: the HTTP log of these routes hides the error text, because it can
+ * name the recipient (`http-log-policy.ts`). A route that fails every time stops
+ * all sending, so the log must still tell why: these fields hold no content.
  */
-function logFailedReport(handler: (req: Request, res: Response) => Promise<void>): RequestHandler {
+function logFailure(what: string, handler: (req: Request, res: Response) => Promise<void>): RequestHandler {
   return async (req, res) => {
     try {
       await handler(req, res);
     } catch (err) {
       if (!(err instanceof HttpError)) {
-        const { name: errorName, cause } = err as Error & { cause?: Record<string, unknown> };
-        const { code, table_name: table, constraint_name: constraint } = cause ?? {};
-        logger.error({ messageId: req.params.messageId, errorName, code, table, constraint }, "outreach report failed");
+        logger.error({ messageId: req.params.messageId, ...errorFields(err) }, `outreach ${what} failed`);
       }
       throw err;
     }
@@ -71,7 +70,7 @@ export function outreachSenderRoutes(
     next();
   };
 
-  router.get("/outreach/send-queue", requireSenderKey, async (req, res) => {
+  router.get("/outreach/send-queue", requireSenderKey, logFailure("send-queue", async (req, res) => {
     const limit = Number(req.query.limit);
     const items = await listSendQueue(db, {
       limit: Number.isFinite(limit) ? limit : undefined,
@@ -80,7 +79,7 @@ export function outreachSenderRoutes(
     });
     // RK9-1437: `clearance` tells a newer daemon that the route below exists. An older one ignores it.
     res.json({ items, clearance: true });
-  });
+  }));
 
   // RK9-1437: the last check, right before the daemon hands one mail over. The
   // daemon sends only after `send: true`; every other answer keeps the mail here.
@@ -88,21 +87,21 @@ export function outreachSenderRoutes(
     "/outreach/messages/:messageId/clearance",
     requireSenderKey,
     validate(outreachSendClearanceSchema),
-    async (req, res) => {
+    logFailure("clearance", async (req, res) => {
       const messageId = req.params.messageId as string;
       if (!isUuidLike(messageId)) throw notFound();
       const { envelopeTo } = req.body as OutreachSendClearance;
       const clearance = (await clearMessage(db, messageId, envelopeTo)) ?? (await clearReply(db, messageId));
       if (!clearance) throw notFound();
       res.json(clearance);
-    },
+    }),
   );
 
   router.post(
     "/outreach/messages/:messageId/report",
     requireSenderKey,
     validate(reportOutreachSendResultSchema),
-    logFailedReport(async (req, res) => {
+    logFailure("report", async (req, res) => {
       const messageId = req.params.messageId as string;
       const existing = await getMessageById(db, messageId);
       if (!existing) {
