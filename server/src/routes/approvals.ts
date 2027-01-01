@@ -99,7 +99,9 @@ function assertAgentRequestsInOwnName(
 ) {
   if (req.actor.type !== "agent") return;
   const claimed = [input.requestedByAgentId, input.type === "email_send" ? input.payload?.agentId : undefined];
-  if (claimed.every((id) => id === undefined || id === null || id === req.actor.agentId)) return;
+  const own = req.actor.agentId?.toLowerCase();
+  const isOwn = (id: unknown) => id == null || (typeof id === "string" && id.toLowerCase() === own);
+  if (claimed.every(isOwn)) return;
   throw forbidden("An agent can request an approval only in its own name", { code: "approval_requester_mismatch" });
 }
 // --- end RK9 Custom ---

@@ -58,6 +58,8 @@ const RETRY_AT_KEY = "x-retry-at";
  * give it back. Removed once the mail may have left.
  */
 const QUOTA_DAY_KEY = "x-quota-day";
+/** Set while the daemon has the answer. Still set at the next handout: its report never came. */
+const UNREPORTED_KEY = "x-unreported";
 
 /**
  * Codes that do not prove a refusal: the daemon reports them also for a broken
@@ -363,6 +365,9 @@ export async function listReplyQueue(
 
   const items: ReplyQueueItem[] = [];
   for (const row of rows) {
+    const stored = row.headers as Record<string, string>;
+    // RK9-1433: the daemon stopped before its report, so the mail may have left.
+    if (stored[UNREPORTED_KEY]) delete stored[QUOTA_DAY_KEY];
     const [parent] = row.inReplyToId
       ? await db.select().from(rk9EmailMessages).where(eq(rk9EmailMessages.id, row.inReplyToId))
       : [];
@@ -375,11 +380,10 @@ export async function listReplyQueue(
       await failReply(db, row, "vastaanottaja on estolistalla", "blocked_suppression");
       continue;
     }
-    const stored = row.headers as Record<string, string>;
     // RK9-1399: reserved like a cold message, see `listSendQueue`.
     const [reserved] = await db
       .update(rk9EmailMessages)
-      .set({ headers: { ...stored, [RETRY_AT_KEY]: opts.leaseUntil.toISOString() } })
+      .set({ headers: { ...stored, [RETRY_AT_KEY]: opts.leaseUntil.toISOString(), [UNREPORTED_KEY]: "1" } })
       .where(and(eq(rk9EmailMessages.id, row.id), isDue))
       .returning({ id: rk9EmailMessages.id });
     if (!reserved) continue;
@@ -433,6 +437,7 @@ export async function reportReplySend(
 
   const error = `${report.smtpCode} ${report.response}`;
   const stored = row.headers as Record<string, unknown>;
+  delete stored[UNREPORTED_KEY];
   if (UNCERTAIN_SMTP_CODES.includes(report.smtpCode)) delete stored[QUOTA_DAY_KEY];
   const attempts = Number(stored[ATTEMPTS_KEY] ?? 0) + 1;
   if (classifySmtpCode(report.smtpCode) === "retry" && attempts < MAX_SEND_ATTEMPTS) {

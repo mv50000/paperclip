@@ -233,9 +233,33 @@ describe("daily e-mail limit", () => {
     expect(flood.subject).toBe("[Eskalaatio] 120 viestiä odottaa vastausta (saatavilla.fi)");
     // One line per sender.
     expect(flood.text.split("\n").filter((line) => line.startsWith("- "))).toHaveLength(61);
-    expect(flood.text).toContain("**tulva@example.com**: (ei aihetta) (ja 59 muuta)");
+    expect(flood.text).toContain("Lisäksi 59 muuta, uusin: (ei aihetta)");
     expect(real.subject).toBe("[Eskalaatio] Oikea asia");
     expect(await waitingMails()).not.toContain(late);
+  });
+
+  it("has room for a real message behind a long flood of one sender", async () => {
+    await setLimits(50, 500);
+    const [issue] = await db.insert(issues).values({ companyId, title: "Tulva", status: "todo" }).returning();
+    await db.insert(rk9EmailMessages).values(
+      Array.from({ length: 1200 }, () => ({
+        companyId,
+        direction: "inbound",
+        providerMessageId: randomUUID(),
+        fromAddress: "tulva@example.com",
+        toAddresses: ["tuki@saatavilla.fi"],
+        routeKey: "tuki",
+        status: "received",
+        issueId: issue.id,
+        receivedAt: new Date(Date.now() - 60 * 3600 * 1000),
+      })),
+    );
+    // The cut at 200 characters falls inside the emoji.
+    await insertOverdueMail(48, { fromAddress: "asiakas@example.com", subject: `${"a".repeat(199)}😀` });
+    await runEscalation();
+    expect(providerSend).toHaveBeenCalledTimes(1);
+    expect(sentMails()[0].text).toContain(`**asiakas@example.com**: ${"a".repeat(199)}. Saapunut`);
+    expect(await waitingMails()).toEqual([]);
   });
 
   it("escalates a message once when the company has two routes with the same key", async () => {

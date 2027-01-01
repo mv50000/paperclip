@@ -444,7 +444,7 @@ API: `present` — POST /api/companies/{companyId}/approvals; POST /api/approval
 
 Agent access: `available` — permitted agent REST/CLI approval create/comment, native call_api standard/skill_test; human REST.
 
-Policy: Company/source visibility; creation resets pending/actor attribution and deduplicates linked IDs; hire payload secret normalization/redaction. Explicit status-only recovery agent cannot create/comment. Legacy route does not require universal active run when absent.
+Policy: Company/source visibility; creation resets pending/actor attribution and deduplicates linked IDs; an agent cannot name another agent in `requestedByAgentId`, or in `payload.agentId` of an `email_send` (403 `approval_requester_mismatch`); hire payload secret normalization/redaction. Explicit status-only recovery agent cannot create/comment. Legacy route does not require universal active run when absent.
 
 Evidence: `source-only` — [approval routes](../../server/src/routes/approvals.ts), [linking](../../server/src/services/issue-approvals.ts); reviewed at `3bbc2104b65caf9f7763938a01260a5673e12f7a`. No live proof.
 
@@ -472,7 +472,7 @@ API: `present` — POST /api/approvals/{id}/resubmit.
 
 Agent access: `partial` — board or original requesting agent REST/CLI; admitted native call_api standard/skill_test.
 
-Policy: Only revision_requested; original requesting agent required, status-only recovery denied. Optional normalized replacement payload; returns pending and clears note/decider/time. Private linked source still required.
+Policy: Only revision_requested; original requesting agent required, status-only recovery denied. An `email_send` payload cannot name another agent (403). Optional normalized replacement payload; returns pending and clears note/decider/time. Private linked source still required.
 
 Evidence: `source-only` — [approval routes](../../server/src/routes/approvals.ts), [resubmission](../../server/src/services/approvals.ts); reviewed at `3bbc2104b65caf9f7763938a01260a5673e12f7a`. No live proof.
 

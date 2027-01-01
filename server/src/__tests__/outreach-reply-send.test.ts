@@ -431,9 +431,46 @@ describe("answer to an outreach reply", () => {
         expect(await used()).toEqual(expected);
       });
 
+      const passLease = async (id: string) => {
+        const { headers } = await mailById(id);
+        await db
+          .update(rk9EmailMessages)
+          .set({ headers: { ...(headers as object), "x-retry-at": new Date(Date.now() - 1000).toISOString() } })
+          .where(eq(rk9EmailMessages.id, id));
+      };
+
+      it("stays used when the daemon fetched the answer without a report, before an opt-out", async () => {
+        const id = await queuedByAgent();
+        expect(await queue()).toHaveLength(1);
+        await passLease(id);
+        await refuse("a@example.com");
+        expect(await queue()).toEqual([]);
+        expect((await mailById(id)).status).toBe("failed");
+        expect(await used()).toEqual(oneEach);
+      });
+
+      it("stays used when the daemon fetched the answer without a report, and the second copy is refused", async () => {
+        const id = await queuedByAgent();
+        expect(await queue()).toHaveLength(1);
+        await passLease(id);
+        expect(await queue()).toHaveLength(1);
+        expect((await report(id, refused(550))).body.status).toBe("failed");
+        expect(await used()).toEqual(oneEach);
+      });
+
+      it("comes back when the daemon reported a refusal before the opt-out", async () => {
+        const id = await queuedByAgent();
+        expect(await queue()).toHaveLength(1);
+        expect((await report(id, refused(450))).body.status).toBe("queued");
+        await passLease(id);
+        await refuse("a@example.com");
+        expect(await queue()).toEqual([]);
+        expect(await used()).toEqual(noneLeft);
+      });
+
       it("stays used after a delivery", async () => {
         const id = await queuedByAgent();
-        expect((await queue())[0].raw).not.toContain("x-quota-day");
+        expect((await queue())[0].raw).not.toMatch(/x-quota-day|x-unreported/);
         await report(id, { outcome: "sent" });
         expect(await used()).toEqual(oneEach);
       });

@@ -12,8 +12,9 @@
 // and a real message that came after it waited for days. It also means one send
 // attempt per tick, whatever the provider answers.
 //
-// Persistence: `rk9_email_messages.escalated_at` is the marker. Set it BEFORE
-// sending so a restart in the middle does not double-escalate.
+// Persistence: `rk9_email_messages.escalated_at` is the marker. Set it AFTER the
+// send (RK9-1433). A restart in the middle then repeats one mail to management.
+// The other order would lose the escalation of every message in the mail.
 
 import { and, asc, eq, inArray, isNull, min, sql } from "drizzle-orm";
 import { visibleIssueCondition } from "../issue-visibility.js";
@@ -25,13 +26,15 @@ import {
   issues,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import type { EmailService, SendEmailResult } from "./index.js";
+import type { EmailService } from "./index.js";
 
 const DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 export const DEFAULT_CEO_EMAIL = process.env.PAPERCLIP_CEO_EMAIL ?? "mikko-ville.lahti@rk9.fi";
 
-/** The most messages in one mail. The newest of a larger backlog wait for the next tick. */
-const MAX_MESSAGES_PER_MAIL = 500;
+/** The most lines in one mail. The senders that wrote last wait for the next tick. */
+const MAX_SENDERS_PER_MAIL = 500;
+/** One statement marks the messages, and it can hold 65 534 parameters. */
+const MAX_MESSAGES_PER_MAIL = 20_000;
 
 interface EscalationCandidate {
   companyId: string;
@@ -134,9 +137,22 @@ function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
   return groups;
 }
 
-/** Text from an outsider, kept on one line: it goes into the subject header and into a list. */
+/**
+ * Text from an outsider, kept on one line: it goes into the subject header and
+ * into a list. The last step drops half of a cut emoji.
+ */
 function oneLine(value: string | null): string {
-  return (value ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 200);
+  return (value ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 200).replace(/[\ud800-\udbff]$/, "");
+}
+
+function senderOf(candidate: EscalationCandidate): string {
+  return oneLine(candidate.fromAddress).toLowerCase();
+}
+
+/** The messages for one mail. The oldest sender comes first, and the messages of a sender stay together. */
+function takeBatch(messages: EscalationCandidate[]): EscalationCandidate[] {
+  const senders = groupBy(messages.slice(0, MAX_MESSAGES_PER_MAIL), senderOf);
+  return [...senders.values()].slice(0, MAX_SENDERS_PER_MAIL).flat();
 }
 
 function receivedText(receivedAt: Date | null): string {
@@ -172,16 +188,16 @@ function describeOne(candidate: EscalationCandidate): MailText {
 
 /** One line per sender, so a sender of hundreds of messages does not hide the others. */
 function describeMany(batch: EscalationCandidate[]): MailText {
-  const senders = groupBy(batch, (candidate) => oneLine(candidate.fromAddress).toLowerCase());
+  const senders = groupBy(batch, senderOf);
   return {
     subject: `[Eskalaatio] ${batch.length} viestiä odottaa vastausta (${batch[0].sendingDomain})`,
     lines: [
-      `${batch.length} saapuneeseen viestiin ei ole vastattu määräajassa. Lähettäjiä on ${senders.size}. Kultakin näkyy vanhin viesti:`,
+      `${batch.length} saapuneeseen viestiin ei ole vastattu määräajassa. Lähettäjiä on ${senders.size}. Kultakin näkyy vanhin viesti ja uusimman aihe:`,
       "",
       ...[...senders].map(([sender, [oldest, ...others]]) => {
-        const more = others.length > 0 ? ` (ja ${others.length} muuta)` : "";
-        const subject = oneLine(oldest.subject) || "(ei aihetta)";
-        return `- **${sender}**: ${subject}${more}. Saapunut ${receivedText(oldest.receivedAt)}. Issue: ${issueText(oldest)}`;
+        const newest = others.at(-1);
+        const more = newest ? `. Lisäksi ${others.length} muuta, uusin: ${oneLine(newest.subject) || "(ei aihetta)"}` : "";
+        return `- **${sender}**: ${oneLine(oldest.subject) || "(ei aihetta)"}. Saapunut ${receivedText(oldest.receivedAt)}. Issue: ${issueText(oldest)}${more}`;
       }),
       "",
       "Katso issuet Paperclipistä toimenpiteitä varten.",
@@ -198,47 +214,35 @@ async function escalateCompany(
 ): Promise<void> {
   const { companyId, routeKey } = batch[0];
   const { subject, lines } = batch.length === 1 ? describeOne(batch[0]) : describeMany(batch);
-  const mark = (escalatedAt: Date | null) =>
-    db
-      .update(rk9EmailMessages)
-      .set({ escalatedAt })
-      .where(inArray(rk9EmailMessages.id, batch.map((candidate) => candidate.emailMessageId)));
-
-  // Mark escalated_at FIRST to prevent double-fire on a restart mid-flight.
-  await mark(new Date());
-
-  let result: SendEmailResult;
-  try {
-    result = await service.sendEmail({
-      companyId,
-      agentId: null,
-      runId: null,
-      // Prefer the inbound route of the oldest message so the escalation keeps
-      // company context. It may be gone or on another domain: `routeOptional`.
-      routeKey: routeKey ?? "noreply",
-      routeOptional: true,
-      to: [ceoEmail],
-      subject,
-      bodyMarkdown: [...lines, "", "_Tämä on automaattinen eskalaatio Resend-integraatiosta._"].join("\n"),
-      templateKey: "system.escalation",
-      quota: "escalation",
-    });
-  } catch (err) {
-    await mark(null);
-    throw err;
-  }
-
-  if (result.ok) {
-    logger.info({ companyId, messages: batch.length }, "escalation sent");
+  const result = await service.sendEmail({
+    companyId,
+    agentId: null,
+    runId: null,
+    // Prefer the inbound route of the oldest message so the escalation keeps
+    // company context. It may be gone or on another domain: `routeOptional`.
+    routeKey: routeKey ?? "noreply",
+    routeOptional: true,
+    to: [ceoEmail],
+    subject,
+    bodyMarkdown: [...lines, "", "_Tämä on automaattinen eskalaatio Resend-integraatiosta._"].join("\n"),
+    templateKey: "system.escalation",
+    quota: "escalation",
+  });
+  if (!result.ok) {
+    // No marker, so the next tick tries again. A full quota is the limit at work.
+    // Any other reason means that nobody hears about the mail.
+    logger[result.reason === "rate_limit" ? "warn" : "error"](
+      { companyId, messages: batch.length, reason: result.reason },
+      "escalation send failed",
+    );
     return;
   }
-  // Roll back the marker so the next tick will retry.
-  await mark(null);
-  // A full quota is the limit at work. Any other reason means that nobody hears about the mail.
-  logger[result.reason === "rate_limit" ? "warn" : "error"](
-    { companyId, messages: batch.length, reason: result.reason },
-    "escalation send failed",
-  );
+
+  await db
+    .update(rk9EmailMessages)
+    .set({ escalatedAt: new Date() })
+    .where(inArray(rk9EmailMessages.id, batch.map((candidate) => candidate.emailMessageId)));
+  logger.info({ companyId, messages: batch.length }, "escalation sent");
 }
 
 export interface EmailEscalationCronHandle {
@@ -260,7 +264,7 @@ export function startEmailEscalationCron(
       const candidates = await findCandidates(db);
       for (const [companyId, messages] of groupBy(candidates, (candidate) => candidate.companyId)) {
         try {
-          await escalateCompany(db, service, messages.slice(0, MAX_MESSAGES_PER_MAIL), ceoEmail);
+          await escalateCompany(db, service, takeBatch(messages), ceoEmail);
         } catch (err) {
           // One company must not stop the others.
           logger.error({ err, companyId }, "escalation threw");

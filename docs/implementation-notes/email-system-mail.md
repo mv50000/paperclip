@@ -20,20 +20,21 @@ The alert had two faults:
 
 1. It used the route `noreply`, which no company had. No alert could leave.
 2. The monitor ran only on a 24-hour timer. Production restarts at about 05:00
-   UTC, and in December 2026 about half of the gaps between restarts were 24 hours
-   within a minute. Such a restart can stop the timer just before it is due.
+   UTC, and in December 2026 9 of 22 gaps between restarts were 24 hours within a
+   minute. Such a restart can stop the timer just before it is due.
 
 The monitor now also runs one minute after each start. An alert that left in the
 last 20 hours (`email_outbound_audit`, `agent_id` null) stops a second one.
 
 ## Escalation
 
-- One mail per company and hourly tick, with all overdue messages (at most 500,
-  the oldest first). One line per sender, so a sender of hundreds of messages
-  does not hide the others. Before, each message had its own mail. A flood then
+- One mail per company and hourly tick, with all overdue messages of at most 500
+  senders, the oldest first. One line per sender, so a sender of hundreds of
+  messages does not hide the others. Before, each message had its own mail. A flood then
   used the daily quota of 50, and a real message waited for days.
-- A failed send clears `escalated_at`, so the next tick tries again. That is one
-  attempt per tick, also when the provider always refuses.
+- `escalated_at` is set after the send. A failed send leaves it empty, so the next
+  tick tries again: one attempt per tick, also when the provider always refuses.
+  A restart between the send and the marker repeats one mail.
 - `route_key` is not unique in a company. The shortest `escalate_after_hours` of
   the key decides, and a message gives one row.
 - The escalation quota is 10 % of `max_per_company_per_day`. When that limit is
