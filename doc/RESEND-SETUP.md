@@ -178,16 +178,19 @@ ja `error_code` kertoo, mikä kiintiö täyttyi.
 | `company` | agenttien ja operaattorin lähetykset | `max_per_company_per_day` | 500 |
 | `auto_reply` | automaattivastaukset | 20 % yrityksen rajasta | 100 |
 | `recipient` | automaattivastaukset yhteen osoitteeseen | 1 | 1 |
-| `escalation` | eskalaatiot johdolle | 10 % yrityksen rajasta | 50 |
+| `escalation` | ajastetut eskalaatiot vastaamattomista viesteistä | 10 % yrityksen rajasta | 50 |
 | `alert` | toimitettavuushälytys | 10 % yrityksen rajasta | 50 |
 
 - Järjestelmän kiintiöt ovat erillisiä ja tulevat yrityksen rajan päälle. Täysi
   automaattivastausten kiintiö ei siis estä agentin lähetystä eikä hälytystä.
-- Raja 0 pysäyttää yrityksen koko postin, myös järjestelmän viestit.
+- Agentin tekemä eskalaatio (`POST /email/escalate`) kuluttaa agentin ja yrityksen kiintiötä.
+- Raja 0 pysäyttää kaikki taulukon lähetykset, myös järjestelmän viestit. Se ei koske
+  outreach-kampanjoiden kylmäviestejä, joilla on omat rajansa.
 - Lähetys kuluttaa kiintiötä vasta, kun muut tarkistukset on läpäisty. Jos
   palveluntarjoaja hylkää viestin (4xx), kiintiö palautetaan. Aikakatkaisu ja 5xx
   eivät palauta sitä, koska viesti on voinut lähteä.
-- Jos eskalaatioiden kiintiö täyttyy, loput eskalaatiot odottavat seuraavaa ajoa.
+- Jos eskalaatioiden kiintiö täyttyy, loput odottavat seuraavaa UTC-vuorokautta. Vanhin
+  viesti eskaloidaan ensin.
 
 ## Inbound
 

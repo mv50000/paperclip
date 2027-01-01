@@ -10,7 +10,7 @@
 // Persistence: `rk9_email_messages.escalated_at` is the marker. Set it BEFORE
 // sending so a restart in the middle does not double-escalate.
 
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -76,7 +76,9 @@ async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
         // received_at + escalate_after_hours hours <= now()
         sql`${rk9EmailMessages.receivedAt} + (${emailRoutes.escalateAfterHours} * interval '1 hour') <= now()`,
       ),
-    );
+    )
+    // The oldest first: the daily quota may not be enough for all (RK9-1410).
+    .orderBy(asc(rk9EmailMessages.receivedAt));
 
   // Filter: issue must still be open (not done, not cancelled).
   return rows

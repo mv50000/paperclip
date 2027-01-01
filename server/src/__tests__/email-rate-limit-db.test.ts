@@ -122,9 +122,9 @@ describe("daily e-mail limit", () => {
     monitor.stop();
   };
 
-  const insertOverdueMail = async () => {
+  const insertOverdueMail = async (hours = 48) => {
     const [issue] = await db.insert(issues).values({ companyId, title: "Apua", status: "todo" }).returning();
-    await insertMail({ issueId: issue.id, receivedAt: new Date(Date.now() - 48 * 3600 * 1000) });
+    return insertMail({ issueId: issue.id, receivedAt: new Date(Date.now() - hours * 3600 * 1000) });
   };
 
   const runEscalation = async () => {
@@ -196,13 +196,15 @@ describe("daily e-mail limit", () => {
 
   it("stops escalations at their own quota, keeps the rest for later and leaves the alerts alone", async () => {
     await setLimits(50, 5);
-    for (let i = 0; i < 3; i++) await insertOverdueMail();
+    const newer = [await insertOverdueMail(30), await insertOverdueMail(40)];
+    await insertOverdueMail(72);
     await runEscalation();
     expect(sentSubjects()).toEqual(["[Eskalaatio]"]);
     // The first refusal ends the tick of this company: one audit row, not one per message.
     expect(await refusedScopes()).toEqual(["escalation"]);
     const waiting = (await db.select().from(rk9EmailMessages)).filter((m) => m.direction === "inbound" && !m.escalatedAt);
-    expect(waiting).toHaveLength(2);
+    // The oldest message went first.
+    expect(waiting.map((m) => m.id).sort()).toEqual(newer.sort());
 
     await runAlert();
     expect(sentSubjects()).toEqual(["[Eskalaatio]", "[Hälytys]"]);
