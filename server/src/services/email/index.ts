@@ -34,6 +34,9 @@ import {
 
 const RESEND_API_KEY_SECRET = "resend.api_key";
 
+/** Sender of management mail without a route. The provider has verified the whole domain. */
+const NOREPLY_LOCAL_PART = "noreply";
+
 export interface SendEmailInput {
   companyId: string;
   agentId: string | null;
@@ -54,6 +57,12 @@ export interface SendEmailInput {
    * request or from `templateKey`, which the caller of the API controls.
    */
   quota?: ReservedQuota;
+  /**
+   * Mail to our own management: when the company has no route for `routeKey`,
+   * send from `noreply@` instead of refusing (RK9-1433). Set it in server code
+   * only. A route carries the approval gate, so no request may skip it.
+   */
+  routeOptional?: true;
 }
 
 export type SendEmailResult =
@@ -150,7 +159,11 @@ export function createEmailService(db: Db): EmailService {
           eq(emailRoutes.routeKey, input.routeKey),
         ),
       );
-    if (!route) {
+    if (!route && !input.routeOptional) {
+      logger.error(
+        { companyId: input.companyId, routeKey: input.routeKey, domain: config.sendingDomain },
+        "email not sent: the company has no such route on its sending domain",
+      );
       await audit({
         companyId: input.companyId,
         agentId: input.agentId,
@@ -164,7 +177,8 @@ export function createEmailService(db: Db): EmailService {
       return { ok: false, reason: "unknown_route_key" };
     }
 
-    const fromAddress = buildFromAddress(input.routeKey, config.sendingDomain, config.defaultFromName);
+    const senderKey = route ? input.routeKey : NOREPLY_LOCAL_PART;
+    const fromAddress = buildFromAddress(senderKey,config.sendingDomain, config.defaultFromName);
 
     // 2. Header validation
     const headerCheck = validateOutboundHeaders({
@@ -304,15 +318,16 @@ export function createEmailService(db: Db): EmailService {
       html,
       text,
       headers: {
-        "List-Unsubscribe": `<mailto:${input.routeKey}+unsubscribe@${config.sendingDomain}>`,
+        "List-Unsubscribe": `<mailto:${senderKey}+unsubscribe@${config.sendingDomain}>`,
         "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
         ...threadingHeaders,
       },
     });
     if (!sendResult.ok) {
       // A 4xx is a refusal: no mail left. After a 5xx or a broken connection the
-      // mail may have left, so the token stays used.
-      if (sendResult.status >= 400 && sendResult.status < 500) await rl.release();
+      // mail may have left, so the token stays used. The provider overrides this
+      // when it knows better.
+      if (sendResult.notSent ?? (sendResult.status >= 400 && sendResult.status < 500)) await rl.release();
       logger.warn(
         {
           companyId: input.companyId,
@@ -357,7 +372,7 @@ export function createEmailService(db: Db): EmailService {
         bodyHtmlSanitized: html,
         attachments: [],
         headers: {},
-        routeKey: input.routeKey,
+        routeKey: senderKey,
         assignedAgentId: input.agentId,
         status: "sent",
         sentAt: new Date(),

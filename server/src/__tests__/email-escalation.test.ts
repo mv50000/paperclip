@@ -10,7 +10,7 @@ import type { EmailService } from "../services/email/index.js";
 
 function fakeDb(rows: unknown[]) {
   const chain: Record<string, unknown> = {};
-  for (const m of ["from", "where", "leftJoin", "orderBy", "limit"]) {
+  for (const m of ["from", "where", "leftJoin", "groupBy", "as", "orderBy", "limit"]) {
     chain[m] = () => chain;
   }
   chain.then = (resolve: (v: unknown) => void) => resolve(rows);

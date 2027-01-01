@@ -7,10 +7,16 @@
 // scale to dozens of companies with high inbound volume we can switch to a
 // per-company scheduled routine.
 //
-// Persistence: `rk9_email_messages.escalated_at` is the marker. Set it BEFORE
-// sending so a restart in the middle does not double-escalate.
+// RK9-1433: all overdue messages of a company go into one mail per tick. With
+// one mail per message, a flood of inbound mail used the daily escalation quota,
+// and a real message that came after it waited for days. It also means one send
+// attempt per tick, whatever the provider answers.
+//
+// Persistence: `rk9_email_messages.escalated_at` is the marker. Set it AFTER the
+// send (RK9-1433). A restart in the middle then repeats one mail to management.
+// The other order would lose the escalation of every message in the mail.
 
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, min, sql } from "drizzle-orm";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -20,10 +26,15 @@ import {
   issues,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import type { EmailService, SendEmailResult } from "./index.js";
+import type { EmailService } from "./index.js";
 
 const DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 export const DEFAULT_CEO_EMAIL = process.env.PAPERCLIP_CEO_EMAIL ?? "mikko-ville.lahti@rk9.fi";
+
+/** The most lines in one mail. The senders that wrote last wait for the next tick. */
+const MAX_SENDERS_PER_MAIL = 500;
+/** One statement marks the messages, and it can hold 65 534 parameters. */
+const MAX_MESSAGES_PER_MAIL = 20_000;
 
 interface EscalationCandidate {
   companyId: string;
@@ -40,6 +51,18 @@ interface EscalationCandidate {
 }
 
 async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
+  // RK9-1433: a route key is not unique in a company (info@ on two domains), so
+  // a plain join gave one row per route. The shortest time of the key decides.
+  const routeTimes = db
+    .select({
+      companyId: emailRoutes.companyId,
+      routeKey: emailRoutes.routeKey,
+      escalateAfterHours: min(emailRoutes.escalateAfterHours).as("min_escalate_after_hours"),
+    })
+    .from(emailRoutes)
+    .groupBy(emailRoutes.companyId, emailRoutes.routeKey)
+    .as("route_times");
+
   // Inbound messages with a linked issue still open AND past escalate_after_hours.
   const rows = await db
     .select({
@@ -52,17 +75,17 @@ async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
       subject: rk9EmailMessages.subject,
       receivedAt: rk9EmailMessages.receivedAt,
       routeKey: rk9EmailMessages.routeKey,
-      escalateAfterHours: emailRoutes.escalateAfterHours,
+      escalateAfterHours: routeTimes.escalateAfterHours,
       sendingDomain: companyEmailConfig.sendingDomain,
     })
     .from(rk9EmailMessages)
     // RK9 Custom (RK9-701): a hidden issue is not joined in; the condition sits in ON so the message row survives.
     .leftJoin(issues, and(eq(rk9EmailMessages.issueId, issues.id), visibleIssueCondition()))
     .leftJoin(
-      emailRoutes,
+      routeTimes,
       and(
-        eq(emailRoutes.companyId, rk9EmailMessages.companyId),
-        eq(emailRoutes.routeKey, rk9EmailMessages.routeKey),
+        eq(routeTimes.companyId, rk9EmailMessages.companyId),
+        eq(routeTimes.routeKey, rk9EmailMessages.routeKey),
       ),
     )
     .leftJoin(companyEmailConfig, eq(companyEmailConfig.companyId, rk9EmailMessages.companyId))
@@ -74,10 +97,10 @@ async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
         // path that flooded the CEO inbox (RK9-81).
         isNull(rk9EmailMessages.classification),
         // received_at + escalate_after_hours hours <= now()
-        sql`${rk9EmailMessages.receivedAt} + (${emailRoutes.escalateAfterHours} * interval '1 hour') <= now()`,
+        sql`${rk9EmailMessages.receivedAt} + (${routeTimes.escalateAfterHours} * interval '1 hour') <= now()`,
       ),
     )
-    // The oldest first: the daily quota may not be enough for all (RK9-1410).
+    // The oldest first: one mail may not have room for all.
     .orderBy(asc(rk9EmailMessages.receivedAt));
 
   // Filter: issue must still be open (not done, not cancelled).
@@ -103,75 +126,123 @@ async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
     });
 }
 
-async function escalateOne(
+function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return groups;
+}
+
+/**
+ * Text from an outsider, kept on one line: it goes into the subject header and
+ * into a list. The last step drops half of a cut emoji.
+ */
+function oneLine(value: string | null): string {
+  return (value ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 200).replace(/[\ud800-\udbff]$/, "");
+}
+
+function senderOf(candidate: EscalationCandidate): string {
+  return oneLine(candidate.fromAddress).toLowerCase();
+}
+
+/** The messages for one mail. The oldest sender comes first, and the messages of a sender stay together. */
+function takeBatch(messages: EscalationCandidate[]): EscalationCandidate[] {
+  const senders = groupBy(messages.slice(0, MAX_MESSAGES_PER_MAIL), senderOf);
+  return [...senders.values()].slice(0, MAX_SENDERS_PER_MAIL).flat();
+}
+
+function receivedText(receivedAt: Date | null): string {
+  if (!receivedAt) return "?";
+  const ageHours = Math.round((Date.now() - receivedAt.getTime()) / (60 * 60 * 1000));
+  return `${receivedAt.toISOString()} (${ageHours} h sitten)`;
+}
+
+function issueText(candidate: EscalationCandidate): string {
+  return `${oneLine(candidate.issueTitle) || candidate.issueId} (status: ${candidate.issueStatus ?? "?"})`;
+}
+
+interface MailText {
+  subject: string;
+  lines: string[];
+}
+
+function describeOne(candidate: EscalationCandidate): MailText {
+  return {
+    subject: `[Eskalaatio] ${oneLine(candidate.subject) || "Saapunut sähköposti"}`,
+    lines: [
+      `Tässä yritykseltä saapunut sähköpostipyyntö, johon ei ole vastattu yli ${candidate.escalateAfterHours} tunnissa.`,
+      "",
+      `**Lähettäjä:** ${oneLine(candidate.fromAddress)}`,
+      `**Aihe:** ${oneLine(candidate.subject) || "(ei aihetta)"}`,
+      `**Saapunut:** ${receivedText(candidate.receivedAt)}`,
+      `**Issue:** ${issueText(candidate)}`,
+      "",
+      "Katso issue Paperclipistä toimenpiteitä varten.",
+    ],
+  };
+}
+
+/** One line per sender, so a sender of hundreds of messages does not hide the others. */
+function describeMany(batch: EscalationCandidate[]): MailText {
+  const senders = groupBy(batch, senderOf);
+  return {
+    subject: `[Eskalaatio] ${batch.length} viestiä odottaa vastausta (${batch[0].sendingDomain})`,
+    lines: [
+      `${batch.length} saapuneeseen viestiin ei ole vastattu määräajassa. Lähettäjiä on ${senders.size}. Kultakin näkyy vanhin viesti ja uusimman aihe:`,
+      "",
+      ...[...senders].map(([sender, [oldest, ...others]]) => {
+        const newest = others.at(-1);
+        const more = newest ? `. Lisäksi ${others.length} muuta, uusin: ${oneLine(newest.subject) || "(ei aihetta)"}` : "";
+        return `- **${sender}**: ${oneLine(oldest.subject) || "(ei aihetta)"}. Saapunut ${receivedText(oldest.receivedAt)}. Issue: ${issueText(oldest)}${more}`;
+      }),
+      "",
+      "Katso issuet Paperclipistä toimenpiteitä varten.",
+    ],
+  };
+}
+
+/** Sends one mail about the overdue messages of one company. `batch` is not empty. */
+async function escalateCompany(
   db: Db,
   service: EmailService,
-  candidate: EscalationCandidate,
+  batch: EscalationCandidate[],
   ceoEmail: string,
-): Promise<SendEmailResult> {
-  // Mark escalated_at FIRST to prevent double-fire on a restart mid-flight.
-  await db
-    .update(rk9EmailMessages)
-    .set({ escalatedAt: new Date() })
-    .where(eq(rk9EmailMessages.id, candidate.emailMessageId));
-
-  const ageHours = candidate.receivedAt
-    ? Math.round((Date.now() - candidate.receivedAt.getTime()) / (60 * 60 * 1000))
-    : "?";
-
-  const body = [
-    `Tässä yritykseltä saapunut sähköpostipyyntö, johon ei ole vastattu yli ${candidate.escalateAfterHours} tunnissa.`,
-    "",
-    `**Lähettäjä:** ${candidate.fromAddress}`,
-    `**Aihe:** ${candidate.subject ?? "(ei aihetta)"}`,
-    `**Saapunut:** ${candidate.receivedAt?.toISOString() ?? "?"} (${ageHours} h sitten)`,
-    `**Issue:** ${candidate.issueTitle ?? candidate.issueId ?? "?"} (status: ${candidate.issueStatus ?? "?"})`,
-    "",
-    "Katso issue Paperclipistä toimenpiteitä varten.",
-    "",
-    "_Tämä on automaattinen eskalaatio Resend-integraatiosta._",
-  ].join("\n");
-
-  // Prefer the inbound route so the escalation keeps company context; if the
-  // message has no route, fall back to a conventional noreply route.
-  const routeKey = candidate.routeKey ?? "noreply";
-
+): Promise<void> {
+  const { companyId, routeKey } = batch[0];
+  const { subject, lines } = batch.length === 1 ? describeOne(batch[0]) : describeMany(batch);
   const result = await service.sendEmail({
-    companyId: candidate.companyId,
+    companyId,
     agentId: null,
     runId: null,
-    routeKey,
+    // Prefer the inbound route of the oldest message so the escalation keeps
+    // company context. It may be gone or on another domain: `routeOptional`.
+    routeKey: routeKey ?? "noreply",
+    routeOptional: true,
     to: [ceoEmail],
-    subject: `[Eskalaatio] ${candidate.subject ?? "Saapunut sähköposti"}`,
-    bodyMarkdown: body,
+    subject,
+    bodyMarkdown: [...lines, "", "_Tämä on automaattinen eskalaatio Resend-integraatiosta._"].join("\n"),
     templateKey: "system.escalation",
     quota: "escalation",
   });
-
   if (!result.ok) {
-    logger.warn(
-      {
-        companyId: candidate.companyId,
-        emailMessageId: candidate.emailMessageId,
-        reason: result.reason,
-      },
+    // No marker, so the next tick tries again. A full quota is the limit at work.
+    // Any other reason means that nobody hears about the mail.
+    logger[result.reason === "rate_limit" ? "warn" : "error"](
+      { companyId, messages: batch.length, reason: result.reason },
       "escalation send failed",
     );
-    // Roll back the marker so the next tick will retry.
-    await db
-      .update(rk9EmailMessages)
-      .set({ escalatedAt: null })
-      .where(eq(rk9EmailMessages.id, candidate.emailMessageId));
-  } else {
-    logger.info(
-      {
-        companyId: candidate.companyId,
-        emailMessageId: candidate.emailMessageId,
-      },
-      "escalation sent",
-    );
+    return;
   }
-  return result;
+
+  await db
+    .update(rk9EmailMessages)
+    .set({ escalatedAt: new Date() })
+    .where(inArray(rk9EmailMessages.id, batch.map((candidate) => candidate.emailMessageId)));
+  logger.info({ companyId, messages: batch.length }, "escalation sent");
 }
 
 export interface EmailEscalationCronHandle {
@@ -191,13 +262,13 @@ export function startEmailEscalationCron(
   async function tick() {
     try {
       const candidates = await findCandidates(db);
-      // RK9-1410: a company whose quota is full waits for a later tick. Without
-      // this, a flood of inbound mail writes one audit row per message per tick.
-      const limited = new Set<string>();
-      for (const c of candidates) {
-        if (limited.has(c.companyId)) continue;
-        const result = await escalateOne(db, service, c, ceoEmail);
-        if (!result.ok && result.reason === "rate_limit") limited.add(c.companyId);
+      for (const [companyId, messages] of groupBy(candidates, (candidate) => candidate.companyId)) {
+        try {
+          await escalateCompany(db, service, takeBatch(messages), ceoEmail);
+        } catch (err) {
+          // One company must not stop the others.
+          logger.error({ err, companyId }, "escalation threw");
+        }
       }
     } catch (err) {
       logger.error({ err }, "email escalation cron tick failed");

@@ -12,8 +12,9 @@
 // two, so they must not use up the company's quota or each other's.
 
 import { createHash } from "node:crypto";
-import { sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import { lt, sql } from "drizzle-orm";
+import { emailRateLimits, type Db } from "@paperclipai/db";
+import { logger } from "../../middleware/logger.js";
 
 export const COMPANY_AGENT_SENTINEL = "00000000-0000-0000-0000-000000000000";
 
@@ -30,6 +31,12 @@ const RESERVED_QUOTAS = {
 
 export type ReservedQuota = keyof typeof RESERVED_QUOTAS;
 
+/**
+ * Counters older than this are deleted (RK9-1433). Only today's row limits
+ * anything. The recipient key is a plain hash of an address, so it must not stay.
+ */
+const RETENTION_DAYS = 7;
+
 /** One address gets at most this many auto-replies from a company per day. */
 const AUTO_REPLIES_PER_RECIPIENT_PER_DAY = 1;
 
@@ -41,7 +48,12 @@ interface Bucket<Scope extends string> {
 
 export type RateLimitDecision<Scope extends string = "agent" | "company"> =
   /** `release` gives the tokens back. Call it only when it is certain that no mail left. */
-  | { ok: true; release: () => Promise<void> }
+  | {
+      ok: true;
+      release: () => Promise<void>;
+      /** The day that was charged, for a release in a later request (`releaseRateLimit`). */
+      windowStart: Date;
+    }
   | { ok: false; scope: Scope; limit: number };
 
 function todayWindowStart(now: Date = new Date()): Date {
@@ -69,7 +81,19 @@ async function takeToken(
   // node-postgres. Anything else throws: a silent default would hide a broken limit.
   const rows = result as unknown as Array<{ count: number }>;
   if (!Array.isArray(rows)) throw new Error("email rate limit: the counter returned no rows");
+  // The first token of a day is the trigger for the cleanup, so an idle instance runs no scan.
+  if (rows[0]?.count === 1 && bucket.scope !== "recipient") await deleteOldCounters(db, windowStart);
   return rows.length > 0;
+}
+
+/** Never throws: a failed cleanup must not stop a send. */
+async function deleteOldCounters(db: Db, windowStart: Date): Promise<void> {
+  const cutoff = new Date(windowStart.getTime() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  try {
+    await db.delete(emailRateLimits).where(lt(emailRateLimits.windowStart, cutoff));
+  } catch (err) {
+    logger.warn({ err }, "email rate limit: could not delete old counters");
+  }
 }
 
 async function returnToken(db: Db, companyId: string, key: string, windowStart: Date): Promise<void> {
@@ -101,7 +125,7 @@ async function takeAll<Scope extends string>(
     }
     taken.push(bucket.key);
   }
-  return { ok: true, release };
+  return { ok: true, release, windowStart: window };
 }
 
 /** The quota of agents and operators: per agent and per company. */
@@ -118,6 +142,19 @@ export async function checkAndConsumeRateLimit(
     ...(args.agentId ? [{ scope: "agent" as const, key: args.agentId, limit: args.perAgentPerDay }] : []),
     { scope: "company", key: COMPANY_AGENT_SENTINEL, limit: args.perCompanyPerDay },
   ]);
+}
+
+/**
+ * Gives back what `checkAndConsumeRateLimit` took, in a later request than the
+ * one that took it. Call it at most once, and only when no mail left.
+ */
+export async function releaseRateLimit(
+  db: Db,
+  args: { companyId: string; agentId: string | null; windowStart: Date },
+): Promise<void> {
+  for (const key of [args.agentId, COMPANY_AGENT_SENTINEL]) {
+    if (key) await returnToken(db, args.companyId, key, args.windowStart);
+  }
 }
 
 /**

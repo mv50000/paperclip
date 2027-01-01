@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { Db } from "@paperclipai/db";
+import type { EmailService } from "../services/email/index.js";
 import {
   computeDeliverabilityRates,
   shouldAlert,
+  startDeliverabilityMonitor,
 } from "../services/email/deliverability-monitor.js";
 import { renderTemplate } from "../services/email/auto-reply.js";
 import { DEFAULT_AUTO_REPLY_TEMPLATES } from "../services/email/default-templates.js";
@@ -119,6 +122,27 @@ describe("DEFAULT_AUTO_REPLY_TEMPLATES", () => {
     for (const tpl of DEFAULT_AUTO_REPLY_TEMPLATES) {
       expect(tpl.subjectTpl).not.toMatch(/[\r\n]/);
       expect(tpl.subjectTpl.length).toBeLessThan(120);
+    }
+  });
+});
+
+// RK9-1433: production restarts about once a day, often just before the daily timer is due.
+describe("startDeliverabilityMonitor", () => {
+  it("runs once soon after the start, and not after a stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const where = vi.fn(async () => []);
+      const db = { select: () => ({ from: () => ({ innerJoin: () => ({ where }) }) }) } as unknown as Db;
+      const service = {} as EmailService;
+      startDeliverabilityMonitor(db, service).stop();
+      const monitor = startDeliverabilityMonitor(db, service);
+      await vi.advanceTimersByTimeAsync(23 * 3600 * 1000);
+      expect(where).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3600 * 1000);
+      expect(where).toHaveBeenCalledTimes(2);
+      monitor.stop();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

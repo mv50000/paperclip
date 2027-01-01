@@ -23,7 +23,17 @@ export interface ResendSendInput {
 
 export type ResendSendResult =
   | { ok: true; providerMessageId: string }
-  | { ok: false; status: number; errorCode: string | null; errorMessage: string | null };
+  | {
+      ok: false;
+      status: number;
+      errorCode: string | null;
+      errorMessage: string | null;
+      /** Whether it is certain that no mail left. Unset: a 4xx `status` means that. */
+      notSent?: boolean;
+    };
+
+/** No connection came up, so no request left. */
+const NO_CONNECTION_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]);
 
 export interface ResendDomainStatus {
   id: string;
@@ -66,7 +76,21 @@ export async function sendViaResend(apiKey: string, input: ResendSendInput): Pro
     text: input.text,
     headers: input.headers,
   };
-  const res = await call<{ id: string }>(apiKey, "POST", "/emails", body);
+  let res: Awaited<ReturnType<typeof call<{ id: string }>>>;
+  try {
+    res = await call<{ id: string }>(apiKey, "POST", "/emails", body);
+  } catch (err) {
+    // RK9-1433: fetch throws on a network error. A result instead gives the send its audit row.
+    const e = err as { name?: string; message?: string; cause?: { code?: string } };
+    const code = e.cause?.code;
+    return {
+      ok: false,
+      status: 502,
+      errorCode: code ?? e.name ?? null,
+      errorMessage: e.message ?? null,
+      notSent: code !== undefined && NO_CONNECTION_CODES.has(code),
+    };
+  }
   if (!res.ok) {
     const p = (res.payload ?? {}) as { name?: string; message?: string };
     return {

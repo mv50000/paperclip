@@ -306,6 +306,9 @@ export function rk9EmailRoutes(db: Db) {
       bodyMarkdown: escalationBody,
       inReplyToMessageId: row.id,
       templateKey: "system.escalation.manual",
+      // RK9-1433: a route that the caller names must exist. The message's own route may be
+      // gone or on another domain (outreach), and the operator must hear about it anyway.
+      ...(typeof body.routeKey === "string" ? {} : { routeOptional: true as const }),
     });
 
     if (!result.ok) {

@@ -4,13 +4,21 @@
 // sending in v1 — false positives during a single bad batch could lock a
 // company out for hours. The CEO gets the alert and decides.
 
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companies, companyEmailConfig, rk9EmailMessages } from "@paperclipai/db";
+import { companies, companyEmailConfig, emailOutboundAudit, rk9EmailMessages } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import type { EmailService } from "./index.js";
 
 const DEFAULT_INTERVAL_MS = 24 * 60 * 60 * 1000; // daily
+/**
+ * RK9-1433: one run soon after each start too. Production restarts about once a
+ * day at the same hour, which often stopped the daily timer just before it was due.
+ */
+const START_DELAY_MS = 60 * 1000;
+/** No second alert within this time. Less than a day, so the daily run still alerts every day. */
+const REPEAT_AFTER_MS = 20 * 60 * 60 * 1000;
+const ALERT_TEMPLATE_KEY = "system.deliverability_alert";
 const DEFAULT_BOUNCE_THRESHOLD = 0.05; // 5%
 const DEFAULT_MIN_SAMPLE = 20;
 
@@ -110,6 +118,24 @@ async function gatherStats(db: Db, sinceMs: number): Promise<DeliverabilityStats
   });
 }
 
+/** `agentId` is a part of the check: an agent can send a mail with any template key. */
+async function wasAlerted(db: Db, companyId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: emailOutboundAudit.id })
+    .from(emailOutboundAudit)
+    .where(
+      and(
+        eq(emailOutboundAudit.companyId, companyId),
+        eq(emailOutboundAudit.templateKey, ALERT_TEMPLATE_KEY),
+        eq(emailOutboundAudit.status, "sent"),
+        isNull(emailOutboundAudit.agentId),
+        gt(emailOutboundAudit.createdAt, new Date(Date.now() - REPEAT_AFTER_MS)),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+}
+
 export interface DeliverabilityMonitorHandle {
   stop(): void;
   runNow(): Promise<DeliverabilityStats[]>;
@@ -131,6 +157,50 @@ export function startDeliverabilityMonitor(
   const ceoEmail =
     opts.ceoEmail ?? process.env.PAPERCLIP_CEO_EMAIL ?? "mikko-ville.lahti@rk9.fi";
 
+  async function alertCompany(s: DeliverabilityStats): Promise<void> {
+    const decision = shouldAlert(s, { minSample, bounceThreshold });
+    if (!decision.alert || (await wasAlerted(db, s.companyId))) return;
+    const body = [
+      `Yrityksen **${s.companyName}** sähköpostien deliverability-luvut viimeisten 24 h ajalta:`,
+      "",
+      `- Lähetetty: ${s.total}`,
+      `- Onnistunut: ${s.sent}`,
+      `- Bouncet: ${s.bounced} (${(s.bounceRate * 100).toFixed(1)} %)`,
+      `- Complaint: ${s.complained} (${(s.complaintRate * 100).toFixed(1)} %)`,
+      "",
+      decision.reason === "bounce"
+        ? `**Bounce-aste ylittää ${(bounceThreshold * 100).toFixed(0)} %.** Sender reputation on vaarassa — tarkista lähetyslistat ja pysäytä ongelmalliset kampanjat tarvittaessa.`
+        : `**Complaint-aste on koholla.** Tämä on vakavin signaali — vastaanottajat merkitsevät viestit roskapostiksi.`,
+      "",
+      "_Automaattinen hälytys Paperclipin deliverability-monitorista._",
+    ].join("\n");
+
+    const result = await service.sendEmail({
+      companyId: s.companyId,
+      agentId: null,
+      runId: null,
+      routeKey: "noreply",
+      // RK9-1433: no company had a `noreply` route, so no alert ever left.
+      routeOptional: true,
+      to: [ceoEmail],
+      subject: `[Hälytys] ${s.companyName}: bounce-aste ${(s.bounceRate * 100).toFixed(1)} %`,
+      bodyMarkdown: body,
+      templateKey: ALERT_TEMPLATE_KEY,
+      quota: "alert",
+    });
+    if (!result.ok) {
+      logger.error(
+        { companyId: s.companyId, reason: result.reason },
+        "deliverability alert send failed",
+      );
+    } else {
+      logger.warn(
+        { companyId: s.companyId, bounceRate: s.bounceRate, complaintRate: s.complaintRate },
+        "deliverability alert sent",
+      );
+    }
+  }
+
   async function tick(): Promise<DeliverabilityStats[]> {
     let stats: DeliverabilityStats[] = [];
     try {
@@ -141,60 +211,35 @@ export function startDeliverabilityMonitor(
     }
 
     for (const s of stats) {
-      const decision = shouldAlert(s, { minSample, bounceThreshold });
-      if (!decision.alert) continue;
-      const body = [
-        `Yrityksen **${s.companyName}** sähköpostien deliverability-luvut viimeisten 24 h ajalta:`,
-        "",
-        `- Lähetetty: ${s.total}`,
-        `- Onnistunut: ${s.sent}`,
-        `- Bouncet: ${s.bounced} (${(s.bounceRate * 100).toFixed(1)} %)`,
-        `- Complaint: ${s.complained} (${(s.complaintRate * 100).toFixed(1)} %)`,
-        "",
-        decision.reason === "bounce"
-          ? `**Bounce-aste ylittää ${(bounceThreshold * 100).toFixed(0)} %.** Sender reputation on vaarassa — tarkista lähetyslistat ja pysäytä ongelmalliset kampanjat tarvittaessa.`
-          : `**Complaint-aste on koholla.** Tämä on vakavin signaali — vastaanottajat merkitsevät viestit roskapostiksi.`,
-        "",
-        "_Automaattinen hälytys Paperclipin deliverability-monitorista._",
-      ].join("\n");
-
-      const result = await service.sendEmail({
-        companyId: s.companyId,
-        agentId: null,
-        runId: null,
-        routeKey: "noreply",
-        to: [ceoEmail],
-        subject: `[Hälytys] ${s.companyName}: bounce-aste ${(s.bounceRate * 100).toFixed(1)} %`,
-        bodyMarkdown: body,
-        templateKey: "system.deliverability_alert",
-        quota: "alert",
-      });
-      if (!result.ok) {
-        logger.warn(
-          { companyId: s.companyId, reason: result.reason },
-          "deliverability alert send failed",
-        );
-      } else {
-        logger.warn(
-          { companyId: s.companyId, bounceRate: s.bounceRate, complaintRate: s.complaintRate },
-          "deliverability alert sent",
-        );
+      try {
+        await alertCompany(s);
+      } catch (err) {
+        // One company must not stop the others.
+        logger.error({ err, companyId: s.companyId }, "deliverability alert threw");
       }
     }
     return stats;
   }
 
+  const firstRun = setTimeout(() => {
+    void tick();
+  }, START_DELAY_MS);
   const interval = setInterval(() => {
     void tick();
   }, intervalMs);
-  if (typeof interval.unref === "function") interval.unref();
+  for (const timer of [firstRun, interval]) {
+    if (typeof timer.unref === "function") timer.unref();
+  }
 
   logger.info(
     { intervalMs, minSample, bounceThreshold, ceoEmail },
     "deliverability monitor started",
   );
   return {
-    stop: () => clearInterval(interval),
+    stop: () => {
+      clearTimeout(firstRun);
+      clearInterval(interval);
+    },
     runNow: tick,
   };
 }

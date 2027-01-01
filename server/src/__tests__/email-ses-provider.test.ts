@@ -61,6 +61,19 @@ describe("SesProvider.send", () => {
     });
   });
 
+  // RK9-1433: an earlier try may have delivered the mail.
+  it.each([
+    [1, undefined],
+    [2, false],
+  ])("reports a refusal on try %i with notSent %s", async (attempts, notSent) => {
+    const client = fakeClient(async () => {
+      throw Object.assign(new Error("no"), { name: "MessageRejected", $metadata: { httpStatusCode: 400, attempts } });
+    });
+    const res = await new SesProvider({ region: "eu-west-1", client }).send(input);
+    expect(res).toMatchObject({ ok: false, status: 400 });
+    expect((res as { notSent?: boolean }).notSent).toBe(notSent);
+  });
+
   // RK9-1410: a 4xx gives the daily quota back, a 502 does not.
   it.each([
     ["CredentialsProviderError", 401],

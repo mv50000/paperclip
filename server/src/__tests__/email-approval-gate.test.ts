@@ -382,6 +382,57 @@ describe("approve dispatches the stored email_send payload", () => {
     expect(mockWakeup).toHaveBeenCalledWith("agent-1", expect.objectContaining({ reason: "approval_approved" }));
   });
 
+  // RK9-1433: the quota key must not come from the request.
+  describe("another agent's quota", () => {
+    const agentActor = { type: "agent", companyId: "company-1", agentId: "agent-1", runId: null, source: "agent_key" };
+    const otherAgent = "00000000-0000-4000-8000-0000000000aa";
+    const draft = { kind: "send", routeKey: "tuki", to: ["a@example.com"], subject: "Hei", bodyMarkdown: "Hei" };
+
+    it.each([
+      ["payload.agentId", { payload: { ...draft, agentId: otherAgent } }],
+      ["a payload.agentId that is not text", { payload: { ...draft, agentId: [otherAgent] } }],
+      ["requestedByAgentId", { requestedByAgentId: otherAgent, payload: draft }],
+    ])("refuses an agent's approval that names another agent in %s", async (_name, body) => {
+      const res = await request(await createApprovalsApp(agentActor))
+        .post("/api/companies/company-1/approvals")
+        .send({ type: "email_send", ...body });
+      expect(res.status).toBe(403);
+      expect(mockApprovalCreate).not.toHaveBeenCalled();
+    });
+
+    it.each(["agent-1", "AGENT-1"])("accepts the agent's own id as %s and stores the agent as the requester", async (own) => {
+      const res = await request(await createApprovalsApp(agentActor))
+        .post("/api/companies/company-1/approvals")
+        .send({ type: "email_send", payload: { ...draft, agentId: own } });
+      expect(res.status).toBe(201);
+      expect(mockApprovalCreate.mock.calls[0][1]).toMatchObject({ requestedByAgentId: "agent-1" });
+    });
+
+    it("refuses a resubmit that names another agent", async () => {
+      mockApprovalSvc.getById.mockResolvedValue({ ...emailSendApproval, status: "revision_requested" });
+      const res = await request(await createApprovalsApp(agentActor))
+        .post("/api/approvals/approval-1/resubmit")
+        .send({ payload: { ...draft, agentId: otherAgent } });
+      expect(res.status).toBe(403);
+      expect(mockApprovalSvc.resubmit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["reply", mockReplyToMessage],
+      ["send", mockSendEmail],
+    ])("charges the requester of a stored %s, whatever its payload says", async (kind, dispatch) => {
+      const approval = {
+        ...emailSendApproval,
+        payload: { ...emailSendApproval.payload, kind, agentId: otherAgent },
+      };
+      mockApprovalSvc.getById.mockResolvedValue(approval);
+      mockApprovalSvc.approve.mockResolvedValue({ approval, applied: true });
+      const res = await request(await createApprovalsApp(boardActor)).post("/api/approvals/approval-1/approve").send({});
+      expect(res.status).toBe(200);
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ agentId: "agent-1" }));
+    });
+  });
+
   it("comments the failure instead of dropping it when dispatch fails", async () => {
     mockApprovalSvc.getById.mockResolvedValue(emailSendApproval);
     mockApprovalSvc.approve.mockResolvedValue({ approval: emailSendApproval, applied: true });
