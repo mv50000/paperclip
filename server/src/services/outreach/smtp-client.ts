@@ -17,7 +17,7 @@ export interface SmtpResult {
    * nobody knows whether the server took it. Never send the same mail again.
    */
   unconfirmed?: true;
-  /** RK9-1439: the refusal is the answer to RCPT TO. Only that one is about the recipient. */
+  /** RK9-1439: the server refused this recipient for good, and not us, the sender or the content. */
   recipientRefused?: true;
   /** What went wrong without a reply from the server. Our own text, so it holds no address of a person. */
   localError?: string;
@@ -42,6 +42,14 @@ export interface SmtpSendOptions {
    */
   beforeHandover?: () => void | Promise<void>;
 }
+
+/**
+ * RK9-1439: the codes of RFC 3463 (and 5.1.10 of RFC 7505) for a bad address or a
+ * disabled mailbox. The step alone does not tell: Postfix waits until RCPT TO before
+ * it refuses the client, the sender or the relay (`smtpd_delay_reject`), and those
+ * answers name the recipient too ("554 5.7.1 <a@b.fi>: Relay access denied").
+ */
+const BAD_RECIPIENT = /^5\d\d[ -]5\.(?:1\.(?:1|2|3|6|10)|2\.1)(?=\s|$)/;
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 /**
@@ -153,7 +161,8 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     write(socket, `RCPT TO:<${opts.envelopeTo}>`);
     const rcptTo = await readResponse(socket, timeoutMs);
     if (rcptTo.code !== 250 && rcptTo.code !== 251) {
-      return finish(socket, { ok: false, code: rcptTo.code, response: rcptTo.text, recipientRefused: true });
+      const refused = BAD_RECIPIENT.test(rcptTo.text);
+      return finish(socket, { ok: false, code: rcptTo.code, response: rcptTo.text, ...(refused ? { recipientRefused: true } : {}) });
     }
 
     write(socket, "DATA");

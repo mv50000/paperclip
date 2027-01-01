@@ -494,9 +494,11 @@ Not changed, on purpose:
 
 **Whom a 5xx is about**
 
-- **Only an answer to `RCPT TO` is about the recipient.** Another 5xx (the greeting, the
-  sender, the content, a milter) goes to the server as 451 with the original code in the
-  text: a retry, and `failed` after three tries. Before this, one wrong setting of Postfix
+- **Only a 5xx that says so is about the recipient:** the answer to `RCPT TO` with the code
+  5.1.1, 5.1.2, 5.1.3, 5.1.6, 5.1.10 or 5.2.1. The step alone is not enough, because Postfix
+  gives also `Relay access denied` and a refused sender there. Any other 5xx, and one
+  without such a code, goes to the server as 451 with the original code in the text: a
+  retry, and `failed` after three tries. Before this, one wrong setting of Postfix
   put each recipient on the permanent list. A bounce from the recipient's own server comes
   later as its own mail and is not affected.
 - **The report of a 5xx has `envelopeTo`**, the address that the mail server refused. An

@@ -5,6 +5,8 @@ import { sendMail } from "../services/outreach/smtp-client.js";
 interface FakeSmtpOptions {
   /** Reply code for RCPT TO (default 250). Use 550 to simulate a hard bounce. */
   rcptCode?: number;
+  /** The text after that code. */
+  rcptText?: string;
   /** Reply code once the DATA payload has been fully received (default 250). Use 450 for a soft/transient failure. */
   dataCode?: number;
   /** Every line the fake server received after DATA, dot-unstuffed removed (for assertions). */
@@ -40,7 +42,7 @@ function startFakeSmtp(opts: FakeSmtpOptions = {}): Promise<{ server: Server; po
             socket.write("250 2.1.0 OK\r\n");
           } else if (/^RCPT TO/i.test(line)) {
             const code = opts.rcptCode ?? 250;
-            socket.write(`${code} ${code === 250 ? "2.1.5 OK" : "no such user"}\r\n`);
+            socket.write(`${code} ${opts.rcptText ?? (code === 250 ? "2.1.5 OK" : "no such user")}\r\n`);
           } else if (/^DATA/i.test(line)) {
             inData = true;
             socket.write("354 Start mail input\r\n");
@@ -105,7 +107,7 @@ describe("sendMail (raw SMTP dialog)", () => {
   });
 
   it("classifies a 5xx RCPT TO rejection as a failed, non-ok result", async () => {
-    const fake = await startFakeSmtp({ rcptCode: 550 });
+    const fake = await startFakeSmtp({ rcptCode: 550, rcptText: "5.1.1 no such user" });
     server = fake.server;
 
     const result = await sendMail({
@@ -117,6 +119,50 @@ describe("sendMail (raw SMTP dialog)", () => {
     });
 
     expect(result).toMatchObject({ ok: false, code: 550, recipientRefused: true });
+  });
+
+  // RK9-1439: Postfix gives its own refusals of the client, the sender and the relay at this step too.
+  it.each<[number, string, true | undefined]>([
+    [550, "5.1.1 <a@b.fi>: User unknown", true],
+    [556, "5.1.10 <a@b.fi>: Domain does not accept mail", true],
+    [550, "5.2.1 mailbox disabled", true],
+    [554, "5.7.1 <a@b.fi>: Relay access denied", undefined],
+    [554, "5.7.1 <unknown[127.0.0.1]>: Client host rejected: Access denied", undefined],
+    [550, "5.1.8 <x@y.fi>: Sender address rejected: Domain not found", undefined],
+    [550, "5.1.11 something new", undefined],
+    [550, "no such user", undefined],
+    [450, "4.1.1 <a@b.fi>: unverified address", undefined],
+  ])("tells whether %i %s is about the recipient", async (rcptCode, rcptText, expected) => {
+    const fake = await startFakeSmtp({ rcptCode, rcptText });
+    server = fake.server;
+    const result = await sendMail({
+      host: "127.0.0.1",
+      port: fake.port,
+      envelopeFrom: "outreach@example.fi",
+      envelopeTo: "a@b.fi",
+      data: "Subject: hi\r\n\r\nHello.",
+    });
+    expect(result).toMatchObject({ ok: false, code: rcptCode });
+    expect(result.recipientRefused).toBe(expected);
+  });
+
+  it.each(["greeting", "EHLO", "MAIL FROM"])("a 5xx to %s is not about the recipient", async (step) => {
+    const refusal = "554 5.1.1 refused\r\n";
+    server = createServer((socket: Socket) => {
+      socket.on("error", () => {});
+      socket.write(step === "greeting" ? refusal : "220 fake.local ESMTP\r\n");
+      socket.on("data", (chunk) => socket.write(chunk.toString("utf8").startsWith(step) ? refusal : "250 OK\r\n"));
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const result = await sendMail({
+      host: "127.0.0.1",
+      port: (server.address() as AddressInfo).port,
+      envelopeFrom: "outreach@example.fi",
+      envelopeTo: "a@b.fi",
+      data: "Subject: hi\r\n\r\nHello.",
+    });
+    expect(result).toMatchObject({ ok: false, code: 554 });
+    expect(result.recipientRefused).toBeUndefined();
   });
 
   it("classifies a 4xx DATA rejection as a retryable failure", async () => {

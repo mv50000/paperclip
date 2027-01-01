@@ -49,7 +49,7 @@ export function toSendReport(result: SmtpResult, attempt?: number, envelopeTo?: 
   const sentAt = new Date().toISOString();
   if (result.ok) return { outcome: "sent", sentAt };
   if (result.unconfirmed) return { outcome: "sent", sentAt, confirmed: false };
-  // RK9-1439: a 5xx to the greeting, the sender or the content is no bounce. The server would suppress the recipient for it.
+  // RK9-1439: a 5xx about us, the sender or the content is no bounce. The server would suppress the recipient for it.
   const highest = result.recipientRefused ? 599 : 499;
   const codeAllowed = Number.isInteger(result.code) && result.code >= 400 && result.code <= highest;
   const text = codeAllowed ? result.response : `(SMTP code ${result.code}) ${result.response}`;

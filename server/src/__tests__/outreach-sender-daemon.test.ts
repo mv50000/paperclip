@@ -644,6 +644,19 @@ describe("runOutreachSender", () => {
       expect(atHandover).toContain('"m2"');
     });
 
+    it("sends again after a 5xx that was not about the recipient, also after a restart", async () => {
+      const relayDenied: SmtpResult = { ok: false, code: 554, response: "554 5.7.1 <matti@y.fi>: Relay access denied" };
+      const { posted } = await run([["m1", "m2"], []], [], [relayDenied], { journal: restart(), attempt: 1 });
+      // m2 goes to the same address, and nothing holds it.
+      expect(posted).toEqual([
+        { id: "m1", body: { outcome: "failed", smtpCode: 451, response: expect.stringContaining("(SMTP code 554)"), attempt: 1 } },
+        sent("m2"),
+      ]);
+      const journal = restart();
+      expect([...journal.finished.keys()]).toEqual(["m2"]);
+      expect((await run([["m1"], []], [], [], { journal, attempt: 2 })).sends).toBe(1);
+    });
+
     it("writes the open report back also in the long pause after an unknown outcome", async () => {
       const journal = withBackup();
       let sleeps = 0;
@@ -974,6 +987,15 @@ describe("the daemon against the real routes", () => {
     expect(await stored(id)).toMatchObject({ status: "failed" });
     const events = await db.select().from(outreachEvents).where(eq(outreachEvents.messageId, id));
     expect(events).toMatchObject([{ type: "bounce_hard" }]);
+  });
+
+  // RK9-1439: one wrong setting of Postfix must not burn the addresses of the day.
+  it("suppresses nobody when Postfix refuses us and not the recipient", async () => {
+    const id = await queueMessage("works@p.example");
+    expect(await runDaemon({ ok: false, code: 554, response: "554 5.7.1 <works@p.example>: Relay access denied" })).toBe(3);
+    expect(await stored(id)).toMatchObject({ status: "failed", attempts: 3 });
+    expect(await db.select().from(outreachEvents).where(eq(outreachEvents.messageId, id))).toEqual([]);
+    expect(await db.select().from(outreachSuppressions).where(eq(outreachSuppressions.email, "works@p.example"))).toEqual([]);
   });
 
   it("stores a code outside 400-599 as a failure to retry, without a bounce", async () => {
