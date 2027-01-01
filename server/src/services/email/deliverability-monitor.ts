@@ -167,6 +167,7 @@ export function startDeliverabilityMonitor(
         subject: `[Hälytys] ${s.companyName}: bounce-aste ${(s.bounceRate * 100).toFixed(1)} %`,
         bodyMarkdown: body,
         templateKey: "system.deliverability_alert",
+        quota: "alert",
       });
       if (!result.ok) {
         logger.warn(

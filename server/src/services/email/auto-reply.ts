@@ -3,6 +3,7 @@
 // immediately. The reply uses the same routeKey as the inbound message
 // (so From: matches), and is sent in the orchestrator's outbound flow
 // (which means it goes through rate limiting + suppression + audit).
+// RK9-1410: it has its own daily quota, and one address gets one reply per day.
 
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -74,6 +75,7 @@ export async function maybeSendAutoReply(
     bodyMarkdown,
     inReplyToMessageId: args.inboundMessageId,
     templateKey: `${AUTO_REPLY_TEMPLATE_PREFIX}${tpl.key}`,
+    quota: "auto_reply",
   });
 
   if (!result.ok) {
