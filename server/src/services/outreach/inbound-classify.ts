@@ -338,7 +338,8 @@ export function bouncedRecipients(text: string, rfc822AttachmentText: string | n
   const header = (rfc822AttachmentText ?? "").split(/\r?\n\r?\n/, 1)[0].replace(/\r?\n[ \t]+/g, " ");
   const lines = [
     ...header.matchAll(/^To:(.*)$/gim),
-    ...text.matchAll(/^(?:Original|Final)-Recipient:[^;\r\n]*;(.*)$/gim),
+    // `^` matches after U+2028 too. Without the limit, a hostile text of these takes minutes (O(n^2)).
+    ...text.matchAll(/^(?:Original|Final)-Recipient:[^;\r\n\u2028\u2029]{0,40};(.*)$/gim),
   ].slice(0, MAX_BOUNCED_RECIPIENTS);
   const addresses = lines.flatMap(([, value]) => {
     if (value.length > MAX_ADDRESS_LINE_CHARS) return [];

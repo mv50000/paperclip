@@ -367,6 +367,28 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(again?.decision.detail).toMatchObject({ deliveryErrorCount: 3, deliveryAttemptCount: 10 });
   });
 
+  // RK9-1440: a fault of Postfix on a quiet day. The rate rule needs ten messages.
+  it("three messages in a row that the relay did not take pause the identity, and a delivery in between starts over", async () => {
+    companyId = await seedCompany();
+    const identity = "inarow@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const minutesAgo = (n: number) => new Date(Date.now() - n * 60 * 1000);
+    await seedTook4xx(seq.id, "row-a", 2, "queued", minutesAgo(30));
+    await seedTook4xx(seq.id, "row-ok", 1, "sent", minutesAgo(20));
+    await seedTook4xx(seq.id, "row-b", 2, "queued", minutesAgo(10));
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    await seedTook4xx(seq.id, "row-c", 1, "queued", minutesAgo(5));
+    const outcome = outcomeFor(await runOutreachAutoPauseCheck(db), identity);
+    expect(outcome).toMatchObject({
+      newlyPaused: true,
+      decision: { reason: "delivery_error_rate", detail: { deliveryErrorsInARow: 3, deliveryErrorCount: 5 } },
+    });
+    // The queue gives nothing out, so no message uses up its last try.
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+  });
+
   it("a waiting row rejected after the resume is not a fresh 4xx (RK9-1124)", async () => {
     companyId = await seedCompany();
     const identity = "rejected4xx@acme-oy.fi";

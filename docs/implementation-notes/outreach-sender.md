@@ -540,29 +540,24 @@ without the message. Before this an error that was not from the database had onl
 
 ## RK9-1440 addendum: a mail server with a fault, and whom a late bounce is about
 
-**A mail server that takes nothing** used to cost each mail of the queue its three tries.
-Now the daemon stops by itself:
+**A mail server that takes nothing** used to cost each mail of a small queue its three
+tries, because the auto-pause needs ten messages. Now three different cold messages in a
+row that our Postfix did not take pause the sender identity (`OUTREACH_DELIVERY_ERRORS_IN_A_ROW`,
+see [outreach-metrics.md](outreach-metrics.md)). The check runs once a minute, and the third
+try of a message comes at the earliest 35 minutes after its first, so no message is lost.
+The pause raises the normal alert, and a person ends it after the repair.
 
-| What happens | What the daemon does | Tries of the mail |
-|---|---|---|
-| The server does not answer: no connection, no greeting, or a greeting other than 220 (`noService`) | Stops at once, for 5 minutes | Not used. There is no report, because the server has not seen the mail |
-| 3 different mails in a row fail, and not because of the recipient (`MAX_SERVER_FAILURES`) | Pauses 30 minutes, then tries one mail. One more failure starts the next pause | Used: one mail can be the reason itself, for example its content, and it must leave the queue |
-| Nobody knows whether a mail left | Pauses 30 minutes, as before | The mail never goes out again |
-
-- A delivered mail starts the count again. A refused recipient changes nothing in it.
-- In a pause the daemon still reads the journal and repeats the open reports.
-- Nobody gets a message when Postfix is down. `outreach_queue_oldest_age_seconds` and the
-  digest show that the queue waits.
-- An answer that was not sent for this reason loses its right to get its quota back, as
-  after a clearance that failed.
-- With a fault that lasts, one mail per 30 minutes still uses up a try. The auto-pause
-  (`delivery_error_rate`) or a person must stop the sender.
+- The daemon does not pause by itself. An earlier version of this change did, and it tried
+  so few messages that the auto-pause came hours later and messages were lost meanwhile.
+- Not covered: a fault that hits only one or two waiting messages, and our answers to
+  prospects, which the auto-pause does not count. These end `failed` after three tries. A
+  failed answer gets a comment on its issue.
 
 **Journal**
 
 - **A new process keeps the pause after an unknown outcome.** It reads the time from the
   journal (`unconfirmedAt`). A mail that was in the handover when the process died counts
-  too. The other two pauses are not kept: no mail is lost when they start again.
+  too.
 - **A handover that did not take place is taken back at once.** When the write of the line
   fails, the daemon writes the correction immediately, and again at the next check when
   the disk did not take it. Only a process that dies when both writes have failed leaves
@@ -574,7 +569,7 @@ permanent list. `dsnAddress` in `bounced-address.ts` now decides:
 
 1. The address that the hash of the approval proves: the present one, or one that the DSN
    names (`To` of the returned mail, `Original-Recipient`, `Final-Recipient`).
-2. Without a proof (for example no hash): the present one, when the DSN names it.
+2. For a message without a hash (from before RK9-475): the present one, when the DSN names it.
 3. Otherwise nobody. The bounce is stored and counts for the auto-pause, but it changes no
    address and no status. The log has `a bounce of a message whose recipient may have changed`.
 

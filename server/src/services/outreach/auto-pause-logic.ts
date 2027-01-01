@@ -3,10 +3,11 @@
 // pause row) lives in `auto-pause.ts`; this module only decides, given
 // already-counted numbers, whether a sender identity should be paused.
 //
-// The three rules from the issue text, in the order they're checked:
+// The three rules from the issue text and one later one, in the order they're checked:
 //   1. >=1 spam complaint (rolling 7d)              -> pause, reason "spam_complaint"
 //   2. >=2 hard bounces AND hard bounce rate >2% (rolling 7d) -> pause, reason "hard_bounce_rate"
 //   3. SMTP 4xx delivery-error rate >20% (last 24h)  -> pause, reason "delivery_error_rate"
+//   4. >=3 messages with a 4xx since the last delivered one (last 24h) -> pause, same reason (RK9-1440)
 // A single spam complaint is checked first and unconditionally — one
 // complaint is a compliance signal regardless of volume, unlike the two
 // rate-based rules which need a minimum sample so a single early bounce out
@@ -31,6 +32,13 @@ export const OUTREACH_HARD_BOUNCE_RATE_THRESHOLD = 0.02;
 export const OUTREACH_HARD_BOUNCE_MIN_COUNT = 2;
 /** >20% SMTP 4xx rate over the delivery-error window pauses the identity. */
 export const OUTREACH_DELIVERY_ERROR_RATE_THRESHOLD = 0.2;
+/**
+ * RK9-1440: so many different messages in a row that the relay did not take pause the
+ * identity without a minimum sample. The relay is our own Postfix, so this is a fault
+ * of it or of its settings, and each message has only `MAX_SEND_ATTEMPTS` tries. The
+ * third try comes at the earliest 35 minutes after the first, so none is used up yet.
+ */
+export const OUTREACH_DELIVERY_ERRORS_IN_A_ROW = 3;
 /** Rolling window for the hard-bounce and spam-complaint rules. */
 export const OUTREACH_AUTO_PAUSE_ROLLING_DAYS = 7;
 /** Window for the 4xx delivery-error rule — shorter than the other two so a burst of transient rejects doesn't wait a week to matter (and doesn't get diluted by a week of otherwise-clean sends). */
@@ -54,6 +62,8 @@ export interface OutreachAutoPauseWindowCounts {
   deliveryErrorCount: number;
   /** sentCount + deliveryErrorCount within the delivery-error window — the denominator for the 4xx rate (see auto-pause.ts for why this is an approximation). */
   deliveryAttemptCount: number;
+  /** The part of `deliveryErrorCount` whose last attempt came after the last delivered message. */
+  deliveryErrorsInARow: number;
 }
 
 export interface OutreachAutoPauseDecision {
@@ -107,6 +117,19 @@ export function evaluateAutoPause(counts: OutreachAutoPauseWindowCounts): Outrea
         },
       };
     }
+  }
+
+  if (counts.deliveryErrorsInARow >= OUTREACH_DELIVERY_ERRORS_IN_A_ROW) {
+    return {
+      shouldPause: true,
+      reason: "delivery_error_rate",
+      detail: {
+        deliveryErrorsInARow: counts.deliveryErrorsInARow,
+        deliveryErrorCount: counts.deliveryErrorCount,
+        deliveryAttemptCount: counts.deliveryAttemptCount,
+        windowHours: OUTREACH_DELIVERY_ERROR_WINDOW_HOURS,
+      },
+    };
   }
 
   return NO_PAUSE;

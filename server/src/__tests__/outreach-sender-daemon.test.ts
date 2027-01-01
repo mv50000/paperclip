@@ -36,9 +36,6 @@ import { outreachSenderRoutes } from "../routes/outreach-sender.js";
 import {
   MAX_REFUSED_REPORTS,
   MAX_REPORT_RESPONSE_CHARS,
-  MAX_SERVER_FAILURES,
-  NO_SERVICE_PAUSE_MS,
-  SERVER_FAILURE_PAUSE_MS,
   UNCONFIRMED_PAUSE_MS,
   UNEXPECTED_SMTP_CODE,
   runOutreachSender,
@@ -460,57 +457,6 @@ describe("runOutreachSender", () => {
     } finally {
       clock.mockRestore();
     }
-  });
-
-  // RK9-1440
-  describe("a mail server that takes nothing", () => {
-    const DENIED: SmtpResult = { ok: false, code: 554, response: "554 5.7.1 <matti@y.fi>: Relay access denied" };
-    const NO_SERVICE: SmtpResult = { ok: false, code: 421, response: "connect ECONNREFUSED", localError: "connect ECONNREFUSED", noService: true };
-    let now = 0;
-    beforeEach(() => {
-      now = 0;
-      vi.spyOn(Date, "now").mockImplementation(() => now);
-    });
-    afterEach(() => {
-      vi.mocked(Date.now).mockRestore();
-    });
-    /** Runs with a clock that moves `tickMs` at each sleep. Gives also the time of each poll. */
-    async function timed(polls: string[][], smtp: SmtpResult[], tickMs: number) {
-      const pollTimes: number[] = [];
-      const onSleep = () => void (now += tickMs);
-      const result = await run(polls, [], smtp, { onPoll: () => pollTimes.push(now), onSleep });
-      return { ...result, pollTimes, sent: result.steps.filter((step) => step.startsWith("send")) };
-    }
-
-    it("stops after some different mails, tries one after the pause and stops again", async () => {
-      const ids = ["m1", "m2", "m3", "m4", "m5"];
-      const { sent: sends, posted, pollTimes } = await timed([ids, ids.slice(3), ids.slice(4), []], Array(4).fill(DENIED), SERVER_FAILURE_PAUSE_MS / 3);
-      expect(MAX_SERVER_FAILURES).toBe(3);
-      // m4 is the try after the pause. Then the server works, and m5 leaves.
-      expect(sends).toEqual(["send m1", "send m2", "send m3", "send m4", "send m5"]);
-      expect(posted).toHaveLength(5);
-      expect(pollTimes[1] - pollTimes[0]).toBeGreaterThanOrEqual(SERVER_FAILURE_PAUSE_MS);
-      expect(pollTimes[2] - pollTimes[1]).toBeGreaterThanOrEqual(SERVER_FAILURE_PAUSE_MS);
-    });
-
-    it.each<[string, string[][], SmtpResult[]]>([
-      ["one mail fails each time", [["m1"], ["m1"], ["m1"], ["m1"], []], Array(4).fill(DENIED)],
-      ["a mail leaves in between", [["m1", "m2", "m3", "m4", "m5"], []], [DENIED, DENIED, OK, DENIED, DENIED]],
-      ["the recipients are refused", [["m1", "m2", "m3", "m4"], []], Array(4).fill(failed(550, "550 5.1.1 unknown"))],
-    ])("does not pause when %s", async (_name, polls, smtp) => {
-      const envelopeTo = (id: string) => `${id}@y.fi`;
-      const mails = polls.flat().length;
-      expect((await run(polls, [], smtp, { envelopeTo })).sends).toBe(mails);
-      expect(vi.mocked(console.error).mock.calls.flat().join("\n")).not.toContain("pausing");
-    });
-
-    it("uses up no try while the server does not answer, and continues soon after it does", async () => {
-      const { posted, pollTimes, sent: sends } = await timed([["m1", "m2"], ["m1"], []], [NO_SERVICE], NO_SERVICE_PAUSE_MS / 2);
-      expect(sends).toEqual(["send m1", "send m1"]);
-      expect(posted).toEqual([sent("m1")]);
-      expect(pollTimes[1] - pollTimes[0]).toBe(NO_SERVICE_PAUSE_MS);
-      expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("the mail server does not answer (421 connect ECONNREFUSED)");
-    });
   });
 
   it("logs no address and no text of the mail server", async () => {
@@ -1129,15 +1075,6 @@ describe("the daemon against the real routes", () => {
     expect(await stored(id)).toMatchObject({ status: "failed", attempts: 3 });
     expect(await db.select().from(outreachEvents).where(eq(outreachEvents.messageId, id))).toEqual([]);
     expect(await db.select().from(outreachSuppressions).where(eq(outreachSuppressions.email, "works@p.example"))).toEqual([]);
-  });
-
-  // RK9-1440
-  it("keeps a mail in the queue with all its tries while Postfix is down", async () => {
-    const id = await queueMessage();
-    expect(await runDaemon({ ok: false, code: 421, response: "connect ECONNREFUSED", noService: true })).toBe(1);
-    expect(await stored(id)).toMatchObject({ status: "queued", attempts: 0, lastError: null });
-    // Otherwise the next test would send it.
-    await db.delete(outreachMessages).where(eq(outreachMessages.id, id));
   });
 
   it("stores a code outside 400-599 as a failure to retry, without a bounce", async () => {

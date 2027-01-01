@@ -190,54 +190,8 @@ describe("sendMail (raw SMTP dialog)", () => {
       data: "Subject: hi\r\n\r\nHello.",
       timeoutMs: 1000,
     });
-    expect(result).toMatchObject({ ok: false, code: 421, noService: true });
-  });
-
-  // RK9-1440
-  describe("tells a server that gives no service from one that refuses something", () => {
-    /** `answers`: what the server says at the start and then to each command. Null closes the connection. */
-    async function dial(answers: Array<string | null>) {
-      server = createServer((socket: Socket) => {
-        socket.on("error", () => {});
-        const answer = () => {
-          const text = answers.shift();
-          if (text) socket.write(`${text}\r\n`);
-          else if (text === null) socket.destroy();
-        };
-        answer();
-        socket.on("data", answer);
-      });
-      await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
-      return sendMail({
-        host: "127.0.0.1",
-        port: (server.address() as AddressInfo).port,
-        envelopeFrom: "outreach@example.fi",
-        envelopeTo: "prospect@example.fi",
-        data: "Subject: hi\r\n\r\nHello.",
-        timeoutMs: 300,
-      });
-    }
-
-    it.each<[string, Array<string | null>]>([
-      ["it refuses us at once", ["554 5.3.2 no service"]],
-      ["it is busy", ["421 4.3.2 too many connections"]],
-      ["it says nothing", []],
-      ["it closes the connection", [null]],
-    ])("no service: %s", async (_name, answers) => {
-      expect(await dial(answers)).toMatchObject({ ok: false, noService: true });
-    });
-
-    // The mail or its sender can be the reason for these, so they must use up its tries.
-    it.each<[string, Array<string | null>]>([
-      ["EHLO is refused", ["220 hi", "550 5.7.1 bad name"]],
-      ["the sender is refused", ["220 hi", "250 hi", "553 5.1.8 bad sender"]],
-      ["the connection closes after the sender", ["220 hi", "250 hi", null]],
-      ["the recipient is refused", ["220 hi", "250 hi", "250 ok", "550 5.1.1 unknown"]],
-    ])("a failure of this mail: %s", async (_name, answers) => {
-      const result = await dial(answers);
-      expect(result.ok).toBe(false);
-      expect(result.noService).toBeUndefined();
-    });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe(421);
   });
 
   // RK9-1434: the server may have the mail, so a 421 (a retry) would send it twice.

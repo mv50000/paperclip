@@ -457,6 +457,8 @@ describe("bouncedRecipients", () => {
     const text = `Final-Recipient: rfc822;${" ".repeat(200_000)}\r\n`.repeat(3) + "Final-Recipient: rfc822; a@b.fi\r\n".repeat(20_000);
     const start = performance.now();
     expect(bouncedRecipients(text, `To: ${"<".repeat(200_000)}`)).toEqual(["a@b.fi"]);
+    // Each of these starts a line for `^`, but not for a class that stops only at CR and LF.
+    expect(bouncedRecipients("Final-Recipient:\u2028".repeat(200_000), null)).toEqual([]);
     expect(performance.now() - start).toBeLessThan(1000);
   });
 });

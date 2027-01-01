@@ -13,7 +13,7 @@
 // suppress via `applyEventToProspect`) — a future inbound ticket can record
 // `complaint` events itself once it adds the body heuristic; this job needs
 // no change when it does.
-import { and, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, max, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachEvents, outreachMessages, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -102,6 +102,16 @@ async function countSent(db: Db, senderIdentity: string, since: Date): Promise<n
       ),
     );
   return Number(rows[0]?.count ?? 0);
+}
+
+/** RK9-1440: when the relay last took a message of this identity. */
+async function lastSentAt(db: Db, senderIdentity: string): Promise<Date | null> {
+  const [row] = await db
+    .select({ at: max(outreachMessages.sentAt) })
+    .from(outreachMessages)
+    .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
+    .where(and(eq(outreachSequences.senderIdentity, senderIdentity), eq(outreachMessages.status, "sent")));
+  return row?.at ?? null;
 }
 
 /**
@@ -220,12 +230,15 @@ async function windowCounts(
     lastResumedAutoPauseStartedAt(db, senderIdentity, "delivery_error_rate"),
   ]);
 
-  const [sentCount, hardBounces, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
+  const lastSent = await lastSentAt(db, senderIdentity);
+  const inARowSince = lastSent && lastSent > deliverySince ? lastSent : deliverySince;
+  const [sentCount, hardBounces, complaintCount, deliverySentCount, deliveryErrorCount, deliveryErrorsInARow] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),
     tallyHardBounces(db, senderIdentity, rollingSince, bouncesAcknowledgedAt),
     countComplaints(db, senderIdentity, rollingSince, complaintsAcknowledgedAt),
     countSent(db, senderIdentity, deliverySince),
     countDeliveryErrors(db, senderIdentity, deliverySince, deliveryErrorsAcknowledgedAt),
+    countDeliveryErrors(db, senderIdentity, inARowSince, deliveryErrorsAcknowledgedAt),
   ]);
 
   return {
@@ -235,6 +248,7 @@ async function windowCounts(
       complaintCount,
       deliveryErrorCount,
       deliveryAttemptCount: deliverySentCount + deliveryErrorCount,
+      deliveryErrorsInARow,
     },
     hardBounces,
   };

@@ -367,6 +367,7 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     it.each<[string, Parameters<typeof dsn>[2]]>([
       ["names nobody", {}],
       ["names somebody that we did not write to", { to: "uhri@toinen.example", finalRecipient: "uhri@toinen.example" }],
+      ["names the new one, which a stranger can do", { to: "uusi@putki.example", finalRecipient: "uusi@putki.example" }],
     ])("nobody's after an edit, when the DSN %s, but the bounce still counts", async (_name, names) => {
       const { prospectId, rfc822Id } = await sendTo("Putki Oy", "vanha@putki.example");
       await edit(prospectId, "uusi@putki.example");

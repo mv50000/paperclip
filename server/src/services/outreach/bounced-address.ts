@@ -57,12 +57,15 @@ export async function bouncedAddress(
  * so they only help to find the address that the approval proves. A DSN can name
  * another one: info@ forwards to a person, and the person's server refuses.
  *
- * Without a proof the present address counts only when the DSN names it.
+ * A message from before RK9-475 has no hash. Then the present address counts, but only
+ * when the DSN names it. A hash that does not match is not the same: it says that the
+ * mail went to another address, and a forged DSN can name the new one.
  */
 export async function dsnAddress(db: Db, message: OutreachMessage, named: string[]): Promise<string | null> {
   const present = await presentAddress(db, message);
   const proven = [present, ...named].find((address) => address && approvalFor(message, address).proven);
   if (proven) return proven;
-  const isNamed = present && named.some((address) => normalizeEmail(address) === normalizeEmail(present));
+  if (!present || message.approvedContentHash) return null;
+  const isNamed = named.some((address) => normalizeEmail(address) === normalizeEmail(present));
   return isNamed ? present : null;
 }
