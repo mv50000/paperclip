@@ -331,8 +331,10 @@ embedded PG). RK9-1434 below closes the limits that this step left open.
 ## RK9-1434 addendum: repeated, late and lost reports
 
 The rule stays the same: when nobody knows whether a mail left, it is not sent
-again. The server and the daemon are installed separately, so each works with an
-older version of the other.
+again. The server and the daemon are installed separately, so each understands the
+reports and the queue of an older version of the other. This is no promise about a
+rollback: an older daemon does not read the journal, so put it back only with the
+steps in "Roll back the daemon" below.
 
 **Report fields.** All of them are optional.
 
@@ -406,12 +408,65 @@ Coverage: `outreach-send-report-db.test.ts`, `outreach-reply-send.test.ts`,
 **Install the daemon** on rk9-prod after the server. The unit needs
 `StateDirectory=outreach-sender`, because `ProtectSystem=strict` blocks every
 other path. A new process does not know the open reports of a process without a
-journal, so check them before the first restart:
+journal. Stop the old process first, and check after that: a report that fails
+between a check and the stop would be missed. While the daemon is stopped, nothing
+leaves the queue. After the start, a mail that is still `queued` goes out as soon
+as its lease ends (at most 25 minutes after it was fetched).
 
-1. `sudo journalctl -u outreach-sender.service --since "-1 day" | grep -E "report for|on hold|undelivered reports"`
-2. For each id, look for a line `sent <id>` in the log and for the state `queued`
-   in the database. When both are true, the mail has left: set the state to
-   `sent` before the restart.
-3. Build and install as in `~/.claude/hosts/rk9-prod/outreach-sender/README.md`.
-4. The log must not have the line `no STATE_DIRECTORY`, and
+1. Build the bundle and copy it to rk9-prod, as in
+   `~/.claude/hosts/rk9-prod/outreach-sender/README.md`. Do not run `install.sh` yet.
+2. `sudo systemctl stop outreach-sender.service`. Wait until it returns: the daemon
+   finishes its mail and tries the open reports once more.
+3. List the ids that the daemon has fetched and that are still open, from the database:
+
+   ```sql
+   select id from outreach_messages where status = 'queued' and next_retry_at is not null
+   union all
+   select id from rk9_email_messages
+   where direction = 'outbound' and route_key = 'outreach' and status = 'queued' and headers ? 'x-retry-at';
+   ```
+
+4. Look for each id in the log:
+   `sudo journalctl -u outreach-sender.service --since "-2 days" | grep -F <id>`.
+   - `sent <id>`: the mail has left. Report `{"outcome":"sent","sentAt":"<time of the line>"}`.
+   - `send failed <id> (421)` with `smtp response timeout` or `closed before a full
+     response`: the mail may have left. Report
+     `{"outcome":"sent","confirmed":false,"sentAt":"<time of the line>"}`.
+   - No line: systemd can have killed the process during the mail. Look for the
+     Message-ID in the Postfix log, and report the mail as `sent` if it is there.
+5. Send these reports by hand, see below.
+6. Run `sudo ./install.sh`. It starts the service.
+7. The log must not have the line `no STATE_DIRECTORY`, and
    `/var/lib/outreach-sender/send-journal.jsonl` must exist.
+
+**Roll back the daemon.** The old bundle does not read the journal. A mail that
+Postfix took and whose report did not arrive is still `queued`, so the old bundle
+sends it again after the lease.
+
+1. `sudo systemctl stop outreach-sender.service`.
+2. List the ids that are not settled, each with the report that the server lacks:
+
+   ```sh
+   sudo cat /var/lib/outreach-sender/send-journal.jsonl | jq -cR 'fromjson? // empty' | jq -rs '
+     group_by(.id)[] | last | select(.event != "settled")
+     | (if .event == "handover" then {outcome: "sent", confirmed: false, sentAt: .at}
+        elif .report.outcome == "failed" then .report + {response: "(lost)"}
+        else .report end) as $report
+     | "\(.id) \($report | tojson)"'
+   ```
+
+   No output means that every id is settled.
+3. Send each report by hand, see below.
+4. Install the old bundle. Keep the journal file: the next new bundle needs it.
+
+**Send a report by hand.** The server then does all that belongs to it: the state, the
+suppression, the comment and the issue. Do not edit the rows with SQL. On rk9-prod:
+
+```sh
+sudo bash -c '. /etc/outreach-sender.env
+  curl -sS -w " %{http_code}\n" -H @<(echo "Authorization: Bearer $OUTREACH_SENDER_API_KEY") \
+    -H "content-type: application/json" -d "$2" "$PAPERCLIP_API_URL/api/outreach/messages/$1/report"' _ '<id>' '<report>'
+```
+
+200 means stored. 404 and 409 mean that the message no longer waits for this report.
+After any other answer, do not start a daemon before the report is stored.
