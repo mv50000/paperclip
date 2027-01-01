@@ -185,6 +185,11 @@ describe("sendMail (raw SMTP dialog)", () => {
       expect(await send(atEnd)).toMatchObject({ result: { ok: false, unconfirmed: true }, handovers: 1 });
     });
 
+    it("the first reply counts when the server takes the mail and then shuts down", async () => {
+      const { result } = await send((s) => s.end("250 2.0.0 queued\r\n421 4.3.2 shutting down\r\n"));
+      expect(result).toMatchObject({ ok: true, code: 250, response: "250 2.0.0 queued" });
+    });
+
     it("a refusal of the mail is no unconfirmed outcome", async () => {
       const { result } = await send((s) => s.write("451 4.3.0 try later\r\n"));
       expect(result).toMatchObject({ ok: false, code: 451 });

@@ -66,12 +66,12 @@ function readResponse(socket: Socket, timeoutMs: number): Promise<SmtpResponse> 
     function onData(chunk: Buffer) {
       buffer += chunk.toString("utf8");
       const lines = buffer.split("\r\n").filter((l) => l.length > 0);
-      const last = lines[lines.length - 1];
       // A final line has a space (not '-') as the 4th character: "250 OK" vs "250-PIPELINING".
-      if (last && /^\d{3} /.test(last)) {
+      // The first one, not the last: a "421 shutting down" right after "250 queued" does not take the mail back.
+      const end = lines.findIndex((line) => /^\d{3} /.test(line));
+      if (end !== -1) {
         cleanup();
-        const code = Number(last.slice(0, 3));
-        resolve({ code, text: lines.join("\n") });
+        resolve({ code: Number(lines[end].slice(0, 3)), text: lines.slice(0, end + 1).join("\n") });
       }
     }
     function onError(err: Error) {
