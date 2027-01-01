@@ -323,21 +323,93 @@ script only reads the environment.
   daemon tries the open reports before each poll and continues by itself.
 - **An item is not sent after its lease.** The server can hand it out again then.
 - **The final SMTP reply has 60 seconds**, not 15. Postfix may have accepted the
-  mail while it still signs it, and a timeout is reported as a retry.
+  mail while it still signs it.
+
+Coverage: `outreach-sender-daemon.test.ts` (stubbed API, and the real routes on
+embedded PG). RK9-1434 below closes the limits that this step left open.
+
+## RK9-1434 addendum: repeated, late and lost reports
+
+The rule stays the same: when nobody knows whether a mail left, it is not sent
+again. The server and the daemon are installed separately, so each works with an
+older version of the other.
+
+**Report fields.** All of them are optional.
+
+| Field | Meaning | An older server |
+|---|---|---|
+| `attempt` (failure) | The number that the queue item had, `attempts + 1` | ignores it and counts each report |
+| `sentAt` (sent) | When Postfix answered, by the daemon's clock | stores it, but sets `updated_at` to the same time |
+| `confirmed: false` (sent) | The whole mail was handed over, and no usable final reply came | stores `sent`, so it never repeats the mail |
+
+"Unknown" is a kind of `sent` and not an outcome of its own for the last reason:
+an older server refuses an outcome that it does not know, and then hands the
+mail out again.
+
+**What the server does with a report**
+
+- **One transaction.** A report changes everything or nothing
+  (`inReportTransaction`). For a hard failure this is the state, the
+  `bounce_hard` event and the suppression. For an answer it is the state, the
+  audit row, the issue comment and the returned quota. After an error the
+  message is still `queued`, and the daemon's next try does all of it. Code in
+  that transaction must not catch a database error, because Postgres has already
+  aborted the transaction.
+- **A repeated 4xx counts once.** A failure whose `attempt` is not above the
+  stored `attempts` is answered with 200 and changes nothing. A 5xx is never
+  skipped.
+- **`unknown` is a state.** `confirmed: false` moves a cold message or an answer to
+  `unknown`. It uses the daily cap, keeps its quota and never returns to the
+  queue. An answer gets a comment on its issue, and the issue stays on the
+  digest. Everything else gets an issue (`origin_kind =
+  outreach_send_unconfirmed`), one open issue per company, and the digest names it.
+- **A late `sent` wins over the queue.** When the lease ends without a report and
+  the prospect is no longer contactable, the queue marks the message `rejected`
+  (an answer `failed`). A later report that the mail left still changes the
+  state to `sent`. This needs proof that the daemon had the mail: `message_id`
+  for a cold message, `x-unreported` for an answer. A rejection by a person stays.
+- **`sent_at` is the time of the delivery**, and `updated_at` the time of the
+  change, because the cutover export selects by `updated_at`. `sent_at` is kept
+  between the queue time and now, in case the daemon's clock is wrong.
+
+**What the daemon does**
+
+- **Journal.** `send-journal.ts` writes the message id to
+  `$STATE_DIRECTORY/send-journal.jsonl` before the mail is handed over, and the
+  outcome after it. A new process reads the file, reports what is open and never
+  sends a mail that is in it. An id without an outcome means a crash during the
+  handover, so it is reported with `confirmed: false`. Settled ids stay for 90
+  days: a restored database can put an old mail back in the queue.
+- **No journal, no mail.** When the line cannot be written, the mail is not handed
+  over. When the directory cannot be used, the process does not start. Without
+  `STATE_DIRECTORY` the daemon runs as before RK9-1434 and logs a warning.
+- **A pause after an unknown outcome**, 30 minutes. A Postfix that hangs does the
+  same to every mail, and none of them is sent again.
+- **No personal data in the log.** A line has the message id, the recipient's
+  domain and the SMTP codes. The server stores the full reply in `last_error`.
 
 Known limits:
 
-- The memory ends with the process. On SIGTERM the daemon interrupts its pause,
-  logs `stopping with undelivered reports` with the ids and tries those reports
-  once more. After a crash or a SIGKILL each open report can cause one repeat.
 - A single message whose report always gets a 5xx blocks the whole queue. This is
   on purpose: the queue waits for a person, and nobody gets the same mail twice.
-- If the connection breaks after the whole message was sent and before the final
-  reply, nobody knows whether Postfix has the mail. The daemon reports a retry,
-  so the mail can go out twice.
-- The server cannot recognise a repeated report. A temporary failure whose
-  answers were lost is counted once per report, so the message can reach
-  `MAX_SEND_ATTEMPTS` after one real try and is then never sent.
+- A daemon from before RK9-1434 still counts one failure many times and reports a
+  lost final reply as a retry. Install the server first and the daemon right after.
+- A late hard failure for a message that the queue has already rejected gets a 409,
+  and no event is stored.
 
-Coverage: `outreach-sender-daemon.test.ts` (stubbed API, and the real routes on
-embedded PG). The daemon on rk9-prod must be rebuilt and installed separately.
+Coverage: `outreach-send-report-db.test.ts`, `outreach-reply-send.test.ts`,
+`outreach-sender-daemon.test.ts` and `outreach-smtp-client.test.ts`.
+`outreach-window-report-script.test.ts` runs the cutover script's own test in CI.
+
+**Install the daemon** on rk9-prod after the server. The unit needs
+`StateDirectory=outreach-sender`, because `ProtectSystem=strict` blocks every
+other path. A new process does not know the open reports of a process without a
+journal, so check them before the first restart:
+
+1. `sudo journalctl -u outreach-sender.service --since "-1 day" | grep -E "report for|on hold|undelivered reports"`
+2. For each id, look for a line `sent <id>` in the log and for the state `queued`
+   in the database. When both are true, the mail has left: set the state to
+   `sent` before the restart.
+3. Build and install as in `~/.claude/hosts/rk9-prod/outreach-sender/README.md`.
+4. The log must not have the line `no STATE_DIRECTORY`, and
+   `/var/lib/outreach-sender/send-journal.jsonl` must exist.

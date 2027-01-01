@@ -492,6 +492,7 @@ RK9-1023: `openRepliesTotal` counts and `openReplies` lists (oldest 5) the open 
 `text` shows them on its second line (see outreach-inbound.md).
 RK9-272: `openOptOutReviews` lists the open issues of opt-out requests that a human must apply. `text` shows them before
 the open replies, and the line stays until the issues are closed.
+RK9-1434: `text` also names the open issues about mails that may or may not have left (see outreach-sender.md).
 RK9-842: optional `?date=YYYY-MM-DD` (Europe/Helsinki) returns the sent/bounce/reply/unsubscribe
 counts, `replyUnmatchedToday` and the ramp cap for that day, and `text` starts with
 `Outreach-digest <date>:`. Pauses, DNSBL, open replies and the other totals are always

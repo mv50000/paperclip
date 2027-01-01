@@ -1,0 +1,155 @@
+// RK9-1434: what the `outreach-sender` daemon must still know after a crash.
+// One JSON object per line. It holds message ids, times and SMTP codes, never an
+// address or a mail. Bundled into the daemon like sender-daemon.ts: node:fs only.
+//
+// A line is on the disk BEFORE the mail is handed over, so every mail that the
+// server may have is in the file. A `handover` without an outcome means that the
+// process died in between: nobody knows whether that mail left.
+
+import fs from "node:fs";
+import path from "node:path";
+import type { SendReport } from "./sender-daemon.js";
+
+const FILE_NAME = "send-journal.jsonl";
+/** A restored server database can put an old mail back in the queue (doc/upgrade/cutover-runbook.md). */
+const KEEP_DAYS = 90;
+
+type JournalLine = { id: string; at: string } & (
+  | { event: "handover" }
+  /** `report.response` is left out: the text of a mail server can name the recipient. */
+  | { event: "outcome"; report: SendReport }
+  | { event: "settled" }
+);
+
+interface Entry {
+  report: SendReport;
+  at: string;
+  settled: boolean;
+}
+
+export interface SendJournal {
+  /** Mails from earlier processes that the mail server took or may have taken. */
+  handedOver: Map<string, SendReport>;
+  /** Reports from earlier processes that the API server has not taken. */
+  unreported: Map<string, SendReport>;
+  /** Throws when the line is not on the disk: then the mail must not be handed over. */
+  handover(id: string): void;
+  outcome(id: string, report: SendReport): void;
+  settled(id: string): void;
+  close(): void;
+}
+
+const LOST_RESPONSE = "(the response was lost when the sender restarted)";
+
+function applyLine(entries: Map<string, Entry>, line: JournalLine): void {
+  if (line.event === "handover") {
+    entries.set(line.id, {
+      report: { outcome: "sent", confirmed: false, sentAt: line.at },
+      at: line.at,
+      settled: false,
+    });
+  } else if (line.event === "outcome") {
+    const report = line.report.outcome === "failed" ? { ...line.report, response: LOST_RESPONSE } : line.report;
+    entries.set(line.id, { report, at: line.at, settled: false });
+  } else {
+    const entry = entries.get(line.id);
+    if (entry) entry.settled = true;
+  }
+}
+
+function isJournalLine(value: unknown): value is JournalLine {
+  const line = value as JournalLine | null;
+  if (typeof line?.id !== "string" || typeof line.at !== "string") return false;
+  if (line.event === "outcome") return line.report?.outcome === "sent" || line.report?.outcome === "failed";
+  return line.event === "handover" || line.event === "settled";
+}
+
+function read(file: string): Map<string, Entry> {
+  const entries = new Map<string, Entry>();
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      // A crash can cut a line. Then the step that the line was for did not start.
+    }
+    if (isJournalLine(value)) applyLine(entries, value);
+    else console.error(`outreach-sender: skipped an unreadable journal line (${line.length} characters)`);
+  }
+  return entries;
+}
+
+const toLine = (line: JournalLine) => `${JSON.stringify(line)}\n`;
+
+function withoutResponse(report: SendReport): SendReport {
+  return report.outcome === "failed" ? { ...report, response: "" } : report;
+}
+
+function syncDirectory(dir: string): void {
+  const fd = fs.openSync(dir, "r");
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Throws when the directory cannot be read or written: the daemon must not start without its memory. */
+export function openSendJournal(dir: string, now: Date = new Date()): SendJournal {
+  const file = path.join(dir, FILE_NAME);
+  const oldest = new Date(now.getTime() - KEEP_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const handedOver = new Map<string, SendReport>();
+  const unreported = new Map<string, SendReport>();
+  let kept = "";
+  for (const [id, { report, at, settled }] of read(file)) {
+    const isHandedOver = report.outcome === "sent";
+    if (settled && (!isHandedOver || at < oldest)) continue;
+    if (isHandedOver) handedOver.set(id, report);
+    if (!settled) unreported.set(id, report);
+    kept += toLine({ id, at, event: "outcome", report: withoutResponse(report) });
+    if (settled) kept += toLine({ id, at, event: "settled" });
+  }
+
+  // A new file instead of the old one: it drops what is too old and a line that a crash has cut.
+  const next = `${file}.new`;
+  const fd = fs.openSync(next, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, kept);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(next, file);
+  syncDirectory(dir);
+
+  const log = fs.openSync(file, "a", 0o600);
+  function append(line: JournalLine): void {
+    // The line break comes first too: a full disk can leave half a line behind, and this line must not join it.
+    fs.writeFileSync(log, `\n${toLine(line)}`);
+    fs.fsyncSync(log);
+  }
+  /** After the handover the process still has its memory, so a failed write is no reason to stop. */
+  function tryAppend(line: JournalLine): void {
+    try {
+      append(line);
+    } catch (err) {
+      console.error(`outreach-sender: could not write "${line.event}" of ${line.id} to the journal`, err);
+    }
+  }
+  const at = () => new Date().toISOString();
+  return {
+    handedOver,
+    unreported,
+    handover: (id) => append({ id, at: at(), event: "handover" }),
+    outcome: (id, report) => tryAppend({ id, at: at(), event: "outcome", report: withoutResponse(report) }),
+    settled: (id) => tryAppend({ id, at: at(), event: "settled" }),
+    close: () => fs.closeSync(log),
+  };
+}

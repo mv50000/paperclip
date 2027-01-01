@@ -4,11 +4,16 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import express from "express";
 import type { Server } from "node:http";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   companies,
   createDb,
+  issues,
   outreachEvents,
   outreachMessages,
   outreachProspects,
@@ -20,12 +25,14 @@ import { outreachSenderRoutes } from "../routes/outreach-sender.js";
 import {
   MAX_REFUSED_REPORTS,
   MAX_REPORT_RESPONSE_CHARS,
+  UNCONFIRMED_PAUSE_MS,
   UNEXPECTED_SMTP_CODE,
   runOutreachSender,
   toSendReport,
 } from "../services/outreach/sender-daemon.js";
 import { handoutLeaseMs } from "../services/outreach/scheduler-logic.js";
-import type { SmtpResult } from "../services/outreach/smtp-client.js";
+import { openSendJournal, type SendJournal } from "../services/outreach/send-journal.js";
+import type { SmtpResult, SmtpSendOptions } from "../services/outreach/smtp-client.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const OK: SmtpResult = { ok: true, code: 250, response: "250 OK" };
@@ -59,7 +66,27 @@ describe("toSendReport", () => {
       smtpCode: 550,
       response: "550 no such user",
     });
-    expect(toSendReport(OK)).toEqual({ outcome: "sent" });
+  });
+
+  it("tells when the mail left, and whether the mail server confirmed it", () => {
+    expect(toSendReport(OK)).toEqual({ outcome: "sent", sentAt: expect.any(String) });
+    const report = toSendReport({ ...failed(421, "smtp response timeout"), unconfirmed: true }, 2);
+    expect(report).toEqual({ outcome: "sent", confirmed: false, sentAt: expect.any(String) });
+    expect(reportOutreachSendResultSchema.parse(report)).toMatchObject({ outcome: "sent", confirmed: false });
+  });
+
+  // The schema of the server before RK9-1434. zod drops the fields that it does not know.
+  it("is valid for an older server, which then never sends an unconfirmed mail again", () => {
+    const older = z.discriminatedUnion("outcome", [
+      z.object({ outcome: z.literal("sent"), sentAt: z.coerce.date().optional() }),
+      z.object({
+        outcome: z.literal("failed"),
+        smtpCode: z.number().int().min(400).max(599),
+        response: z.string().trim().min(1).max(2000),
+      }),
+    ]);
+    expect(older.parse(toSendReport(failed(450, "450 busy"), 1))).toMatchObject({ outcome: "failed", smtpCode: 450 });
+    expect(older.parse(toSendReport({ ...failed(421, "timeout"), unconfirmed: true }))).toMatchObject({ outcome: "sent" });
   });
 });
 
@@ -68,17 +95,27 @@ describe("runOutreachSender", () => {
    * `polls`: the ids in each answer of the queue; the daemon stops after the last one, or after 12 poll intervals.
    * `reports`: the status of each report answer, "down" for a network error; 200 after the last one.
    */
-  async function run(polls: string[][], reports: Array<number | "down">, smtp: SmtpResult[] = []) {
+  async function run(
+    polls: string[][],
+    reports: Array<number | "down">,
+    smtp: SmtpResult[] = [],
+    { journal, attempt }: { journal?: SendJournal; attempt?: number } = {},
+  ) {
     const stop = new AbortController();
     const posted: Array<{ id: string; body: unknown }> = [];
     const sleeps: number[] = [];
-    const sendMail = vi.fn(async () => smtp.shift() ?? OK);
+    const sendMail = vi.fn(async (mail: SmtpSendOptions) => {
+      mail.beforeHandover?.();
+      return smtp.shift() ?? OK;
+    });
     const fetchStub = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const path = new URL(String(url)).pathname;
       if (path.endsWith("/send-queue")) {
         const ids = polls.shift() ?? [];
         if (polls.length === 0 && ids.length === 0) stop.abort();
-        return Response.json({ items: ids.map((id) => ({ id, envelopeFrom: "a@x.fi", envelopeTo: "b@y.fi", raw: id })) });
+        return Response.json({
+          items: ids.map((id) => ({ id, attempt, envelopeFrom: "a@x.fi", envelopeTo: "matti@y.fi", raw: id })),
+        });
       }
       posted.push({ id: path.split("/").at(-2)!, body: JSON.parse(String(init?.body)) });
       const answer = reports.shift() ?? 200;
@@ -93,6 +130,7 @@ describe("runOutreachSender", () => {
       pollMs: 7,
       batchSize: 5,
       signal: stop.signal,
+      journal,
       fetch: fetchStub as unknown as typeof fetch,
       sendMail,
       sleep: async (ms) => {
@@ -102,7 +140,9 @@ describe("runOutreachSender", () => {
     });
     return { posted, sleeps, sends: sendMail.mock.calls.length, pollsLeft: polls.length };
   }
-  const sent = (id: string) => ({ id, body: { outcome: "sent" } });
+  const sent = (id: string) => ({ id, body: { outcome: "sent", sentAt: expect.any(String) } });
+  const unconfirmed = (id: string) => ({ id, body: { outcome: "sent", confirmed: false, sentAt: expect.any(String) } });
+  const LOST_REPLY: SmtpResult = { ...failed(421, "smtp response timeout"), localError: "smtp response timeout", unconfirmed: true };
 
   it.each<[string, Array<number | "down">]>([
     ["a 5xx answer", [500, 503]],
@@ -118,7 +158,9 @@ describe("runOutreachSender", () => {
     const { posted, sends } = await run([["m1"], ["m1"], ["m1"], []], [500, 500, 500, 500, 500, 500, 500, 500]);
     expect(sends).toBe(1);
     expect(posted.length).toBeGreaterThan(8);
-    expect(new Set(posted.map((p) => JSON.stringify(p)))).toEqual(new Set([JSON.stringify(sent("m1"))]));
+    expect(posted).toEqual(posted.map(() => sent("m1")));
+    // Every try names the time of the delivery, not of the report.
+    expect(new Set(posted.map((p) => JSON.stringify(p))).size).toBe(1);
   });
 
   it("does not repeat a refused report at once, and does not send the mail again", async () => {
@@ -208,6 +250,113 @@ describe("runOutreachSender", () => {
     expect(log).toContain("stopped with undelivered reports, a restart can send these again: m1 (sent)");
   });
 
+  it("names the try of the queue in a failure", async () => {
+    const { posted } = await run([["m1"], []], [], [failed(450, "450 busy")], { attempt: 2 });
+    expect(posted).toEqual([{ id: "m1", body: { outcome: "failed", smtpCode: 450, response: "450 busy", attempt: 2 } }]);
+  });
+
+  it("never sends a mail again when the final reply was lost, and pauses before the next one", async () => {
+    const { posted, sends, sleeps } = await run([["m1", "m2"], ["m1"], []], [], [LOST_REPLY]);
+    expect(sends).toBe(1);
+    expect(posted).toEqual([unconfirmed("m1"), unconfirmed("m1")]);
+    expect(sleeps[0]).toBe(UNCONFIRMED_PAUSE_MS);
+  });
+
+  it("logs no address and no text of the mail server", async () => {
+    const refusal = failed(550, "550 5.1.1 <matti@y.fi>: user matti unknown");
+    await run([["m1", "m2", "m3"], []], [500, 400], [refusal, LOST_REPLY]);
+    await run([["m4"], []], [], []);
+    const log = (["log", "warn", "error"] as const).flatMap((m) => vi.mocked(console[m]).mock.calls.flat()).join("\n");
+    expect(log).toContain("send failed m1 to y.fi (550 5.1.1)");
+    expect(log).toContain("nobody knows whether m2 to y.fi left (421 smtp response timeout)");
+    expect(log).toContain("sent m4 to y.fi (250)");
+    expect(log).not.toMatch(/matti|@/);
+  });
+
+  describe("journal", () => {
+    let dir = "";
+    const file = () => path.join(dir, "send-journal.jsonl");
+    /** As after a crash: nothing but the file is left. */
+    const restart = () => openSendJournal(dir);
+
+    beforeEach(() => {
+      dir = mkdtempSync(path.join(tmpdir(), "outreach-journal-"));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("reports an accepted mail after a crash instead of sending it again", async () => {
+      // The reports never got through before the crash.
+      const first = await run([["m1"], []], Array(100).fill(500), [], { journal: restart() });
+      const { posted, sends } = await run([["m1"], []], [], [], { journal: restart() });
+      expect(sends).toBe(0);
+      expect(posted).toEqual([first.posted[0], first.posted[0]]);
+      // Settled, but still known: a restored database can hand the mail out again.
+      const later = await run([["m1"], []], [], [], { journal: restart() });
+      expect(later).toMatchObject({ sends: 0, posted: [first.posted[0]] });
+    });
+
+    it("treats a crash during the handover as a mail that may have left", async () => {
+      restart().handover("m1");
+      const { posted, sends } = await run([["m1"], []], [], [], { journal: restart() });
+      expect(sends).toBe(0);
+      expect(posted).toEqual([unconfirmed("m1"), unconfirmed("m1")]);
+    });
+
+    it("sends a mail again after a reported failure, and repeats an unreported one first", async () => {
+      await run([["m1"], []], [], [failed(450, "450 <matti@y.fi> busy")], { journal: restart(), attempt: 1 });
+      expect(readFileSync(file(), "utf8")).not.toContain("matti");
+      await run([["m1"], []], Array(100).fill(500), [failed(450, "450 busy")], { journal: restart(), attempt: 2 });
+      const { posted, sends } = await run([["m1"], []], [], [], { journal: restart(), attempt: 3 });
+      expect(posted).toEqual([
+        { id: "m1", body: { outcome: "failed", smtpCode: 450, response: expect.any(String), attempt: 2 } },
+        sent("m1"),
+      ]);
+      expect(reportOutreachSendResultSchema.safeParse(posted[0].body).success).toBe(true);
+      expect(sends).toBe(1);
+    });
+
+    it("sends nothing while the journal cannot be written", async () => {
+      const journal = restart();
+      journal.close();
+      const { posted, sleeps } = await run([["m1", "m2"], ["m1"], []], [], [], { journal });
+      expect(posted).toEqual([]);
+      expect(sleeps).toEqual([7, 7, 7]);
+      expect(restart().handedOver.size).toBe(0);
+    });
+
+    it("survives a line that a crash has cut, also when a new line follows it", () => {
+      const journal = restart();
+      journal.handover("m1");
+      appendFileSync(file(), '{"id":"m2","at":"2026');
+      journal.handover("m3");
+      expect([...restart().unreported.keys()]).toEqual(["m1", "m3"]);
+      // The start has rewritten the file without the broken line.
+      expect(readFileSync(file(), "utf8")).not.toContain("m2");
+    });
+
+    it("forgets a settled mail after 90 days, and never an unreported one", () => {
+      vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z") });
+      const journal = restart();
+      journal.handover("m1");
+      journal.outcome("m1", toSendReport(OK));
+      journal.settled("m1");
+      journal.handover("m2");
+      expect([...openSendJournal(dir, new Date("2027-03-31T00:00:00Z")).handedOver.keys()]).toEqual(["m1", "m2"]);
+      const later = openSendJournal(dir, new Date("2027-04-02T00:00:00Z"));
+      expect([...later.handedOver.keys()]).toEqual(["m2"]);
+      expect([...later.unreported.keys()]).toEqual(["m2"]);
+    });
+
+    it("does not start with a directory that it cannot use", () => {
+      expect(() => openSendJournal(path.join(dir, "missing"))).toThrow();
+      mkdirSync(file());
+      expect(() => restart()).toThrow();
+    });
+  });
+
   it("stops at once in the middle of a pause", async () => {
     const stop = new AbortController();
     setTimeout(() => stop.abort(), 50);
@@ -232,6 +381,8 @@ describe("the daemon against the real routes", () => {
   let apiUrl = "";
   /** Answers of a broken server, before the request reaches the route. */
   let brokenReports = 0;
+  /** Answers that the daemon does not get although the route has done its work. */
+  let lostAnswers = 0;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-outreach-sender-daemon-");
@@ -239,6 +390,10 @@ describe("the daemon against the real routes", () => {
     const app = express();
     app.use(express.json());
     app.post("/api/outreach/messages/:id/report", (_req, res, next) => {
+      if (lostAnswers > 0) {
+        lostAnswers -= 1;
+        res.json = () => res.status(502).end();
+      }
       if (brokenReports === 0) return next();
       brokenReports -= 1;
       res.status(500).end();
@@ -322,6 +477,26 @@ describe("the daemon against the real routes", () => {
     expect(await runDaemon(failed(354, "354 go ahead"))).toBe(3);
     expect(await stored(id)).toMatchObject({ status: "failed", attempts: 3 });
     expect(await db.select().from(outreachEvents).where(eq(outreachEvents.messageId, id))).toEqual([]);
+  });
+
+  it("counts one try when the server took the report but its answer was lost", async () => {
+    const id = await queueMessage();
+    lostAnswers = 3;
+    // Three tries in all: the lost answers must not use them up.
+    expect(await runDaemon(failed(450, "450 busy"))).toBe(3);
+    expect(lostAnswers).toBe(0);
+    expect(await stored(id)).toMatchObject({ status: "failed", attempts: 3 });
+  });
+
+  it("opens one issue for the mails whose outcome nobody knows", async () => {
+    const id = await queueMessage();
+    const lost: SmtpResult = { ...failed(421, "smtp response timeout"), unconfirmed: true };
+    expect(await runDaemon(lost)).toBe(1);
+    const message = await stored(id);
+    expect(message).toMatchObject({ status: "unknown", attempts: 0, sentAt: expect.any(Date) });
+    const opened = await db.select().from(issues).where(eq(issues.companyId, message.companyId));
+    expect(opened).toMatchObject([{ status: "todo", description: expect.stringContaining(message.messageId!) }]);
+    expect(opened[0].description).not.toContain("@p.example");
   });
 
   it("sends once when the reports fail for longer than the handout lease", async () => {

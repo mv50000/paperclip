@@ -105,6 +105,8 @@ describe("outreach message state machine", () => {
     expect(canTransitionMessage("queued", "sent")).toBe(true);
     expect(canTransitionMessage("queued", "failed")).toBe(true);
     expect(canTransitionMessage("failed", "queued")).toBe(true);
+    expect(canTransitionMessage("queued", "unknown")).toBe(true);
+    expect(canTransitionMessage("unknown", "queued")).toBe(false);
     expect(canTransitionMessage("draft", "sent")).toBe(false);
     expect(canTransitionMessage("sent", "draft")).toBe(false);
     expect(canTransitionMessage("rejected", "approved")).toBe(false);

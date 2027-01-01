@@ -128,6 +128,16 @@ OUT=$("$SUT" compare "$B" "$A" 2>&1); RC=$?
 [ "$RC" = 1 ] && has "KAKSOIS (revert)" "$OUT" "KAKSOIS: 1 lähetettyä viestiä" || bad "exit $RC: $OUT"
 sql "UPDATE outreach_messages SET status='sent' WHERE id='$(u 1)'"
 
+echo "== viesti, jonka lähtöä ei tiedetä (RK9-1434)"
+sql "UPDATE outreach_messages SET status='unknown' WHERE id='$(u 4)'"
+U="$TMP/unknown.json"; "$SUT" snapshot --out "$U" >/dev/null
+OUT=$("$SUT" compare "$B" "$U" 2>&1); RC=$?
+[ "$RC" = 0 ] && ok "queued -> unknown ei ole löydös" || bad "exit $RC: $OUT"
+sql "UPDATE outreach_messages SET status='queued' WHERE id='$(u 4)'"
+"$SUT" snapshot --out "$A" >/dev/null
+OUT=$("$SUT" compare "$U" "$A" 2>&1); RC=$?
+[ "$RC" = 1 ] && has "unknown palasi jonoon" "$OUT" "KAKSOIS: 1 lähetettyä viestiä" || bad "exit $RC: $OUT"
+
 echo "== kaksoiskappale-message_id"
 message 8 sent m1 2026-10-20T10:00:00Z
 "$SUT" snapshot --out "$A" >/dev/null

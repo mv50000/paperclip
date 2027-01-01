@@ -136,3 +136,7 @@ server/src/__tests__/skill-source-sync-gate-rk9.test.ts
 # RK9-705: dev:once ei vaadi cargoa, kun Runner on pois; työtilojen siivouksen oletukset pysyvät ennallaan.
 server/src/__tests__/dev-native-runner-status-rk9.test.ts
 server/src/__tests__/workspace-reaper-cooldown-config.test.ts
+# RK9-1434: toistettu, myöhästynyt ja kadonnut lähetysraportti; cutover-raportin oma testi oikealla skeemalla.
+server/src/__tests__/outreach-send-report-db.test.ts
+server/src/__tests__/outreach-reply-send.test.ts
+server/src/__tests__/outreach-window-report-script.test.ts

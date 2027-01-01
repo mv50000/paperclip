@@ -2,10 +2,12 @@
 // kept here so that it is testable. It runs on rk9-prod from one bundled file:
 // import nothing that needs a database, a config file or a native module.
 //
-// Main rule: a mail that the SMTP server has accepted never goes out again from
-// this process, whatever happens to its report.
+// Main rule: a mail that the SMTP server has accepted, or may have accepted, never
+// goes out again, whatever happens to its report. The journal (send-journal.ts)
+// keeps that true after a restart.
 
 import { setTimeout as delay } from "node:timers/promises";
+import type { SendJournal } from "./send-journal.js";
 import { handoutLeaseMs, jitterMs } from "./scheduler-logic.js";
 import { sendMail as smtpSendMail, type SmtpResult } from "./smtp-client.js";
 
@@ -14,9 +16,14 @@ interface SendQueueItem {
   envelopeFrom: string;
   envelopeTo: string;
   raw: string;
+  /** Missing from a server older than RK9-1434. */
+  attempt?: number;
 }
 
-export type SendReport = { outcome: "sent" } | { outcome: "failed"; smtpCode: number; response: string };
+/** What goes to the report route. An older server ignores `confirmed` and `attempt` and still never repeats a `sent` mail. */
+export type SendReport =
+  | { outcome: "sent"; sentAt: string; confirmed?: false }
+  | { outcome: "failed"; smtpCode: number; response: string; attempt?: number };
 
 // The limits of `reportOutreachSendResultSchema`. Not imported: the bundle stays free of zod.
 export const MAX_REPORT_RESPONSE_CHARS = 2000;
@@ -29,9 +36,17 @@ const REPORT_TIMEOUT_MS = 30_000;
 /** So many reports may stay refused before the daemon stops sending: one bad message must not block the queue. */
 export const MAX_REFUSED_REPORTS = 3;
 
+/**
+ * The pause after a mail whose outcome nobody knows. A mail server that hangs
+ * does the same to every mail, and none of them is ever sent again.
+ */
+export const UNCONFIRMED_PAUSE_MS = 30 * 60_000;
+
 /** What the report route accepts, for any outcome of the SMTP dialog. */
-export function toSendReport(result: SmtpResult): SendReport {
-  if (result.ok) return { outcome: "sent" };
+export function toSendReport(result: SmtpResult, attempt?: number): SendReport {
+  const sentAt = new Date().toISOString();
+  if (result.ok) return { outcome: "sent", sentAt };
+  if (result.unconfirmed) return { outcome: "sent", sentAt, confirmed: false };
   const codeAllowed = Number.isInteger(result.code) && result.code >= 400 && result.code <= 599;
   const text = codeAllowed ? result.response : `(SMTP code ${result.code}) ${result.response}`;
   const response = text
@@ -45,8 +60,23 @@ export function toSendReport(result: SmtpResult): SendReport {
     outcome: "failed",
     smtpCode: codeAllowed ? result.code : UNEXPECTED_SMTP_CODE,
     response: response || "(empty SMTP response)",
+    ...(attempt === undefined ? {} : { attempt }),
   };
 }
+
+/**
+ * One outcome for the log. The reply of a mail server can name the recipient,
+ * so only its codes go to the log. The server stores the whole text.
+ */
+function describeResult(result: SmtpResult): string {
+  const enhanced = /^\d{3}[ -]([245]\.\d{1,3}\.\d{1,3})(?=\s|$)/.exec(result.response)?.[1];
+  return [String(result.code), enhanced, result.localError].filter(Boolean).join(" ");
+}
+
+const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1);
+
+const describeReport = (report: SendReport) =>
+  report.outcome === "sent" && report.confirmed === false ? "sent, not confirmed" : report.outcome;
 
 export interface OutreachSenderOptions {
   apiUrl: string;
@@ -57,6 +87,8 @@ export interface OutreachSenderOptions {
   batchSize: number;
   /** Aborted = finish the current message, deliver the open reports and return. */
   signal: AbortSignal;
+  /** Without it, a crash between the SMTP reply and the report sends the mail again. */
+  journal?: SendJournal;
   fetch?: typeof fetch;
   sendMail?: typeof smtpSendMail;
   sleep?: (ms: number) => Promise<void>;
@@ -64,7 +96,7 @@ export interface OutreachSenderOptions {
 
 /** Polls the send queue until `signal` is aborted. */
 export async function runOutreachSender(opts: OutreachSenderOptions): Promise<void> {
-  const { apiUrl, apiKey, signal } = opts;
+  const { apiUrl, apiKey, signal, journal } = opts;
   const doFetch = opts.fetch ?? fetch;
   const sendMail = opts.sendMail ?? smtpSendMail;
   const sleep =
@@ -74,17 +106,24 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
         if (!signal.aborted) throw err;
       }));
 
-  /** Mails that the SMTP server accepted. Kept for the life of the process: some tens of ids a day. */
-  const accepted = new Set<string>();
+  /** Mails that the SMTP server accepted or may have accepted. Some tens of ids a day. */
+  const handedOver = new Map<string, SendReport>(journal?.handedOver);
   /** Outcomes that the server does not know yet. */
   const unreported = new Map<string, { report: SendReport; refused: boolean }>();
+  for (const [id, report] of journal?.unreported ?? []) {
+    console.warn(`outreach-sender: the last process did not report ${id} (${describeReport(report)}), reporting it now`);
+    unreported.set(id, { report, refused: false });
+  }
 
   async function fetchQueue(): Promise<SendQueueItem[]> {
     const res = await doFetch(`${apiUrl}/api/outreach/send-queue?limit=${opts.batchSize}`, {
       headers: { authorization: `Bearer ${apiKey}` },
       signal,
     });
-    if (!res.ok) throw new Error(`send-queue fetch failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`send-queue fetch failed: ${res.status}`);
+    }
     const body = (await res.json()) as { items?: SendQueueItem[] } | null;
     if (!Array.isArray(body?.items)) throw new Error("send-queue fetch failed: the answer has no items");
     return body.items;
@@ -99,11 +138,10 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
         body: JSON.stringify(report),
         signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
       });
-      if (res.ok) {
-        await res.body?.cancel().catch(() => {});
-        return "settled";
-      }
-      console.error(`outreach-sender: report for ${id} failed: ${res.status} ${await res.text().catch(() => "")}`);
+      await res.body?.cancel().catch(() => {});
+      if (res.ok) return "settled";
+      // Not the body: an error of the server can repeat the report, and with it the recipient.
+      console.error(`outreach-sender: report for ${id} failed: ${res.status}`);
       // The message is gone or no longer queued, for example because the answer to an earlier try was lost.
       if (res.status === 404 || res.status === 409) return "settled";
       return res.status >= 500 || res.status === 408 || res.status === 429 ? "unavailable" : "refused";
@@ -119,6 +157,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
       const result = await postReport(id, report);
       if (result === "settled") {
         unreported.delete(id);
+        journal?.settled(id);
         return;
       }
       if (result === "refused") {
@@ -143,30 +182,46 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     return open.every((entry) => entry.refused) && open.length < MAX_REFUSED_REPORTS;
   }
 
-  /** False: the mail was not sent, because this process has already sent it or still owes its report. */
-  async function handle(item: SendQueueItem): Promise<boolean> {
-    const known: SendReport | undefined =
-      unreported.get(item.id)?.report ?? (accepted.has(item.id) ? { outcome: "sent" } : undefined);
+  /**
+   * `known`: the mail was not sent, because its outcome is already known here.
+   * `stop`: send nothing more from this batch.
+   */
+  async function handle(item: SendQueueItem): Promise<"sent" | "known" | "stop"> {
+    const known = unreported.get(item.id)?.report ?? handedOver.get(item.id);
     if (known) {
-      console.warn(`outreach-sender: ${item.id} is in the queue again, reporting "${known.outcome}" instead of sending`);
+      console.warn(
+        `outreach-sender: ${item.id} is in the queue again, reporting "${describeReport(known)}" instead of sending`,
+      );
       await deliverReport(item.id, known);
-      return false;
+      return "known";
     }
-    const result = await sendMail({
-      host: opts.smtpHost,
-      port: opts.smtpPort,
-      envelopeFrom: item.envelopeFrom,
-      envelopeTo: item.envelopeTo,
-      data: item.raw,
-    });
-    if (result.ok) {
-      accepted.add(item.id);
-      console.log(`outreach-sender: sent ${item.id} to ${item.envelopeTo}`);
-    } else {
-      console.warn(`outreach-sender: send failed ${item.id} (${result.code}): ${result.response}`);
+    let result: SmtpResult;
+    try {
+      result = await sendMail({
+        host: opts.smtpHost,
+        port: opts.smtpPort,
+        envelopeFrom: item.envelopeFrom,
+        envelopeTo: item.envelopeTo,
+        data: item.raw,
+        beforeHandover: () => journal?.handover(item.id),
+      });
+    } catch (err) {
+      // `sendMail` throws only before the handover, so the queue can give this mail out again after its lease.
+      console.error(`outreach-sender: did not send ${item.id}, because the journal cannot be written`, err);
+      return "stop";
     }
-    await deliverReport(item.id, toSendReport(result), REPORT_RETRY_DELAYS_MS);
-    return true;
+    const report = toSendReport(result, item.attempt);
+    if (report.outcome === "sent") handedOver.set(item.id, report);
+    journal?.outcome(item.id, report);
+    const to = `${item.id} to ${domainOf(item.envelopeTo)}`;
+    if (result.ok) console.log(`outreach-sender: sent ${to} (${describeResult(result)})`);
+    else if (result.unconfirmed) console.error(`outreach-sender: nobody knows whether ${to} left (${describeResult(result)})`);
+    else console.warn(`outreach-sender: send failed ${to} (${describeResult(result)})`);
+    await deliverReport(item.id, report, REPORT_RETRY_DELAYS_MS);
+    if (!result.unconfirmed) return "sent";
+    console.error(`outreach-sender: pausing ${UNCONFIRMED_PAUSE_MS / 60_000} minutes, check the mail server`);
+    await sleep(UNCONFIRMED_PAUSE_MS);
+    return "stop";
   }
 
   while (!signal.aborted) {
@@ -188,12 +243,13 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     for (const [index, item] of items.entries()) {
       // After the lease the server can hand the item out again, so this copy is no longer ours to send.
       if (signal.aborted || Date.now() >= leaseEndsAt) break;
-      const sent = await handle(item);
-      if (!maySend()) {
+      const outcome = await handle(item);
+      if (outcome === "stop" || !maySend()) {
         // The lease covers the rest of the batch.
         waitForPoll = true;
         break;
       }
+      const sent = outcome === "sent";
       if (sent) waitForPoll = false;
       // Jitter BETWEEN sends, not after the last one in a batch.
       if (sent && index < items.length - 1) await sleep(jitterMs());
@@ -202,12 +258,15 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   }
 
   if (unreported.size > 0) {
-    // The next process does not know these, and the server still has them in the queue. Name them
-    // before the last try, because systemd can kill the process while it waits for an answer.
-    const list = () => [...unreported].map(([id, { report }]) => `${id} (${report.outcome})`).join(", ");
+    // The server still has these in the queue. Name them before the last try, because systemd can
+    // kill the process while it waits for an answer.
+    const list = () => [...unreported].map(([id, { report }]) => `${id} (${describeReport(report)})`).join(", ");
     console.error(`outreach-sender: stopping with undelivered reports, trying once more: ${list()}`);
     await deliverOpenReports();
     if (unreported.size === 0) console.log("outreach-sender: all reports delivered");
-    else console.error(`outreach-sender: stopped with undelivered reports, a restart can send these again: ${list()}`);
+    else {
+      const next = journal ? "the next process reports these" : "a restart can send these again";
+      console.error(`outreach-sender: stopped with undelivered reports, ${next}: ${list()}`);
+    }
   }
 }

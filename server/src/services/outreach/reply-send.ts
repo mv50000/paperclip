@@ -23,7 +23,7 @@ import {
 } from "@paperclipai/db";
 import type { ReportOutreachSendResult } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, type ActivityPublication } from "../activity-log.js";
 import { buildRawMime } from "../email/mime.js";
 import { checkAndConsumeRateLimit, releaseRateLimit } from "../email/rate-limiter.js";
 import { renderMarkdown, validateOutboundHeaders } from "../email/render.js";
@@ -31,7 +31,8 @@ import { findSuppressed } from "../email/suppression.js";
 import { normalizeEmail } from "./logic.js";
 import { buildUnsubscribeHeaders, generateMessageId } from "./message-format.js";
 import { getMessagesByRfc822Ids } from "./messages.js";
-import { MAX_SEND_ATTEMPTS, classifySmtpCode, retryDelayMs } from "./scheduler-logic.js";
+import { MAX_SEND_ATTEMPTS, classifySmtpCode, isCountedAttempt, retryDelayMs } from "./scheduler-logic.js";
+import { inReportTransaction, plausibleSentAt, reportUnconfirmedSend } from "./send-report.js";
 
 type MailRow = typeof rk9EmailMessages.$inferSelect;
 type OutreachMessageRow = typeof outreachMessages.$inferSelect;
@@ -336,6 +337,7 @@ export async function countQueuedReplies(db: Db): Promise<number> {
 /** Same shape as `SendQueueItem` in scheduler.ts: the sender daemon does not see a difference. */
 export interface ReplyQueueItem {
   id: string;
+  attempt: number;
   envelopeFrom: string;
   envelopeTo: string;
   raw: string;
@@ -373,11 +375,11 @@ export async function listReplyQueue(
       : [];
     const thread = parent ? await findOutreachThread(db, row.companyId, parent.headers) : null;
     if (!thread) {
-      await failReply(db, row, "alkuperäistä viestiä ei enää ole", "failed_thread_missing");
+      await stopReply(db, row, "alkuperäistä viestiä ei enää ole", "failed_thread_missing");
       continue;
     }
     if ((await findBlocks(db, thread, row.toAddresses, parent.fromAddress)).length > 0) {
-      await failReply(db, row, "vastaanottaja on estolistalla", "blocked_suppression");
+      await stopReply(db, row, "vastaanottaja on estolistalla", "blocked_suppression");
       continue;
     }
     // RK9-1399: reserved like a cold message, see `listSendQueue`.
@@ -404,6 +406,7 @@ export async function listReplyQueue(
     });
     items.push({
       id: row.id,
+      attempt: Number(stored[ATTEMPTS_KEY] ?? 0) + 1,
       envelopeFrom: row.fromAddress,
       envelopeTo: row.toAddresses[0],
       raw: Buffer.from(raw).toString("utf8"),
@@ -412,45 +415,96 @@ export async function listReplyQueue(
   return items;
 }
 
-/** The daemon's report on one answer. Null: no queued answer has this id. */
+/**
+ * RK9-1434: see `mayHaveLeft` in scheduler.ts. Here the queue marks the answer
+ * `failed`, and `UNREPORTED_KEY` tells that the daemon had it at that moment.
+ */
+function mayHaveLeft(row: MailRow): boolean {
+  if (row.status === "queued" || row.status === "unknown") return true;
+  return row.status === "failed" && UNREPORTED_KEY in (row.headers as object);
+}
+
+/** The daemon's report on one answer. Null: no answer with this id waits for a report. */
 export async function reportReplySend(
   db: Db,
   id: string,
   report: ReportOutreachSendResult,
 ): Promise<{ id: string; status: string } | null> {
-  const [row] = await db
-    .select()
-    .from(rk9EmailMessages)
-    .where(and(eq(rk9EmailMessages.id, id), queuedReply()));
-  if (!row) return null;
+  return inReportTransaction(db, async (tx, publications) => {
+    const [row] = await tx
+      .select()
+      .from(rk9EmailMessages)
+      .where(
+        and(
+          eq(rk9EmailMessages.id, id),
+          eq(rk9EmailMessages.direction, "outbound"),
+          eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
+        ),
+      )
+      .for("no key update");
+    if (!row) return null;
+    if (report.outcome === "sent") return settleHandedOver(tx, publications, row, report);
+    if (row.status !== "queued") return null;
 
-  if (report.outcome === "sent") {
-    const [sent] = await db
-      .update(rk9EmailMessages)
-      .set({ status: "sent", sentAt: report.sentAt ?? new Date(), errorMessage: null })
-      .where(and(eq(rk9EmailMessages.id, id), queuedReply()))
-      .returning({ id: rk9EmailMessages.id, status: rk9EmailMessages.status });
-    if (!sent) return null;
-    await auditReply(db, row, "sent");
-    return sent;
-  }
+    const error = `${report.smtpCode} ${report.response}`;
+    const stored = row.headers as Record<string, unknown>;
+    const counted = Number(stored[ATTEMPTS_KEY] ?? 0);
+    const isRetry = classifySmtpCode(report.smtpCode) === "retry";
+    if (isRetry && isCountedAttempt(report.attempt, counted)) return { id, status: row.status };
+    delete stored[UNREPORTED_KEY];
+    if (UNCERTAIN_SMTP_CODES.includes(report.smtpCode)) delete stored[QUOTA_DAY_KEY];
+    const attempts = counted + 1;
+    if (isRetry && attempts < MAX_SEND_ATTEMPTS) {
+      const retryAt = new Date(Date.now() + retryDelayMs(attempts)).toISOString();
+      await tx
+        .update(rk9EmailMessages)
+        .set({ errorMessage: error, headers: { ...stored, [ATTEMPTS_KEY]: attempts, [RETRY_AT_KEY]: retryAt } })
+        .where(eq(rk9EmailMessages.id, id));
+      return { id, status: "queued" };
+    }
+    const why = `postipalvelin ei ottanut viestiä vastaan (SMTP ${report.smtpCode})`;
+    return (await failReply(tx, publications, row, why, "failed_smtp", error)) ? { id, status: "failed" } : null;
+  });
+}
 
-  const error = `${report.smtpCode} ${report.response}`;
-  const stored = row.headers as Record<string, unknown>;
-  delete stored[UNREPORTED_KEY];
-  if (UNCERTAIN_SMTP_CODES.includes(report.smtpCode)) delete stored[QUOTA_DAY_KEY];
-  const attempts = Number(stored[ATTEMPTS_KEY] ?? 0) + 1;
-  if (classifySmtpCode(report.smtpCode) === "retry" && attempts < MAX_SEND_ATTEMPTS) {
-    const retryAt = new Date(Date.now() + retryDelayMs(attempts)).toISOString();
-    const [waiting] = await db
-      .update(rk9EmailMessages)
-      .set({ errorMessage: error, headers: { ...stored, [ATTEMPTS_KEY]: attempts, [RETRY_AT_KEY]: retryAt } })
-      .where(and(eq(rk9EmailMessages.id, id), queuedReply()))
-      .returning({ id: rk9EmailMessages.id, status: rk9EmailMessages.status });
-    return waiting ?? null;
+/** The mail server has the answer, or (`confirmed: false`) may have it. Either way it never goes out again. */
+async function settleHandedOver(
+  tx: Db,
+  publications: ActivityPublication[],
+  row: MailRow,
+  report: Extract<ReportOutreachSendResult, { outcome: "sent" }>,
+): Promise<{ id: string; status: string } | null> {
+  const status = report.confirmed === false ? "unknown" : "sent";
+  if (!mayHaveLeft(row) || row.status === status) return null;
+  const sentAt = plausibleSentAt(report.sentAt, row.createdAt, new Date());
+  await tx
+    .update(rk9EmailMessages)
+    .set({
+      status,
+      sentAt,
+      errorMessage: status === "sent" ? null : "the connection broke before the mail server answered",
+    })
+    .where(eq(rk9EmailMessages.id, row.id));
+  await auditReply(tx, row, status);
+  if (status === "sent") {
+    // The issue already says that the answer did not arrive, or that nobody knows.
+    if (row.status !== "queued") await commentOnIssue(tx, publications, row, "✅ Korjaus: vastaus lähti sittenkin.");
+  } else if (row.issueId) {
+    await commentOnIssue(
+      tx,
+      publications,
+      row,
+      `⚠️ Ei tiedetä, lähtikö vastaus. Yhteys postipalvelimeen katkesi kesken, eikä vastausta lähetetä uudelleen. Hae rk9-prodin postilokista Message-ID \`${row.providerMessageId}\`. Jos sitä ei ole lokissa, vastaa uudelleen.`,
+    );
+  } else {
+    await reportUnconfirmedSend(tx, publications, {
+      companyId: row.companyId,
+      messageId: row.id,
+      rfc822Id: row.providerMessageId,
+      handedOverAt: sentAt,
+    });
   }
-  const why = `postipalvelin ei ottanut viestiä vastaan (SMTP ${report.smtpCode})`;
-  return (await failReply(db, row, why, "failed_smtp", error)) ? { id, status: "failed" } : null;
+  return { id: row.id, status };
 }
 
 /** A hard DSN for an answer that Postfix had accepted. False: `rfc822Id` is not an answer of ours. */
@@ -463,37 +517,58 @@ export async function markReplyBounced(db: Db, rfc822Id: string): Promise<boolea
         eq(rk9EmailMessages.providerMessageId, rfc822Id),
         eq(rk9EmailMessages.direction, "outbound"),
         eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
-        eq(rk9EmailMessages.status, "sent"),
+        // RK9-1434: the bounce proves that an `unknown` answer had left.
+        inArray(rk9EmailMessages.status, ["sent", "unknown"]),
       ),
     )
     .returning();
   if (!row) return false;
-  await tellIssue(db, row, "viesti palautui vastaanottajan palvelimelta");
+  try {
+    await inReportTransaction(db, (tx, publications) =>
+      commentOnIssue(tx, publications, row, "⚠️ Vastaus ei mennyt perille: viesti palautui vastaanottajan palvelimelta."),
+    );
+  } catch (err) {
+    // The relay does not try again, so the stored bounce must stay.
+    logger.warn({ err, issueId: row.issueId }, "outreach reply: could not comment the bounce on the issue");
+  }
   return true;
 }
 
-async function failReply(db: Db, row: MailRow, why: string, auditStatus: string, error = why): Promise<boolean> {
-  const [failed] = await db
+/**
+ * The state, the audit row, the comment and the quota change together or not at
+ * all (RK9-1434): a caller that gets an error can do the whole step again.
+ */
+async function failReply(
+  tx: Db,
+  publications: ActivityPublication[],
+  row: MailRow,
+  why: string,
+  auditStatus: string,
+  error = why,
+): Promise<boolean> {
+  const { [QUOTA_DAY_KEY]: quotaDay, ...headers } = row.headers as Record<string, unknown>;
+  const [failed] = await tx
     .update(rk9EmailMessages)
-    .set({ status: "failed", errorMessage: error })
+    .set({ status: "failed", errorMessage: error, headers })
     .where(and(eq(rk9EmailMessages.id, row.id), queuedReply()))
     .returning({ id: rk9EmailMessages.id });
   if (!failed) return false;
   logger.warn({ companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply was not sent");
-  await auditReply(db, row, auditStatus);
-  await tellIssue(db, row, why);
-  await returnQuota(db, row);
+  await auditReply(tx, row, auditStatus);
+  await commentOnIssue(tx, publications, row, `⚠️ Vastaus ei mennyt perille: ${why}.`);
+  const windowStart = typeof quotaDay === "string" ? new Date(quotaDay) : null;
+  if (windowStart && !Number.isNaN(windowStart.getTime())) {
+    await releaseRateLimit(tx, { companyId: row.companyId, agentId: row.assignedAgentId, windowStart });
+  }
   return true;
 }
 
-/** Never throws: the state of the mail is already stored. */
-async function returnQuota(db: Db, row: MailRow): Promise<void> {
-  const day = (row.headers as Record<string, unknown>)[QUOTA_DAY_KEY];
-  if (typeof day !== "string") return;
+/** For the queue: an answer that could not be stopped now waits for the next poll and does not block the others. */
+async function stopReply(db: Db, row: MailRow, why: string, auditStatus: string): Promise<void> {
   try {
-    await releaseRateLimit(db, { companyId: row.companyId, agentId: row.assignedAgentId, windowStart: new Date(day) });
+    await inReportTransaction(db, (tx, publications) => failReply(tx, publications, row, why, auditStatus));
   } catch (err) {
-    logger.warn({ err, messageId: row.id }, "outreach reply: could not give the daily quota back");
+    logger.error({ err, companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply: could not stop the answer");
   }
 }
 
@@ -510,19 +585,21 @@ async function auditReply(db: Db, row: MailRow, status: string): Promise<void> {
   });
 }
 
-/**
- * The approver has only seen "queued", so a later failure must reach a human.
- * Never throws: the state of the mail is already stored.
- */
-async function tellIssue(db: Db, row: MailRow, why: string): Promise<void> {
+/** The approver has only seen "queued", so a later failure must reach a human. */
+async function commentOnIssue(
+  tx: Db,
+  publications: ActivityPublication[],
+  row: MailRow,
+  body: string,
+): Promise<void> {
   if (!row.issueId) return;
-  try {
-    const body = `⚠️ Vastaus ei mennyt perille: ${why}.`;
-    const [comment] = await db
-      .insert(issueComments)
-      .values({ companyId: row.companyId, issueId: row.issueId, body })
-      .returning({ id: issueComments.id });
-    await logActivity(db, {
+  const [comment] = await tx
+    .insert(issueComments)
+    .values({ companyId: row.companyId, issueId: row.issueId, body })
+    .returning({ id: issueComments.id });
+  await logActivity(
+    tx,
+    {
       companyId: row.companyId,
       actorType: "system",
       actorId: "outreach-reply",
@@ -530,8 +607,7 @@ async function tellIssue(db: Db, row: MailRow, why: string): Promise<void> {
       entityType: "issue",
       entityId: row.issueId,
       details: { commentId: comment.id, bodySnippet: body, source: "outreach.reply_failed" },
-    });
-  } catch (err) {
-    logger.warn({ err, issueId: row.issueId }, "outreach reply: could not comment the failure on the issue");
-  }
+    },
+    publications,
+  );
 }

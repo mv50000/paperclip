@@ -108,6 +108,8 @@ global suppression list. `approved_by/approved_at` and
 `rejected_by/rejected_at` are separate columns so rejecting an approved
 message keeps the original approver on the row. `queued/sent/failed` belong
 to the sender.
+RK9-1434 added `unknown`: the mail was handed over but the answer is missing, so it may
+have left. It is never sent again, and a later `sent` report can settle it (see outreach-sender.md).
 
 ## GDPR fields and rules
 
