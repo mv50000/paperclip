@@ -400,10 +400,10 @@ describe("approve dispatches the stored email_send payload", () => {
       expect(mockApprovalCreate).not.toHaveBeenCalled();
     });
 
-    it("accepts the agent's own id and stores the agent as the requester", async () => {
+    it.each(["agent-1", "AGENT-1"])("accepts the agent's own id as %s and stores the agent as the requester", async (own) => {
       const res = await request(await createApprovalsApp(agentActor))
         .post("/api/companies/company-1/approvals")
-        .send({ type: "email_send", payload: { ...draft, agentId: "agent-1" } });
+        .send({ type: "email_send", payload: { ...draft, agentId: own } });
       expect(res.status).toBe(201);
       expect(mockApprovalCreate.mock.calls[0][1]).toMatchObject({ requestedByAgentId: "agent-1" });
     });
