@@ -70,7 +70,9 @@ export const REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT = [
   '{ IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path" || exit 43',
   'test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test "$pid" = "$expected_pid" && test -n "$started_at" || exit 44',
   'kill -0 "$pid" 2>/dev/null || exit 45',
-  'if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 44; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 44; fi',
+  // An exiting or zombie process still answers `kill -0`, but its command line reads empty: it is not running
+  // (45), not another process (44). `exec` also empties it for an instant, so read again before deciding.
+  'if test -r "/proc/$pid/cmdline"; then attempt=0; while :; do command_line=$({ tr "\\000" "\\n" < "/proc/$pid/cmdline"; } 2>/dev/null) || command_line=""; if test -n "$command_line" || test "$attempt" -ge 5; then break; fi; attempt=$((attempt + 1)); sleep 0.1; done; test -n "$command_line" || exit 45; printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 44; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 44; fi',
 ].join("; ");
 
 export function remoteRecoveryProbeReason(stage: RemoteRunnerRecoveryDiagnostic["stage"], exitCode: number | null, timedOut: boolean): RemoteRunnerRecoveryDiagnostic["reason"] {
