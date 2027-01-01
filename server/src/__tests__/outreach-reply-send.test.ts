@@ -14,6 +14,7 @@ import {
   companyEmailConfig,
   createDb,
   emailOutboundAudit,
+  emailRateLimits,
   emailRoutes,
   issueApprovals,
   issueComments,
@@ -29,6 +30,7 @@ import {
 import { outreachSenderRoutes } from "../routes/outreach-sender.ts";
 import { rk9EmailRoutes } from "../routes/rk9-email.ts";
 import { createEmailService } from "../services/email/index.ts";
+import { COMPANY_AGENT_SENTINEL } from "../services/email/rate-limiter.ts";
 import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
 import { recordEvent } from "../services/outreach/events.ts";
 import { buildOutreachDigest, collectOutreachPrometheusMetrics } from "../services/outreach/metrics.ts";
@@ -77,6 +79,7 @@ describe("answer to an outreach reply", () => {
       issueApprovals,
       approvals,
       emailOutboundAudit,
+      emailRateLimits,
       rk9EmailMessages,
       issueComments,
       activityLog,
@@ -356,6 +359,84 @@ describe("answer to an outreach reply", () => {
       expect((await report(id, busy)).body.status).toBe("failed");
       expect(await queue()).toEqual([]);
       expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 421")]);
+    });
+
+    // RK9-1433: the answer took its quota when it was queued.
+    describe("daily quota", () => {
+      const used = async () =>
+        Object.fromEntries((await db.select().from(emailRateLimits)).map((row) => [row.agentId, row.count]));
+      const oneEach = { [agentId]: 1, [COMPANY_AGENT_SENTINEL]: 1 };
+      const noneLeft = { [agentId]: 0, [COMPANY_AGENT_SENTINEL]: 0 };
+      const refused = (smtpCode: number) => ({ outcome: "failed", smtpCode, response: "no" });
+
+      const queuedByAgent = async () => {
+        const parent = await reply(await prospect("a@example.com"));
+        const result = await createEmailService(db).replyToMessage({
+          companyId: rk9,
+          agentId,
+          runId: null,
+          inReplyToMessageId: parent.id,
+          bodyMarkdown: "Kiitos!",
+        });
+        if (!result.ok) throw new Error(result.reason);
+        expect(await used()).toEqual(oneEach);
+        return result.messageId;
+      };
+
+      it("comes back once after a final refusal by the mail server", async () => {
+        const id = await queuedByAgent();
+        expect((await report(id, refused(550))).body.status).toBe("failed");
+        expect(await used()).toEqual(noneLeft);
+        expect((await report(id, refused(550))).status).toBe(404);
+        expect(await used()).toEqual(noneLeft);
+      });
+
+      it("comes back to the day that it was taken from", async () => {
+        const id = await queuedByAgent();
+        const yesterday = new Date(Date.now() - 24 * 3600 * 1000);
+        yesterday.setUTCHours(0, 0, 0, 0);
+        await db.insert(emailRateLimits).values({ companyId: rk9, agentId, windowStart: yesterday, count: 5 });
+        const { headers } = await mailById(id);
+        await db
+          .update(rk9EmailMessages)
+          .set({ headers: { ...(headers as object), "x-quota-day": yesterday.toISOString() } })
+          .where(eq(rk9EmailMessages.id, id));
+        await report(id, refused(550));
+        const rows = await db.select().from(emailRateLimits).where(eq(emailRateLimits.agentId, agentId));
+        expect(rows.map((row) => row.count).sort()).toEqual([1, 4]);
+      });
+
+      it("comes back when an opt-out stops the answer", async () => {
+        await queuedByAgent();
+        await refuse("a@example.com");
+        expect(await queue()).toEqual([]);
+        expect(await used()).toEqual(noneLeft);
+      });
+
+      it("comes back when the thread is gone", async () => {
+        const id = await queuedByAgent();
+        await db.update(rk9EmailMessages).set({ inReplyToId: null }).where(eq(rk9EmailMessages.id, id));
+        expect(await queue()).toEqual([]);
+        expect((await mailById(id)).status).toBe("failed");
+        expect(await used()).toEqual(noneLeft);
+      });
+
+      it.each([
+        [450, noneLeft],
+        [421, oneEach], // also the code of a broken connection: the mail may have left
+      ])("after SMTP %i and then a refusal", async (first, expected) => {
+        const id = await queuedByAgent();
+        expect((await report(id, refused(first))).body.status).toBe("queued");
+        expect((await report(id, refused(550))).body.status).toBe("failed");
+        expect(await used()).toEqual(expected);
+      });
+
+      it("stays used after a delivery", async () => {
+        const id = await queuedByAgent();
+        expect((await queue())[0].raw).not.toContain("x-quota-day");
+        await report(id, { outcome: "sent" });
+        expect(await used()).toEqual(oneEach);
+      });
     });
 
     // RK9-1399: without a lease, the next poll gets the same mail at once.

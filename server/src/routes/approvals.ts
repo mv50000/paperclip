@@ -90,6 +90,20 @@ function bindResubmittedHirePayloadToExistingAgent(
 }
 // --- end RK9 Custom ---
 
+// --- RK9 Custom (RK9-1433): an agent asks for an approval only in its own name.
+// The requester gets the wakeups, may resubmit, and pays an approved mail from its
+// daily quota. `payload.agentId` of an email_send names the sender to the approver. ---
+function assertAgentRequestsInOwnName(
+  req: Request,
+  input: { type: string; requestedByAgentId?: string | null; payload?: Record<string, unknown> },
+) {
+  if (req.actor.type !== "agent") return;
+  const claimed = [input.requestedByAgentId, input.type === "email_send" ? input.payload?.agentId : undefined];
+  if (claimed.every((id) => id === undefined || id === null || id === req.actor.agentId)) return;
+  throw forbidden("An agent can request an approval only in its own name", { code: "approval_requester_mismatch" });
+}
+// --- end RK9 Custom ---
+
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
     ...approval,
@@ -374,6 +388,7 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
+    assertAgentRequestsInOwnName(req, approvalInput);
     assertAgentHireApprovalNotHumanProxy(req, approvalInput.type, approvalInput.payload);
     assertRawHireApprovalHasNoAgentId(approvalInput.type, approvalInput.payload);
     const inputPayload = await voiceActionPayloadToStore(req, res, companyId, approvalInput.type, approvalInput.payload);
@@ -455,8 +470,9 @@ export function approvalRoutes(
 
       // email_send: the server dispatches the approved draft from the stored
       // payload — the requesting agent never touches the content post-approval
-      // (RK9-82). Rate limits and suppression still apply under the original
-      // agent id. Outcome lands as an approval comment before the requester
+      // (RK9-82). Rate limits and suppression still apply under the requesting
+      // agent, not under `payload.agentId`, which the request controls
+      // (RK9-1433). Outcome lands as an approval comment before the requester
       // wakeup below, so the woken agent sees it immediately.
       if (approval.type === "email_send") {
         const p = approval.payload as unknown as EmailSendApprovalPayload;
@@ -466,14 +482,14 @@ export function approvalRoutes(
             p.kind === "reply" && p.inReplyToMessageId
               ? await emailSvc.replyToMessage({
                   companyId: approval.companyId,
-                  agentId: p.agentId ?? approval.requestedByAgentId,
+                  agentId: approval.requestedByAgentId,
                   runId: null,
                   inReplyToMessageId: p.inReplyToMessageId,
                   bodyMarkdown: p.bodyMarkdown,
                 })
               : await emailSvc.sendEmail({
                   companyId: approval.companyId,
-                  agentId: p.agentId ?? approval.requestedByAgentId,
+                  agentId: approval.requestedByAgentId,
                   runId: null,
                   routeKey: p.routeKey,
                   to: p.to,
@@ -696,6 +712,7 @@ export function approvalRoutes(
       res.status(403).json({ error: "Only requesting agent can resubmit this approval" });
       return;
     }
+    assertAgentRequestsInOwnName(req, { type: existing.type, payload: req.body.payload });
     assertAgentHireApprovalNotHumanProxy(req, existing.type, req.body.payload);
     const inputPayload = req.body.payload
       ? await voiceActionPayloadToStore(req, res, existing.companyId, existing.type, req.body.payload)

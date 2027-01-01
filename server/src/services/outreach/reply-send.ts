@@ -25,7 +25,7 @@ import type { ReportOutreachSendResult } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { buildRawMime } from "../email/mime.js";
-import { checkAndConsumeRateLimit } from "../email/rate-limiter.js";
+import { checkAndConsumeRateLimit, releaseRateLimit } from "../email/rate-limiter.js";
 import { renderMarkdown, validateOutboundHeaders } from "../email/render.js";
 import { findSuppressed } from "../email/suppression.js";
 import { normalizeEmail } from "./logic.js";
@@ -52,6 +52,18 @@ const DEFAULT_MAX_PER_COMPANY_PER_DAY = 500;
 const ATTEMPTS_KEY = "x-send-attempts";
 /** ISO 8601 in UTC, so text order is time order. */
 const RETRY_AT_KEY = "x-retry-at";
+
+/**
+ * RK9-1433: the day whose quota this answer used, so that a final failure can
+ * give it back. Removed once the mail may have left.
+ */
+const QUOTA_DAY_KEY = "x-quota-day";
+
+/**
+ * Codes that do not prove a refusal: the daemon reports them also for a broken
+ * connection (421, `sendMail`) and for an odd reply (451, `UNEXPECTED_SMTP_CODE`).
+ */
+const UNCERTAIN_SMTP_CODES = [421, 451];
 
 const MAX_THREAD_IDS_PER_END = 20;
 /** One header line may hold 998 characters (RFC 5322). */
@@ -281,7 +293,11 @@ export async function queueOutreachReply(
       subject,
       bodyText: text,
       bodyHtmlSanitized: html,
-      headers: { "message-id": providerMessageId, ...threadingHeaders(target.thread, parent) },
+      headers: {
+        "message-id": providerMessageId,
+        ...threadingHeaders(target.thread, parent),
+        [QUOTA_DAY_KEY]: rate.windowStart.toISOString(),
+      },
       routeKey: OUTREACH_ROUTE_KEY,
       assignedAgentId: agentId,
       status: "queued",
@@ -417,6 +433,7 @@ export async function reportReplySend(
 
   const error = `${report.smtpCode} ${report.response}`;
   const stored = row.headers as Record<string, unknown>;
+  if (UNCERTAIN_SMTP_CODES.includes(report.smtpCode)) delete stored[QUOTA_DAY_KEY];
   const attempts = Number(stored[ATTEMPTS_KEY] ?? 0) + 1;
   if (classifySmtpCode(report.smtpCode) === "retry" && attempts < MAX_SEND_ATTEMPTS) {
     const retryAt = new Date(Date.now() + retryDelayMs(attempts)).toISOString();
@@ -460,7 +477,19 @@ async function failReply(db: Db, row: MailRow, why: string, auditStatus: string,
   logger.warn({ companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply was not sent");
   await auditReply(db, row, auditStatus);
   await tellIssue(db, row, why);
+  await returnQuota(db, row);
   return true;
+}
+
+/** Never throws: the state of the mail is already stored. */
+async function returnQuota(db: Db, row: MailRow): Promise<void> {
+  const day = (row.headers as Record<string, unknown>)[QUOTA_DAY_KEY];
+  if (typeof day !== "string") return;
+  try {
+    await releaseRateLimit(db, { companyId: row.companyId, agentId: row.assignedAgentId, windowStart: new Date(day) });
+  } catch (err) {
+    logger.warn({ err, messageId: row.id }, "outreach reply: could not give the daily quota back");
+  }
 }
 
 async function auditReply(db: Db, row: MailRow, status: string): Promise<void> {

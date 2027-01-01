@@ -377,6 +377,10 @@ sending domain and answered `unknown_route_key`. A company without a
   timeout Postfix can have the mail already, so the prospect can get it up to
   three times. A fetched answer is reserved with the same `x-retry-at`, see
   "RK9-1399 addendum" in [outreach-sender.md](outreach-sender.md).
+- **Daily quota.** Taken when the answer is queued. The row's `headers` keep the
+  day (`x-quota-day`), and a final failure gives the quota back to that day
+  (RK9-1433). SMTP 421 and 451 remove the key: the daemon reports them also for
+  a broken connection, and then the mail may have left.
 - **Approval.** The route's `approval_required` decides, as on other routes.
 - **Opt-out.** Both lists are checked when the answer is queued and again when
   the daemon fetches it: `email_suppression_list` of the company, and the global
