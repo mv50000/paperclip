@@ -501,6 +501,8 @@ Not changed, on purpose:
   retry, and `failed` after three tries. Before this, one wrong setting of Postfix
   put each recipient on the permanent list. A bounce from the recipient's own server comes
   later as its own mail and is not affected.
+- **Do not pause Postfix with a plain `error:` transport.** It answers 5.1.1 for every
+  recipient, so each one would go on the list. Stop the daemon, or use `defer_transports`.
 - **The report of a 5xx has `envelopeTo`**, the address that the mail server refused. An
   older server ignores it.
 - **The server takes the address** when it is the prospect's present one, or the one that
