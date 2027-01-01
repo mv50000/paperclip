@@ -141,10 +141,11 @@ describe("runOutreachSender", () => {
     expect(posted).toEqual([sent("m1")]);
   });
 
-  it("continues with the next message when one report does not get through", async () => {
-    const { posted, sends } = await run([["m1", "m2"], []], [400, 200]);
+  it("sends nothing more from the batch when a report does not get through, and continues after the next poll", async () => {
+    const { posted, sends, sleeps } = await run([["m1", "m2"], ["m1", "m3"], []], [400, 400, 400, 200]);
     expect(sends).toBe(2);
-    expect(posted).toEqual([sent("m1"), sent("m2"), sent("m1")]);
+    expect(posted).toEqual([sent("m1"), sent("m1"), sent("m1"), sent("m3"), sent("m1")]);
+    expect(sleeps).toEqual([7, 7]);
   });
 
   it("waits for the poll interval when it sent nothing, so a repeated handout is no busy loop", async () => {
@@ -154,7 +155,25 @@ describe("runOutreachSender", () => {
 
   it("names the undelivered reports when it stops", async () => {
     await run([["m1"], []], Array(10).fill(500));
-    expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("undelivered reports");
+    const log = vi.mocked(console.error).mock.calls.flat().join("\n");
+    expect(log).toContain("stopping with undelivered reports, trying once more: m1 (sent)");
+    expect(log).toContain("stopped with undelivered reports, a restart can send these again: m1 (sent)");
+  });
+
+  it("stops at once in the middle of a pause", async () => {
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 50);
+    await runOutreachSender({
+      apiUrl: "http://api.test",
+      apiKey: "k",
+      smtpHost: "127.0.0.1",
+      smtpPort: 25,
+      pollMs: 600_000,
+      batchSize: 5,
+      signal: stop.signal,
+      fetch: (async () => Response.json({ items: [] })) as unknown as typeof fetch,
+    });
+    expect(stop.signal.aborted).toBe(true);
   });
 });
 

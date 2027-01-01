@@ -132,7 +132,7 @@ compare() {
       lost:     [$B | to_entries[] | select((.value == "queued" or .value == "approved" or .value == "sent") and ($A[.key] == null)) | .key],
       reverted: [$B | to_entries[] | select(.value == "sent" and $A[.key] != null and $A[.key] != "sent") | .key],
       moved:    [$B | to_entries[] | select((.value == "queued" or .value == "approved") and $A[.key] == "sent") | .key],
-      # Vastauksen tilat: queued -> sent -> bounced tai queued -> failed. Paluu lopputilasta on aina löydös.
+      # Vastauksen tilat: queued -> sent -> bounced tai queued -> failed. Löydös on tila, josta jono voi lähettää uudelleen.
       rlost:     [$RB | to_entries[] | select($R and .value != "failed" and $RA[.key] == null) | .key],
       rreverted: [$RB | to_entries[] | select($RA[.key] != null and (
                     ((.value == "sent" or .value == "bounced") and $RA[.key] != "sent" and $RA[.key] != "bounced")

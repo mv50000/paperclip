@@ -31,11 +31,13 @@ has() { if printf '%s' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1: '$3'
 
 TSX="$HERE/../packages/db/node_modules/.bin/tsx"
 [ -x "$TSX" ] || { echo "VIRHE: $TSX puuttuu, aja ensin pnpm install" >&2; exit 2; }
-"$PGBIN/initdb" -D "$TMP/data" -A trust -U postgres -E UTF8 --no-sync >/dev/null || exit 2
+# Socket on vain tämän käyttäjän hakemistossa (0700). TCP vaatii salasanan, jottei koneen muu käyttäjä pääse kantaan.
+( umask 077; head -c 24 /dev/urandom | base64 | tr -d '+/=\n' >"$TMP/pw" )
+"$PGBIN/initdb" -D "$TMP/data" --auth-local=trust --auth-host=scram-sha-256 --pwfile="$TMP/pw" -U postgres -E UTF8 --no-sync >/dev/null || exit 2
 # Migraatioajuri ei tue unix-socketia, joten väliaikainen kanta kuuntelee myös omaa 127.0.0.1-porttia.
 "$PGBIN/pg_ctl" -D "$TMP/data" -o "-p $PORT -k $SOCK -c listen_addresses=127.0.0.1 -c fsync=off" -w -l "$TMP/pg.log" start >/dev/null || exit 2
 export PATH="$PGBIN:$PATH"
-( cd "$HERE/../packages/db" && DATABASE_URL="postgresql://postgres@127.0.0.1:$PORT/postgres" "$TSX" src/migrate.ts ) >"$TMP/migrate.log" 2>&1 \
+( cd "$HERE/../packages/db" && DATABASE_URL="postgresql://postgres:$(cat "$TMP/pw")@127.0.0.1:$PORT/postgres" "$TSX" src/migrate.ts ) >"$TMP/migrate.log" 2>&1 \
   || { echo "VIRHE: migraatiot eivät menneet läpi" >&2; tail -20 "$TMP/migrate.log" >&2; exit 2; }
 export DATABASE_URL="postgresql://postgres:s3cretpw@/postgres?host=$SOCK&port=$PORT"
 sql() { psql "$DATABASE_URL" -qAt -v ON_ERROR_STOP=1 -c "$1" >/dev/null || bad "testin oma SQL epäonnistui: $1"; }
@@ -76,6 +78,7 @@ prospect 804 new@example.test in_sequence
 prospect 805 unsub@example.test in_sequence
 prospect 806 listed@example.test approved
 prospect 807 untouched@example.test in_sequence
+prospect 808 replied@example.test in_sequence
 ARGV_LOG="$TMP/argv.log"; WRAP="$TMP/wrap"; mkdir -p "$WRAP"
 printf '#!/usr/bin/env bash\necho "psql $*" >>"%s"\nexec "%s/psql" "$@"\n' "$ARGV_LOG" "$PGBIN" >"$WRAP/psql"; chmod +x "$WRAP/psql"
 
@@ -172,6 +175,7 @@ suppress unsub@example.test unsubscribe 2026-10-02
 sql "UPDATE outreach_prospects SET status = 'bounced', updated_at = now() WHERE id = '$(u 804)'"
 sql "UPDATE outreach_prospects SET status = 'suppressed', updated_at = now() WHERE id = '$(u 803)'"
 sql "UPDATE outreach_prospects SET status = 'unsubscribed', updated_at = now() WHERE id = '$(u 805)'"
+sql "UPDATE outreach_prospects SET status = 'replied', updated_at = now() WHERE id = '$(u 808)'"
 # Ikkunan vienti ei sisällä tätä prospektia: tila tulee pelkästä estolistasta.
 suppress listed@example.test manual 2026-10-02
 EXP="$TMP/export"
@@ -200,9 +204,9 @@ OUT=$(import_r9); RC=$?
 [ "$(psql "$RESTORED" -qAt -c "SELECT count(*) FROM email_suppression_list WHERE address = 'bounce@example.test'")" = 1 ] \
   && ok "kielto tuodaan, vaikka sen viesti puuttuu" || bad "email_suppression_list-rivi puuttuu"
 status() { psql "$RESTORED" -qAt -c "SELECT status FROM outreach_prospects WHERE id = '$(u "$1")'"; }
-statuses() { for i in 802 803 804 805 806 807; do status "$i"; done | paste -sd' '; }
-WANT="bounced suppressed bounced unsubscribed suppressed in_sequence"
-[ "$(statuses)" = "$WANT" ] && ok "prospektien lopputilat palautuivat" || bad "prospektien tilat: $(statuses), piti olla $WANT"
+statuses() { for i in 802 803 804 805 806 807 808; do status "$i"; done | paste -sd' '; }
+WANT="bounced suppressed bounced unsubscribed suppressed in_sequence replied"
+[ "$(statuses)" = "$WANT" ] && ok "prospektien tilat palautuivat" || bad "prospektien tilat: $(statuses), piti olla $WANT"
 import_r9 >/dev/null && [ "$(statuses)" = "$WANT" ] && ok "prospektien tilat pysyvät toisessa tuonnissa" || bad "toinen tuonti: $(statuses)"
 import_r9 >/dev/null && [ "$(row turned@example.test)" = "unsubscribe|ikkunassa" ] && ok "R9-tuonti on idempotentti" || bad "toinen tuonti"
 

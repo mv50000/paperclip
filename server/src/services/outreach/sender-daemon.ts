@@ -80,6 +80,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   async function fetchQueue(): Promise<SendQueueItem[]> {
     const res = await doFetch(`${apiUrl}/api/outreach/send-queue?limit=${opts.batchSize}`, {
       headers: { authorization: `Bearer ${apiKey}` },
+      signal,
     });
     if (!res.ok) throw new Error(`send-queue fetch failed: ${res.status} ${await res.text()}`);
     const body = (await res.json()) as { items?: SendQueueItem[] } | null;
@@ -161,21 +162,29 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     } catch (err) {
       console.error("outreach-sender: poll failed", err);
     }
-    let sentAny = false;
+    let waitForPoll = true;
     for (const [index, item] of items.entries()) {
       if (signal.aborted) break;
       const sent = await handle(item);
-      sentAny ||= sent;
+      if (sent && unreported.has(item.id)) {
+        // The server takes no reports now. Send nothing more on its old answer; the lease covers the rest.
+        waitForPoll = true;
+        break;
+      }
+      if (sent) waitForPoll = false;
       // Jitter BETWEEN sends, not after the last one in a batch.
       if (sent && index < items.length - 1) await sleep(jitterMs());
     }
-    if (!sentAny) await sleep(opts.pollMs);
+    if (waitForPoll) await sleep(opts.pollMs);
   }
 
-  await deliverOpenReports();
   if (unreported.size > 0) {
-    // The next process does not know these, and the server still has them in the queue.
-    const open = [...unreported].map(([id, report]) => `${id} (${report.outcome})`).join(", ");
-    console.error(`outreach-sender: stopped with undelivered reports, a restart can send these again: ${open}`);
+    // The next process does not know these, and the server still has them in the queue. Name them
+    // before the last try, because systemd can kill the process while it waits for an answer.
+    const list = () => [...unreported].map(([id, report]) => `${id} (${report.outcome})`).join(", ");
+    console.error(`outreach-sender: stopping with undelivered reports, trying once more: ${list()}`);
+    await deliverOpenReports();
+    if (unreported.size === 0) console.log("outreach-sender: all reports delivered");
+    else console.error(`outreach-sender: stopped with undelivered reports, a restart can send these again: ${list()}`);
   }
 }

@@ -33,7 +33,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
  * RK9-1411: the wait for the reply to the whole message. The server may already
  * have accepted the mail while it still scans or signs it, and a timeout here is
  * reported as a retry, so the same mail would go out twice. RFC 5321 asks for a
- * long wait in this step; this one still fits in `HANDOUT_LEASE_PER_ITEM_MS`.
+ * long wait in this step (10 minutes).
  */
 const DEFAULT_FINAL_REPLY_TIMEOUT_MS = 60_000;
 

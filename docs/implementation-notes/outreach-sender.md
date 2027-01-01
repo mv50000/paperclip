@@ -315,19 +315,22 @@ script only reads the environment.
 - **A known message is not sent.** The daemon remembers every mail that Postfix
   accepted and every outcome that the server does not know yet. When such a
   message is in the queue again, the daemon repeats the report instead.
+- **An undelivered report ends the batch.** The daemon sends nothing more on an
+  old answer of the server. The next poll decides what is still due.
 - **The final SMTP reply has 60 seconds**, not 15. Postfix may have accepted the
   mail while it still signs it, and a timeout is reported as a retry.
 
 Known limits:
 
 - The memory ends with the process. On SIGTERM the daemon interrupts its pause,
-  tries the open reports once more and logs `stopped with undelivered reports`
-  with the ids. A crash or a SIGKILL at that moment can still cause one repeat.
+  logs `stopping with undelivered reports` with the ids and tries those reports
+  once more. After a crash or a SIGKILL each open report can cause one repeat.
 - If the connection breaks after the whole message was sent and before the final
   reply, nobody knows whether Postfix has the mail. The daemon reports a retry,
   so the mail can go out twice.
-- A failure whose answer was lost is counted twice in `attempts`. The message
-  then gives up one try earlier.
+- The server cannot recognise a repeated report. A temporary failure whose
+  answers were lost is counted once per report, so the message can reach
+  `MAX_SEND_ATTEMPTS` after one real try and is then never sent.
 
 Coverage: `outreach-sender-daemon.test.ts` (stubbed API, and the real routes on
 embedded PG). The daemon on rk9-prod must be rebuilt and installed separately.
