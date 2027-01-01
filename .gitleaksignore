@@ -141,3 +141,69 @@ d66acb7ac157c3db2e1d389de4513a7809977725:server/src/services/connectors/slack/ev
 a590ab769d32be6e8912de1ac169eb7bdc398fb7:packages/paperclip-runner/src/contracts/provider-trace-file-sink.test.ts:private-key:22
 a590ab769d32be6e8912de1ac169eb7bdc398fb7:packages/paperclip-runner/runner/crates/runner-core/src/durable/state.rs:private-key:2620
 a590ab769d32be6e8912de1ac169eb7bdc398fb7:packages/paperclip-runner/runner/crates/runner-core/src/durable/state.rs:private-key:2654
+#
+# v2026.1106.0 (RK9-705): all in upstream commits, none in the fork's own commits.
+# test canaries and a UI setting key; no real credential.
+341b622604b639b056fc58b10e2dd3312d40385c:ui/src/pages/InstanceExperimentalSettings.tsx:generic-api-key:316
+505e1a5582175a1ca835f4ae4fc9091fa451cb20:tests/runner-e2e/redaction.test.ts:generic-api-key:11
+ac9459bae3329395f10bc81c638a374eef152baa:server/src/__tests__/agent-observability.test.ts:generic-api-key:38
+e5351b240a4a07bce7d8352ae9c8352e48001fd5:server/src/services/native-runtime/plugin-runner-probe.test.ts:generic-api-key:199
+# copilot profile fixtures: SHA-256 digests of source files and API state, not credentials.
+05f7079ecb2ee28d64715fd18e60b43e2d2fa989:packages/paperclip-runner/test/fixtures/copilot-profile-v50-identity.json:generic-api-key:70
+0a5f1546ee53627f2e86db365db602ce500a5c3b:packages/paperclip-runner/test/fixtures/copilot-profile-v56-identity.json:generic-api-key:71
+0a5f1546ee53627f2e86db365db602ce500a5c3b:packages/paperclip-runner/test/fixtures/copilot-profile-v57-identity.json:generic-api-key:72
+2a5a323e570bf3cae70b1ec898a0786b6e61fc65:packages/paperclip-runner/test/fixtures/copilot-profile-v51-identity.json:generic-api-key:71
+505e1a5582175a1ca835f4ae4fc9091fa451cb20:packages/paperclip-runner/test/fixtures/copilot-profile-v48-identity.json:generic-api-key:69
+505e1a5582175a1ca835f4ae4fc9091fa451cb20:packages/paperclip-runner/test/fixtures/copilot-profile-v49-identity.json:generic-api-key:69
+734c26533914511f943db8ea5a416277b5625af3:packages/paperclip-runner/test/fixtures/copilot-profile-v58-identity.json:generic-api-key:72
+7c247243e5dcc9b6369aa360551bc500c9860bad:tests/runner-e2e/fixtures/copilot-context-permission-v26.json:generic-api-key:9
+d855e550ad8d2a267312983f26457aabf5393c3a:packages/paperclip-runner/test/fixtures/copilot-profile-v43-identity.json:generic-api-key:69
+d855e550ad8d2a267312983f26457aabf5393c3a:packages/paperclip-runner/test/fixtures/copilot-profile-v44-identity.json:generic-api-key:69
+d855e550ad8d2a267312983f26457aabf5393c3a:packages/paperclip-runner/test/fixtures/copilot-profile-v47-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v14-candidate-historical-identity.json:generic-api-key:42
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v15-candidate-historical-identity.json:generic-api-key:42
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v16-candidate-historical-identity.json:generic-api-key:42
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v17-candidate-historical-identity.json:generic-api-key:43
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v18-candidate-historical-identity.json:generic-api-key:44
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v19-candidate-historical-identity.json:generic-api-key:47
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v20-candidate-historical-identity.json:generic-api-key:57
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v21-identity.json:generic-api-key:59
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v22-identity.json:generic-api-key:64
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v23-identity.json:generic-api-key:65
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v24-identity.json:generic-api-key:67
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v25-identity.json:generic-api-key:67
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v26-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v27-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v28-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v29-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v30-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v32-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v33-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v34-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v35-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v36-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v37-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v38-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v39-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v40-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v41-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v42-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v45-identity.json:generic-api-key:69
+df80616d98119cbf5abd40549794d9980a5fabf6:packages/paperclip-runner/test/fixtures/copilot-profile-v46-identity.json:generic-api-key:69
+dff63551fe07934a82a0942e502adba3fcbb08ca:packages/paperclip-runner/test/fixtures/copilot-profile-v53-identity.json:generic-api-key:71
+e5351b240a4a07bce7d8352ae9c8352e48001fd5:packages/paperclip-runner/test/fixtures/copilot-profile-v52-identity.json:generic-api-key:71
+eece07a7470453c1882a5c75e428eb7107f0af4e:packages/paperclip-runner/test/fixtures/copilot-profile-v54-identity.json:generic-api-key:71
+eece07a7470453c1882a5c75e428eb7107f0af4e:packages/paperclip-runner/test/fixtures/copilot-profile-v55-identity.json:generic-api-key:71
+# documentation: example idempotency keys and the access map's prose.
+4145b5048a942fcd098643ee390c58657ed1d26f:maps/agent-access-map/tasks.md:generic-api-key:265
+505e1a5582175a1ca835f4ae4fc9091fa451cb20:skills/paperclip/references/cases.md:generic-api-key:140
+505e1a5582175a1ca835f4ae4fc9091fa451cb20:skills/paperclip/references/cases.md:generic-api-key:189
+# sidebar startup evidence: git commit hash of the API source (apiSourceAtCollection).
+3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:1413
+3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:1853
+3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:2293
+3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:533
+3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:93
+3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:973
+# GitHub chat setup test: PEM header around the text fixture-only.
+5245959023e48ceec20fab2e656b14c7b4e438a7:ui/src/pages/apps/chat/GitHubChatSetup.test.tsx:private-key:315

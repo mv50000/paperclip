@@ -16,6 +16,7 @@ Tämä dokumentti on hyväksyntäportti: jokainen porras (ks. `doc/UPSTREAM-UPGR
 | Freeze päivitetty (porras 720, RK9-314) | `7a2ceba55` (2026-09-27, PR #129 merge), commitit 181–190 alla |
 | Freeze päivitetty (porras 817→831, RK9-316) | `917ae45d8` (2026-09-27, portaan 831 pre-SHA). Välissä vain 817:n seitsemän sovituscommittia (`c38f350c`…`13a76a70`, RK9-315); niitä ei lisätty taulukkoon, koska ne kuuluvat 817:n konfliktilokiin. |
 | Freeze päivitetty (porras 1023, RK9-701) | `0b9a49423aebc02f8b29b0d18e552f641442d9ae` (2026-11-12, PR #298 merge = portaan 1023 pre-SHA) |
+| Freeze päivitetty (porras 1106, RK9-705) | `a93e8e206` (2026-12-31, PR #321 merge = portaan 1106 pre-SHA). Välin 274 fork-committia: `git log --no-merges --oneline 0b9a49423..a93e8e206` |
 | Forkin haarautumiskohta upstreamista | `d0bdbe11a9624435b6dca3968389bd59c6a559a2` (`canary/v2026.428.0-canary.1`) |
 | Ei-merge-committeja `d0bdbe11a..origin/master` | 142 (9ed8e7704), 159 (3e7ff9320) |
 | Upstream `upstream/master` fetch-hetkellä | `7f3c06dac` (2026-09-25) |
@@ -933,6 +934,62 @@ Testisovitukset:
 - `.github/workflows/pr.yml`: uusi `general-workspaces-c`-lane. `run-vitest-stable.mjs` siirsi db-projektin omaan laneensa, eikä forkin PR-CI ajanut `@paperclipai/db`-testejä lainkaan (puute oli jo masterilla). Paikallisesti 55/55 tiedostoa, 259 testiä.
 - Uudet fork-testit: `heartbeat-rk9-gates.test.ts` (12: pause startNext/claim- ja timer-poluilla, yrityspause, human proxy, globaali raja ja round-robin, knowledge-injektio adapterin kontekstiin ja virhe ilman kaatumista, taint-hookin paikka native review -haaran ulkopuolella), `budgets-boundary-rk9.test.ts` (5), `nosto-private-issue-visibility-leaks-rk9.test.ts` (10), `rk9-agent-pause.test.ts` (lifecycle-pito ja riskin pause/resume). Lisätty `fork-tests.txt`:iin, samoin valmistelutiketin `nosto-budget-unpriced-usage-rk9.test.ts` ja `nosto-full-auto-defaults-rk9.test.ts`.
 - Review 13.11.2026: `budgets-pending-accounting-rk9.test.ts` (7: kuititon ajo ei lukitse budjettia, 15 min kirjaus), `agent-identity-taint-rk9.test.ts` (2: taint-ajo ei saa `PAPERCLIP_AGENT_PRIVATE_KEY`:tä) ja `rk9-coord-actors-routes.test.ts`:n yksityisen issuen tapaus. `cost-data-quality.test.ts`:n kaksi kiinteän päivämäärän tapausta käyttävät valekelloa. Ks. `defaults-hardening.md`, porras 1023.
+
+## Konfliktit portaassa 1106 (`origin/master` `a93e8e206` + `v2026.1106.0`, RK9-705)
+
+Porras 4 (1023 → 1106). 57 konfliktitiedostoa, 515 upstream-committia ja 41 upstream-migraatiota (0334–0374). Uutta fork-migraatiota ei tullut; seuraava vapaa numero on yhä 9018.
+Lista on tarkistettavissa: `git merge-tree --write-tree --name-only a93e8e206 v2026.1106.0`.
+
+| Tiedosto | Kumman puoli | Miksi |
+|---|---|---|
+| `packages/db/src/migrations/meta/_journal.json` | molemmat | upstream 0000–0374 ja slot `0126` paikallaan, sitten `9000`–`9017` (idx 375–392). 392 entryä = 392 tiedostoa. Yhtään ajettua migraatiota ei numeroitu uudelleen; historia tunnistetaan hashista. |
+| `packages/db/src/schema/index.ts`, `packages/shared/src/index.ts`, `packages/shared/src/validators/index.ts` | molemmat | upstreamin exportit ensin, forkin lohko perässä |
+| `pnpm-lock.yaml` | upstream + `pnpm install` | forkin riippuvuudet pidettiin masterin versioissa (`client-sesv2` 3.1141.0, `mailparser` 3.9.28, `@types/mailparser` 3.4.6, `mdast` 2.0.3) |
+| `server/src/app.ts` | molemmat | upstream poisti pipeline-reitit; fork antaa `systemPause`n rutiinireiteille |
+| `server/src/index.ts` | molemmat | upstreamin rutiinitilan täsmäytys ja `unregisterTerminalWorkspaceProbe`; forkin `systemPause` ja coord-palvelujen pysäytys |
+| `server/src/middleware/http-log-policy.ts` | molemmat | kummankin hiljaiset reitit |
+| `server/src/routes/agents.ts` | molemmat | importit; fork normalisoi uuden agentin `runtimeConfig`in adapterin mukaan; kummankin rollback-vartija |
+| `server/src/services/agent-hiring.ts`, `built-in-agents.ts`, `companies.ts` | molemmat | importit ja ehdot yhdistetty |
+| `server/src/services/budgets.ts` | molemmat | upstreamin pending- ja unpriced-ehdot; fork pitää `RK9_PENDING_ACCOUNTING_BLOCKS = false` (RK9-701) |
+| `server/src/services/run-cost-accounting.ts` | molemmat | upstreamin deadline-ohjattu työ + forkin 15 min kirjaus ilman kuittia; uusi `nextRunAt` herättää työn, kun 15 min täyttyy |
+| `server/src/services/heartbeat.ts` | upstream + forkin portit | upstream siirsi koodia moduuleihin; system pause, yrityspause, globaali ajoraja, RK9-1093-ohitus ja knowledge-injektio säilyvät |
+| `server/src/services/heartbeat/queue.ts` | molemmat | forkin pause tarkistetaan ensin, sitten upstreamin case-handoff-ehdot |
+| `server/src/services/issue-execution-policy.ts` | upstream + forkin `outcomeRequirements` | upstream normalisoi jäljelle jäävän policyn uudelleen |
+| `server/src/services/native-runtime/native-codex-runner.ts` | molemmat | importit ja ehdot |
+| `server/src/services/tool-access-policy.ts` | molemmat | upstreamin nopeusrajan argumentit välitetään; forkin taint-portti (RK9-319) kietoo yhä päätöksen |
+| `packages/adapter-utils/src/acpx-engine/execute.ts`, `execute.test.ts` | molemmat | upstreamin istuntologiikka + forkin env-suodatin |
+| `packages/adapter-utils/src/acpx-engine/{composed-run,settlement,startup,turn}-characterization.test.ts` | upstream (poistettu) | upstream korvasi testit; forkin muutos koski vain poistettuja tapauksia |
+| `packages/paperclip-runner/{spec,generated}/capability/*`, `docs/capability-contract.md` | upstream, generoitu uudelleen | SKILL.md:n rivinumerot siirretty forkin riveille |
+| `ui/src/App.tsx`, `ui/src/components/StatusBadge.tsx`, `ui/src/pages/Routines.tsx` | molemmat | upstreamin reitit ja tilat + forkin sivut ja pause-näkymä |
+| `.github/workflows/pr.yml` | fork | forkin runner-vivut; fork-base-commit päivitetty (`d69631b01`) |
+| `.github/workflows/release.yml`, `release-smoke.yml`, `release-verify.yml` | upstream + forkin vivut | `publish_canary` pysyy `if: false`, Runnerin chaos-evalit pysyvät pois |
+| `.github/workflows/docker-runner-check.yml`, `pr-trusted.yml`, `runner-full-stack-e2e.yml` | fork (poistettu) | fork poisti ne aiemmin (RK9-317) |
+| `doc/DEVELOPING.md` | molemmat | kummankin osiot |
+| `scripts/__tests__/{e2e-shard,release-verify-workflow,run-vitest-stable-shard}.test.mjs` | molemmat | upstreamin tapaukset; poistettujen workflowjen testit ohitetaan |
+| `server/src/__tests__/{chat-project-tools,companies-service,company-portability,dot-runner,heartbeat-process-recovery,http-log-redaction,issue-agent-mutation-ownership-routes,issue-closed-workspace-routes,routines-service,server-startup-feedback-export}.test.ts` | molemmat | upstreamin tapaukset + forkin portit ja grantit |
+| `server/src/services/heartbeat/{queue,scheduling}.test.ts`, `native-runtime/runner-api.integration.test.ts` | molemmat | avoimet forkin portit testiriippuvuuksina |
+| `tests/e2e/legacy-failure-continuation.spec.ts` | molemmat | upstreamin kulku + forkin fixture; Retry-tapauksissa historiallinen ajo on viimeisin, koska Retry jää muuten jumiin perutun ajon takia (RK9-1420) |
+
+Uudet upstream-workflowt, joita fork ei ota: `ci-profile.yml` (lähettää CI-tietoa Honeycombiin), `ci-routing.yml` ja `ci-work-benchmark.yml`. Niiden testit ohitetaan, kun tiedosto puuttuu.
+
+Fork-koodin muutokset (ei konfliktia):
+
+- **Runner-portti.** Upstream tekee Paperclip Runnerista uusien Claude-, Codex-, OpenCode- ja Pi-agenttien oletuksen eikä kysy `enableNativeRunner`ia. Fork palauttaa portin, ks. `defaults-hardening.md`.
+- **Taitolähteiden automaattihaku.** Upstream lukee GitHubia itsestään. Forkissa haku on pois päältä, ks. `defaults-hardening.md`.
+- `heartbeat/execution-configuration.ts`: taint-ajo ei saa agentin yksityistä avainta (RK9-319). Upstream siirsi kohdan uuteen moduuliin.
+- `recovery/service.ts`: RK9-702:n kuollut lohko poistui. Muut vartijat säilyvät; `reconcileLegacyContinuation` on yhä käytössä (`run-completion.ts`).
+- `middleware/auth.ts`: upstreamin uusi 403-vastaus käyttää forkin parametrinimeä `res`.
+- `server/src/dev-native-runner-status.ts`: `pnpm dev:once` vaatii Runnerin binäärin vain, kun kytkin on päällä tai kannassa on kesken jäänyt Runner-ajo. Upstream vaati sen jokaisella tuetulla alustalla, ja tuotannossa ei ole `cargo`a.
+- `server/src/config.ts`: työtilojen siivous 7 vrk ja tiivistys opt-in, kuten ennen porrasta 1106.
+
+Testisovitukset:
+
+- `nosto-private-issue-visibility-rk9.test.ts`: `FORK_BASE_COMMIT = "d69631b01b"`, baseline luotu uudelleen (66 uutta ja 3 poistunutta upstream-tiedostoa). Fork-lista ei muuttunut.
+- Budjettipysäytys toimitetaan nyt commitin jälkeen omana työnä. `budgets-boundary-rk9.test.ts` kutsuu `deliverBudgetEnforcement`ia.
+- Clauden uusi oletusmalli `claude-opus-5-5` vaatii CLI:n 2.1.280. Valeclaudea käyttävät testit valitsevat mallin itse tai vastaavat `--version`-kutsuun.
+- `project-skill-sources.test.ts`: automaattihaku kytketään päälle, koska tiedosto testaa sitä.
+- `heartbeat-process-recovery.test.ts` ("redacts opaque … result") kaatuu, jos sen ajaa `npx`illä: `npx` asettaa `EDITOR=vi`, ja redaktointi piilottaa merkit `vi` sanasta `service`. Aja `pnpm exec vitest`illa.
+- Uudet fork-testit: `skill-source-sync-gate-rk9.test.ts` (5), `dev-native-runner-status-rk9.test.ts` (3) ja Runner-portin tapaukset tiedostoissa `runtime-mode.test.ts`, `agent-runner-selection.test.ts`, `adapter-routes.test.ts`, `agent-adapter-validation-routes.test.ts`, `company-portability.test.ts` ja `built-in-agents.test.ts`.
 
 ## Seuranta: ajonaikaiset commitit ilman automaattista testiä
 

@@ -77,6 +77,7 @@ server/src/services/qmd-mcp-client.test.ts
 server/src/services/qmd-orphan-watchdog.test.ts
 server/src/services/webhook-monitor-alerting.test.ts
 # Lisätty portaassa 512 (RK9-312): freeze 9ed8e7704..3e7ff9320. claude-local-tiedostot ovat upstreamin, forkin RK9-228-tapaukset niissä.
+packages/db/src/client.test.ts
 packages/db/src/migration-dry-run-lib.test.ts
 packages/db/src/migration-fallback.test.ts
 server/src/__tests__/claude-local-adapter-environment.test.ts
@@ -125,3 +126,11 @@ server/src/services/rk9-notify-alert.test.ts
 # RK9-1288: postilaatikon RCPT-koe karsinnassa (oletuksena pois, migraatio 9018). Ks. docs/implementation-notes/outreach-mailbox-probe.md
 server/src/__tests__/outreach-mailbox-probe.test.ts
 server/src/__tests__/outreach-mailbox-probe-db.test.ts
+server/src/services/agent-runner-selection.test.ts
+server/src/services/native-runtime/runtime-mode.test.ts
+server/src/__tests__/adapter-routes.test.ts
+server/src/services/run-cost-accounting.test.ts
+server/src/__tests__/skill-source-sync-gate-rk9.test.ts
+# RK9-705: dev:once ei vaadi cargoa, kun Runner on pois; työtilojen siivouksen oletukset pysyvät ennallaan.
+server/src/__tests__/dev-native-runner-status-rk9.test.ts
+server/src/__tests__/workspace-reaper-cooldown-config.test.ts

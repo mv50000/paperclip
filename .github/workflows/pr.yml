@@ -254,7 +254,7 @@ jobs:
       # one commit instead of the full history. Keep the SHA in sync with the test.
       # RK9_REQUIRE_FORK_BASE on the test step makes a missing commit fail, not skip.
       - name: Fetch fork base commit for the issue visibility inventory
-        run: git fetch --no-tags --depth=1 origin 1b4c803816e82b0265c8422e1a804327a7ed8c54
+        run: git fetch --no-tags --depth=1 origin d69631b01b9c658f80bf8bed389863dce82643e1
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6

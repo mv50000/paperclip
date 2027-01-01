@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../config.ts";
 
 // The terminal-workspace reaper reads PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS.
-// These tests lock the parser contract: the default is 7 days, an explicit 0
+// These tests lock the parser contract: the fork default is 7 days (RK9-705), an explicit 0
 // means immediate reaping, and empty, whitespace-only, negative, or non-numeric
 // values fall back to the default. An empty or whitespace-only value must not
 // become 0, because that would delete terminal workspaces immediately.
@@ -50,5 +50,52 @@ describe("workspace reaper cooldown config parsing", () => {
   it("uses the 7 day default for a non-numeric value", () => {
     vi.stubEnv("PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS", "soon");
     expect(loadConfig().workspaceReaperCooldownDays).toBe(7);
+  });
+});
+
+// The reaper reads PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS and
+// PAPERCLIP_WORKSPACE_COMPACTION_ENABLED. RK9 Custom (RK9-705): compaction is
+// off by default, and only an explicit "true" turns it on. The default delay is
+// then 1 hour, an explicit 0 compacts on the next sweep, and invalid values
+// fall back to the default.
+describe("workspace compaction config parsing", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is off when the variables are not set", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS", undefined);
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_ENABLED", undefined);
+    expect(loadConfig().workspaceCompactionDelayHours).toBeNull();
+  });
+
+  it("uses the 1 hour default when it is on and no delay is set", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_ENABLED", " TRUE ");
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS", undefined);
+    expect(loadConfig().workspaceCompactionDelayHours).toBe(1);
+  });
+
+  it("keeps an explicit 0 and reads fractional hours", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_ENABLED", "true");
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS", "0");
+    expect(loadConfig().workspaceCompactionDelayHours).toBe(0);
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS", " 0.5 ");
+    expect(loadConfig().workspaceCompactionDelayHours).toBe(0.5);
+  });
+
+  it("uses the 1 hour default for empty, negative, or non-numeric values", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_ENABLED", "true");
+    for (const value of ["", "   ", "-2", "later"]) {
+      vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS", value);
+      expect(loadConfig().workspaceCompactionDelayHours).toBe(1);
+    }
+  });
+
+  it("stays off for every value except an explicit true", () => {
+    vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS", "2");
+    for (const value of ["", "false", "no", "1", "yes"]) {
+      vi.stubEnv("PAPERCLIP_WORKSPACE_COMPACTION_ENABLED", value);
+      expect(loadConfig().workspaceCompactionDelayHours).toBeNull();
+    }
   });
 });
