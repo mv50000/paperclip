@@ -1,6 +1,8 @@
 // RK9-1398: the daily send limit against a real Postgres. The limiter read the
 // counter in the shape of another driver, got 0 every time and never stopped a
 // send. Only the mail provider is replaced here.
+// RK9-1410: system mail has its own quotas, and a send that the provider checks
+// stop uses no quota. These tests go through the real senders.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +13,8 @@ import {
   emailOutboundAudit,
   emailRateLimits,
   emailRoutes,
+  emailTemplates,
+  issues,
   rk9EmailMessages,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
@@ -18,14 +22,17 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.t
 const providerSend = vi.hoisted(() => vi.fn());
 vi.mock("../services/email/provider.js", () => ({ createMailProvider: () => ({ send: providerSend }) }));
 
-import { createEmailService } from "../services/email/index.ts";
+import { maybeSendAutoReply } from "../services/email/auto-reply.ts";
+import { startDeliverabilityMonitor } from "../services/email/deliverability-monitor.ts";
+import { startEmailEscalationCron } from "../services/email/escalation.ts";
+import { createEmailService, type SendEmailInput } from "../services/email/index.ts";
 import { COMPANY_AGENT_SENTINEL } from "../services/email/rate-limiter.ts";
 
 describe("daily e-mail limit", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   const companyId = randomUUID();
-  const [agentA, agentB] = [randomUUID(), randomUUID()];
+  const [agentA, agentB, templateId] = [randomUUID(), randomUUID(), randomUUID()];
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-email-rate-limit-");
@@ -34,11 +41,16 @@ describe("daily e-mail limit", () => {
     await db.insert(agents).values(
       [agentA, agentB].map((id) => ({ id, companyId, name: id, role: "general", adapterType: "process" })),
     );
-    await db.insert(emailRoutes).values({ companyId, localPart: "tuki", domain: "saatavilla.fi", routeKey: "tuki" });
+    await db.insert(emailRoutes).values(
+      ["tuki", "noreply"].map((key) => ({ companyId, localPart: key, domain: "saatavilla.fi", routeKey: key })),
+    );
+    await db.insert(emailTemplates).values({ id: templateId, companyId, key: "generic", bodyMdTpl: "Kiitos viestistä." });
   }, 120_000);
 
   beforeEach(async () => {
-    for (const table of [emailRateLimits, emailOutboundAudit, rk9EmailMessages, companyEmailConfig]) await db.delete(table);
+    for (const table of [emailRateLimits, emailOutboundAudit, rk9EmailMessages, issues, companyEmailConfig]) {
+      await db.delete(table);
+    }
     providerSend.mockReset();
     providerSend.mockImplementation(async () => ({ ok: true, providerMessageId: randomUUID() }));
   });
@@ -48,18 +60,18 @@ describe("daily e-mail limit", () => {
     await tempDb?.cleanup();
   });
 
-  const setLimits = (maxPerAgentPerDay: number, maxPerCompanyPerDay: number) =>
+  const setLimits = (maxPerAgentPerDay: number, maxPerCompanyPerDay: number, mailProvider = "ses") =>
     db.insert(companyEmailConfig).values({
       companyId,
       primaryDomain: "saatavilla.fi",
       sendingDomain: "saatavilla.fi",
-      mailProvider: "ses",
+      mailProvider,
       status: "verified",
       maxPerAgentPerDay,
       maxPerCompanyPerDay,
     });
 
-  const send = (agentId: string | null) =>
+  const send = (agentId: string | null, extra: Partial<SendEmailInput> = {}) =>
     createEmailService(db).sendEmail({
       companyId,
       agentId,
@@ -68,10 +80,66 @@ describe("daily e-mail limit", () => {
       to: ["asiakas@example.com"],
       subject: "Hei",
       bodyMarkdown: "Hei",
+      ...extra,
     });
 
   const counts = async () =>
     Object.fromEntries((await db.select().from(emailRateLimits)).map((row) => [row.agentId, row.count]));
+
+  const insertMail = async (values: Partial<typeof rk9EmailMessages.$inferInsert>) => {
+    const [row] = await db
+      .insert(rk9EmailMessages)
+      .values({
+        companyId,
+        direction: "inbound",
+        providerMessageId: randomUUID(),
+        fromAddress: "asiakas@example.com",
+        toAddresses: ["tuki@saatavilla.fi"],
+        routeKey: "tuki",
+        status: "received",
+        receivedAt: new Date(),
+        ...values,
+      })
+      .returning({ id: rk9EmailMessages.id });
+    return row.id;
+  };
+
+  const autoReply = async (fromAddress: string) =>
+    maybeSendAutoReply(db, createEmailService(db), {
+      companyId,
+      inboundMessageId: await insertMail({ fromAddress }),
+      routeKey: "tuki",
+      fromAddress,
+      subject: "Kysymys",
+      templateId,
+    });
+
+  /** Twenty bounced sends are enough for the monitor to alert. */
+  const runAlert = async () => {
+    for (let i = 0; i < 20; i++) await insertMail({ direction: "outbound", status: "bounced" });
+    const monitor = startDeliverabilityMonitor(db, createEmailService(db), { ceoEmail: "johto@example.com" });
+    await monitor.runNow();
+    monitor.stop();
+  };
+
+  const insertOverdueMail = async (hours = 48) => {
+    const [issue] = await db.insert(issues).values({ companyId, title: "Apua", status: "todo" }).returning();
+    return insertMail({ issueId: issue.id, receivedAt: new Date(Date.now() - hours * 3600 * 1000) });
+  };
+
+  const runEscalation = async () => {
+    const cron = startEmailEscalationCron(db, createEmailService(db), { ceoEmail: "johto@example.com" });
+    await cron.runNow();
+    cron.stop();
+  };
+
+  /** The first word of each subject that reached the provider. */
+  const sentSubjects = () => providerSend.mock.calls.map(([mail]) => (mail.subject as string).split(" ")[0]);
+
+  const refusedScopes = async () =>
+    (await db.select().from(emailOutboundAudit))
+      .filter((row) => row.status === "blocked_rate_limit")
+      .map((row) => row.errorCode);
 
   it("stops the third send of an agent when the agent limit is 2", async () => {
     await setLimits(2, 500);
@@ -99,5 +167,102 @@ describe("daily e-mail limit", () => {
     const results = await Promise.all(Array.from({ length: 8 }, () => send(agentA)));
     expect(results.filter((result) => result.ok)).toHaveLength(2);
     expect(providerSend).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps agent mail, escalations and alerts going when the auto-reply quota is full", async () => {
+    await setLimits(50, 5); // one auto-reply, one escalation and one alert per day
+    expect(await autoReply("eka@example.com")).toEqual({ sent: true });
+    expect(await autoReply("toka@example.com")).toEqual({ sent: false, reason: "rate_limit" });
+    expect(await refusedScopes()).toEqual(["auto_reply"]);
+
+    for (let i = 0; i < 5; i++) expect(await send(agentA)).toMatchObject({ ok: true });
+    await insertOverdueMail();
+    await runEscalation();
+    await runAlert();
+    expect(sentSubjects().slice(-2)).toEqual(["[Eskalaatio]", "[Hälytys]"]);
+  });
+
+  it("sends system mail when the company quota is full", async () => {
+    await setLimits(50, 1);
+    expect(await send(agentA)).toMatchObject({ ok: true });
+    expect(await send(agentA)).toMatchObject({ reason: "rate_limit", scope: "company" });
+
+    await insertOverdueMail();
+    await runEscalation();
+    await runAlert();
+    expect(await autoReply("eka@example.com")).toEqual({ sent: true });
+    expect(sentSubjects()).toEqual(["Hei", "[Eskalaatio]", "[Hälytys]", "Re:"]);
+  });
+
+  it("stops escalations at their own quota, keeps the rest for later and leaves the alerts alone", async () => {
+    await setLimits(50, 5);
+    const newer = [await insertOverdueMail(30), await insertOverdueMail(40)];
+    await insertOverdueMail(72);
+    await runEscalation();
+    expect(sentSubjects()).toEqual(["[Eskalaatio]"]);
+    // The first refusal ends the tick of this company: one audit row, not one per message.
+    expect(await refusedScopes()).toEqual(["escalation"]);
+    const waiting = (await db.select().from(rk9EmailMessages)).filter((m) => m.direction === "inbound" && !m.escalatedAt);
+    // The oldest message went first.
+    expect(waiting.map((m) => m.id).sort()).toEqual(newer.sort());
+
+    await runAlert();
+    expect(sentSubjects()).toEqual(["[Eskalaatio]", "[Hälytys]"]);
+  });
+
+  it("answers one sender at most once a day, also at the same moment and from a tagged address", async () => {
+    await setLimits(50, 500);
+    const results = await Promise.all(
+      ["Asiakas@example.com", "asiakas@example.com", "asiakas+1@example.com", "asiakas+2@example.com"].map(autoReply),
+    );
+    expect(results.filter((result) => result.sent)).toHaveLength(1);
+    expect(await autoReply("asiakas@example.com")).toEqual({ sent: false, reason: "rate_limit" });
+    expect(await refusedScopes()).toEqual(Array(4).fill("recipient"));
+
+    // A refused reply uses nothing of the shared quota, and another sender still gets an answer.
+    expect(await autoReply("muu@example.com")).toEqual({ sent: true });
+    expect((await counts())["00000000-0000-0000-0000-000000000001"]).toBe(2);
+  });
+
+  it("does not let an API caller reach a system quota through the template key", async () => {
+    await setLimits(50, 1);
+    expect(await send(agentA)).toMatchObject({ ok: true });
+    for (const templateKey of ["auto_reply.generic", "system.escalation", "system.deliverability_alert"]) {
+      expect(await send(agentA, { templateKey })).toMatchObject({ reason: "rate_limit", scope: "company" });
+    }
+  });
+
+  it("uses no quota when the send stops at the provider checks", async () => {
+    await setLimits(50, 500, "resend"); // the company has no resend.api_key secret
+    expect(await send(agentA)).toEqual({ ok: false, reason: "missing_api_key" });
+    expect(await autoReply("eka@example.com")).toEqual({ sent: false, reason: "missing_api_key" });
+    expect(await counts()).toEqual({});
+  });
+
+  it("gives the quota back when the provider refuses the send", async () => {
+    await setLimits(1, 1);
+    providerSend.mockResolvedValue({ ok: false, status: 400, errorCode: "MessageRejected", errorMessage: null });
+    expect(await send(agentA)).toMatchObject({ ok: false, reason: "provider_error" });
+    expect(await autoReply("eka@example.com")).toEqual({ sent: false, reason: "provider_error" });
+    expect(Object.values(await counts())).toEqual([0, 0, 0, 0]);
+
+    providerSend.mockImplementation(async () => ({ ok: true, providerMessageId: randomUUID() }));
+    expect(await send(agentA)).toMatchObject({ ok: true });
+    expect(await autoReply("eka@example.com")).toEqual({ sent: true });
+  });
+
+  it("keeps the quota used when the mail may have left", async () => {
+    await setLimits(1, 500);
+    providerSend.mockResolvedValue({ ok: false, status: 502, errorCode: "TimeoutError", errorMessage: null });
+    expect(await send(agentA)).toMatchObject({ ok: false, reason: "provider_error" });
+    expect(await send(agentA)).toMatchObject({ reason: "rate_limit", scope: "agent" });
+  });
+
+  it("sends nothing at all when the company limit is 0", async () => {
+    await setLimits(50, 0);
+    expect(await send(agentA)).toMatchObject({ reason: "rate_limit", scope: "company" });
+    expect(await autoReply("eka@example.com")).toEqual({ sent: false, reason: "rate_limit" });
+    await runAlert();
+    expect(providerSend).not.toHaveBeenCalled();
   });
 });

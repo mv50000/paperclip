@@ -76,9 +76,12 @@ export class SesProvider implements MailProvider {
       return { ok: true, providerMessageId: id };
     } catch (err) {
       const e = err as { name?: string; $metadata?: { httpStatusCode?: number }; message?: string };
+      // RK9-1410: no credentials means that no request left, so this is a
+      // refusal (4xx), not an unknown outcome. The orchestrator then returns the quota.
+      const fallback = e.name === "CredentialsProviderError" ? 401 : 502;
       return {
         ok: false,
-        status: e.$metadata?.httpStatusCode ?? 502,
+        status: e.$metadata?.httpStatusCode ?? fallback,
         errorCode: e.name ?? null,
         errorMessage: e.message ?? null,
       };

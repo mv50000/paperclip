@@ -10,7 +10,7 @@
 // Persistence: `rk9_email_messages.escalated_at` is the marker. Set it BEFORE
 // sending so a restart in the middle does not double-escalate.
 
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -20,7 +20,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import type { EmailService } from "./index.js";
+import type { EmailService, SendEmailResult } from "./index.js";
 
 const DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 export const DEFAULT_CEO_EMAIL = process.env.PAPERCLIP_CEO_EMAIL ?? "mikko-ville.lahti@rk9.fi";
@@ -76,7 +76,9 @@ async function findCandidates(db: Db): Promise<EscalationCandidate[]> {
         // received_at + escalate_after_hours hours <= now()
         sql`${rk9EmailMessages.receivedAt} + (${emailRoutes.escalateAfterHours} * interval '1 hour') <= now()`,
       ),
-    );
+    )
+    // The oldest first: the daily quota may not be enough for all (RK9-1410).
+    .orderBy(asc(rk9EmailMessages.receivedAt));
 
   // Filter: issue must still be open (not done, not cancelled).
   return rows
@@ -106,7 +108,7 @@ async function escalateOne(
   service: EmailService,
   candidate: EscalationCandidate,
   ceoEmail: string,
-): Promise<void> {
+): Promise<SendEmailResult> {
   // Mark escalated_at FIRST to prevent double-fire on a restart mid-flight.
   await db
     .update(rk9EmailMessages)
@@ -143,6 +145,7 @@ async function escalateOne(
     subject: `[Eskalaatio] ${candidate.subject ?? "Saapunut sähköposti"}`,
     bodyMarkdown: body,
     templateKey: "system.escalation",
+    quota: "escalation",
   });
 
   if (!result.ok) {
@@ -168,6 +171,7 @@ async function escalateOne(
       "escalation sent",
     );
   }
+  return result;
 }
 
 export interface EmailEscalationCronHandle {
@@ -187,8 +191,13 @@ export function startEmailEscalationCron(
   async function tick() {
     try {
       const candidates = await findCandidates(db);
+      // RK9-1410: a company whose quota is full waits for a later tick. Without
+      // this, a flood of inbound mail writes one audit row per message per tick.
+      const limited = new Set<string>();
       for (const c of candidates) {
-        await escalateOne(db, service, c, ceoEmail);
+        if (limited.has(c.companyId)) continue;
+        const result = await escalateOne(db, service, c, ceoEmail);
+        if (!result.ok && result.reason === "rate_limit") limited.add(c.companyId);
       }
     } catch (err) {
       logger.error({ err }, "email escalation cron tick failed");

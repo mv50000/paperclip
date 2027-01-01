@@ -1,58 +1,110 @@
 // Postgres-backed daily token-bucket. The window is the UTC date for the call;
-// each (companyId, agentId, windowStart) row holds the day's count. Atomic
-// `INSERT ... ON CONFLICT DO UPDATE RETURNING` increments and returns the post-
-// increment value; if it exceeds the limit we roll back by decrementing again
-// and report the hit. The "company-level" counter uses the sentinel agent id
+// each (companyId, agentId, windowStart) row holds one bucket's count. A single
+// conditional upsert takes a token only while the count is under the limit, so
+// sends at the same moment cannot go over it.
+//
+// A bucket that is not an agent uses a fixed or derived id in the `agent_id`
+// column, which has no foreign key. The "company-level" counter uses
 // COMPANY_AGENT_SENTINEL.
+//
+// RK9-1410: mail that nobody in the company asked for (auto-replies,
+// escalations, alerts) has its own buckets. An outsider can trigger the first
+// two, so they must not use up the company's quota or each other's.
 
+import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 export const COMPANY_AGENT_SENTINEL = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Buckets for system mail. `share` is the daily limit as a part of the
+ * company's `max_per_company_per_day`, on top of that quota: 100, 50 and 50
+ * with the default of 500. A company with the limit 0 sends nothing at all.
+ */
+const RESERVED_QUOTAS = {
+  auto_reply: { key: "00000000-0000-0000-0000-000000000001", share: 0.2 },
+  escalation: { key: "00000000-0000-0000-0000-000000000002", share: 0.1 },
+  alert: { key: "00000000-0000-0000-0000-000000000003", share: 0.1 },
+} as const;
+
+export type ReservedQuota = keyof typeof RESERVED_QUOTAS;
+
+/** One address gets at most this many auto-replies from a company per day. */
+const AUTO_REPLIES_PER_RECIPIENT_PER_DAY = 1;
+
+interface Bucket<Scope extends string> {
+  scope: Scope;
+  key: string;
+  limit: number;
+}
+
+export type RateLimitDecision<Scope extends string = "agent" | "company"> =
+  /** `release` gives the tokens back. Call it only when it is certain that no mail left. */
+  | { ok: true; release: () => Promise<void> }
+  | { ok: false; scope: Scope; limit: number };
 
 function todayWindowStart(now: Date = new Date()): Date {
   const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   return d;
 }
 
-async function bumpAndCheck(
+async function takeToken(
   db: Db,
   companyId: string,
-  agentKey: string,
-  limit: number,
+  bucket: Bucket<string>,
   windowStart: Date,
-): Promise<{ ok: true; count: number } | { ok: false; count: number }> {
-  // Single atomic upsert; the RETURNING clause gives us the new count.
+): Promise<boolean> {
+  if (bucket.limit <= 0) return false;
+  // No row comes back when the bucket is full.
   const result = await db.execute(sql`
     INSERT INTO email_rate_limits (company_id, agent_id, window_start, count)
-    VALUES (${companyId}::uuid, ${agentKey}::uuid, ${windowStart.toISOString()}::timestamptz, 1)
+    VALUES (${companyId}::uuid, ${bucket.key}::uuid, ${windowStart.toISOString()}::timestamptz, 1)
     ON CONFLICT (company_id, agent_id, window_start)
     DO UPDATE SET count = email_rate_limits.count + 1
+    WHERE email_rate_limits.count < ${bucket.limit}
     RETURNING count
   `);
   // RK9-1398: postgres-js returns the row array itself, without the `.rows` of
-  // node-postgres. No fallback to 0: that would turn the limit off silently.
-  const [row] = result as unknown as Array<{ count: number }>;
-  const count = Number(row?.count);
-  if (!Number.isInteger(count)) throw new Error("email rate limit: the counter returned no count");
-  if (count > limit) {
-    // Roll back the bump so retries with a different scope still see the right value.
-    await db.execute(sql`
-      UPDATE email_rate_limits
-      SET count = count - 1
-      WHERE company_id = ${companyId}::uuid
-        AND agent_id = ${agentKey}::uuid
-        AND window_start = ${windowStart.toISOString()}::timestamptz
-    `);
-    return { ok: false, count: count - 1 };
-  }
-  return { ok: true, count };
+  // node-postgres. Anything else throws: a silent default would hide a broken limit.
+  const rows = result as unknown as Array<{ count: number }>;
+  if (!Array.isArray(rows)) throw new Error("email rate limit: the counter returned no rows");
+  return rows.length > 0;
 }
 
-export type RateLimitDecision =
-  | { ok: true }
-  | { ok: false; scope: "agent" | "company"; count: number; limit: number };
+async function returnToken(db: Db, companyId: string, key: string, windowStart: Date): Promise<void> {
+  await db.execute(sql`
+    UPDATE email_rate_limits
+    SET count = GREATEST(count - 1, 0)
+    WHERE company_id = ${companyId}::uuid
+      AND agent_id = ${key}::uuid
+      AND window_start = ${windowStart.toISOString()}::timestamptz
+  `);
+}
 
+/** Takes one token from every bucket, or from none of them. */
+async function takeAll<Scope extends string>(
+  db: Db,
+  companyId: string,
+  buckets: Bucket<Scope>[],
+): Promise<RateLimitDecision<Scope>> {
+  // Kept for the release: a send that runs past midnight gives back yesterday's token.
+  const window = todayWindowStart();
+  const taken: string[] = [];
+  const release = async () => {
+    for (const key of taken.splice(0)) await returnToken(db, companyId, key, window);
+  };
+  for (const bucket of buckets) {
+    if (!(await takeToken(db, companyId, bucket, window))) {
+      await release();
+      return { ok: false, scope: bucket.scope, limit: bucket.limit };
+    }
+    taken.push(bucket.key);
+  }
+  return { ok: true, release };
+}
+
+/** The quota of agents and operators: per agent and per company. */
 export async function checkAndConsumeRateLimit(
   db: Db,
   args: {
@@ -62,35 +114,37 @@ export async function checkAndConsumeRateLimit(
     perCompanyPerDay: number;
   },
 ): Promise<RateLimitDecision> {
-  const window = todayWindowStart();
+  return takeAll<"agent" | "company">(db, args.companyId, [
+    ...(args.agentId ? [{ scope: "agent" as const, key: args.agentId, limit: args.perAgentPerDay }] : []),
+    { scope: "company", key: COMPANY_AGENT_SENTINEL, limit: args.perCompanyPerDay },
+  ]);
+}
 
-  if (args.agentId) {
-    const r = await bumpAndCheck(db, args.companyId, args.agentId, args.perAgentPerDay, window);
-    if (!r.ok) {
-      return { ok: false, scope: "agent", count: r.count, limit: args.perAgentPerDay };
-    }
-  }
+/**
+ * Bucket id for one recipient. Version 8 (custom) never equals an agent's
+ * random v4 id. `user+tag@` counts as `user@`, because both reach one mailbox.
+ */
+function recipientKey(address: string): string {
+  const mailbox = address.trim().toLowerCase().replace(/^([^+@]+)\+[^@]*@/, "$1@");
+  const hex = createHash("sha256").update(`auto_reply:${mailbox}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
-  const c = await bumpAndCheck(
-    db,
-    args.companyId,
-    COMPANY_AGENT_SENTINEL,
-    args.perCompanyPerDay,
-    window,
-  );
-  if (!c.ok) {
-    // We already consumed the agent token; release it.
-    if (args.agentId) {
-      await db.execute(sql`
-        UPDATE email_rate_limits
-        SET count = count - 1
-        WHERE company_id = ${args.companyId}::uuid
-          AND agent_id = ${args.agentId}::uuid
-          AND window_start = ${window.toISOString()}::timestamptz
-      `);
-    }
-    return { ok: false, scope: "company", count: c.count, limit: args.perCompanyPerDay };
-  }
-
-  return { ok: true };
+/** The quota of system mail. An auto-reply also has a limit for each recipient. */
+export async function consumeReservedQuota(
+  db: Db,
+  args: { companyId: string; quota: ReservedQuota; to: string[]; perCompanyPerDay: number },
+): Promise<RateLimitDecision<ReservedQuota | "recipient">> {
+  // The recipient comes first: one address that writes a lot then never holds
+  // a token of the shared bucket, not even for a moment.
+  const recipients = args.quota === "auto_reply" ? [...new Set(args.to.map(recipientKey))] : [];
+  const { key, share } = RESERVED_QUOTAS[args.quota];
+  return takeAll<ReservedQuota | "recipient">(db, args.companyId, [
+    ...recipients.map((recipient) => ({
+      scope: "recipient" as const,
+      key: recipient,
+      limit: AUTO_REPLIES_PER_RECIPIENT_PER_DAY,
+    })),
+    { scope: args.quota, key, limit: Math.ceil(args.perCompanyPerDay * share) },
+  ]);
 }

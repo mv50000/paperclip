@@ -2,9 +2,10 @@
 //   1. Look up company_email_config and route (must be 'verified' + known route_key)
 //   2. Validate outbound headers (no CRLF, valid addresses)
 //   3. Check suppression list — any hit blocks the send
-//   4. Atomic rate-limit check (per-agent + per-company)
-//   5. Render markdown → html+text, build From: address
-//   6. Resolve resend.api_key from company secrets
+//   4. Render markdown → html+text
+//   5. Resolve resend.api_key from company secrets, build the provider
+//   6. Atomic rate-limit check (per-agent + per-company, or the reserved quota
+//      of system mail). Given back when the provider refuses the send.
 //   7. Send via the configured provider (createMailProvider; default resend)
 //   8. Persist to rk9_email_messages + email_outbound_audit
 // Each blocking step also writes a row to email_outbound_audit so we have a
@@ -21,7 +22,7 @@ import {
 import { secretService } from "../secrets.js";
 import { logger } from "../../middleware/logger.js";
 import { createMailProvider } from "./provider.js";
-import { checkAndConsumeRateLimit } from "./rate-limiter.js";
+import { checkAndConsumeRateLimit, consumeReservedQuota, type ReservedQuota } from "./rate-limiter.js";
 import { findSuppressed } from "./suppression.js";
 import { buildFromAddress, renderMarkdown, validateOutboundHeaders } from "./render.js";
 import {
@@ -47,13 +48,19 @@ export interface SendEmailInput {
   // from the parent message.
   inReplyToMessageId?: string | null;
   templateKey?: string | null;
+  /**
+   * System mail only: count this send against its reserved quota, not against
+   * the agent and company quotas. Set it in server code. Never take it from a
+   * request or from `templateKey`, which the caller of the API controls.
+   */
+  quota?: ReservedQuota;
 }
 
 export type SendEmailResult =
   /** `queued`: an answer to an outreach reply, which the outreach sender daemon sends in a moment (RK9-1396). */
   | { ok: true; messageId: string; providerMessageId: string; queued?: true }
   | { ok: false; reason: "domain_not_verified" | "suppressed"; addresses?: string[] }
-  | { ok: false; reason: "rate_limit"; scope: "agent" | "company" }
+  | { ok: false; reason: "rate_limit"; scope: "agent" | "company" | "recipient" | ReservedQuota }
   | { ok: false; reason: "header_injection" | "invalid_address"; field: string }
   | { ok: false; reason: "unknown_route_key" }
   | { ok: false; reason: "missing_api_key" }
@@ -215,33 +222,10 @@ export function createEmailService(db: Db): EmailService {
       return { ok: false, reason: "suppressed", addresses: suppressed };
     }
 
-    // 4. Rate limit
-    const rl = await checkAndConsumeRateLimit(db, {
-      companyId: input.companyId,
-      agentId: input.agentId,
-      perAgentPerDay: config.maxPerAgentPerDay,
-      perCompanyPerDay: config.maxPerCompanyPerDay,
-    });
-    if (!rl.ok) {
-      await audit({
-        companyId: input.companyId,
-        agentId: input.agentId,
-        runId: input.runId,
-        fromAddress,
-        toAddresses: input.to,
-        subject: input.subject,
-        templateKey: input.templateKey ?? null,
-        rateLimitHit: true,
-        status: "blocked_rate_limit",
-        errorCode: rl.scope,
-      });
-      return { ok: false, reason: "rate_limit", scope: rl.scope };
-    }
-
-    // 5. Render
+    // 4. Render
     const { html, text } = renderMarkdown(input.bodyMarkdown);
 
-    // 6. Provider credentials. Resend needs a per-company API key from secrets;
+    // 5. Provider credentials. Resend needs a per-company API key from secrets;
     //    SES uses shared AWS creds from the environment (resolved in the factory).
     let resendApiKey: string | undefined;
     if (config.mailProvider === "resend") {
@@ -262,7 +246,7 @@ export function createEmailService(db: Db): EmailService {
       resendApiKey = await secrets.resolveSecretValue(input.companyId, secret.id, "latest");
     }
 
-    // 6.5. Threading headers: when replying, reference the parent's MIME
+    // 5.5. Threading headers: when replying, reference the parent's MIME
     // Message-ID so the customer's mail client threads our reply and their
     // follow-up carries a References chain the inbound router can link back
     // onto the same issue. The id originates from untrusted mail, so it is
@@ -277,8 +261,40 @@ export function createEmailService(db: Db): EmailService {
       }
     }
 
-    // 7. Send via the configured provider (config.mailProvider; default resend)
     const provider = createMailProvider(config.mailProvider, { resendApiKey });
+
+    // 6. Rate limit. RK9-1410: last before the send, so a send that stops at an
+    // earlier check uses no quota.
+    const rl = input.quota
+      ? await consumeReservedQuota(db, {
+          companyId: input.companyId,
+          quota: input.quota,
+          to: input.to,
+          perCompanyPerDay: config.maxPerCompanyPerDay,
+        })
+      : await checkAndConsumeRateLimit(db, {
+          companyId: input.companyId,
+          agentId: input.agentId,
+          perAgentPerDay: config.maxPerAgentPerDay,
+          perCompanyPerDay: config.maxPerCompanyPerDay,
+        });
+    if (!rl.ok) {
+      await audit({
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        fromAddress,
+        toAddresses: input.to,
+        subject: input.subject,
+        templateKey: input.templateKey ?? null,
+        rateLimitHit: true,
+        status: "blocked_rate_limit",
+        errorCode: rl.scope,
+      });
+      return { ok: false, reason: "rate_limit", scope: rl.scope };
+    }
+
+    // 7. Send via the configured provider (config.mailProvider; default resend)
     const sendResult = await provider.send({
       from: fromAddress,
       to: input.to,
@@ -294,6 +310,9 @@ export function createEmailService(db: Db): EmailService {
       },
     });
     if (!sendResult.ok) {
+      // A 4xx is a refusal: no mail left. After a 5xx or a broken connection the
+      // mail may have left, so the token stays used.
+      if (sendResult.status >= 400 && sendResult.status < 500) await rl.release();
       logger.warn(
         {
           companyId: input.companyId,

@@ -166,6 +166,32 @@ curl -X POST .../email/send -d '{
 # Rate limit — käy 51 send-kutsua → 51. blokataan
 ```
 
+### Päiväkiintiöt
+
+Kiintiöt nollautuvat UTC-vuorokauden vaihtuessa. Rajat tulevat taulusta
+`company_email_config`. Täysi kiintiö näkyy auditissa: `status = 'blocked_rate_limit'`,
+ja `error_code` kertoo, mikä kiintiö täyttyi.
+
+| Kiintiö (`error_code`) | Mitä kuluttaa | Raja | Oletus |
+|---|---|---|---|
+| `agent` | agentin lähetykset | `max_per_agent_per_day` | 50 |
+| `company` | agenttien ja operaattorin lähetykset | `max_per_company_per_day` | 500 |
+| `auto_reply` | automaattivastaukset | 20 % yrityksen rajasta | 100 |
+| `recipient` | automaattivastaukset yhteen osoitteeseen | 1 | 1 |
+| `escalation` | ajastetut eskalaatiot vastaamattomista viesteistä | 10 % yrityksen rajasta | 50 |
+| `alert` | toimitettavuushälytys | 10 % yrityksen rajasta | 50 |
+
+- Järjestelmän kiintiöt ovat erillisiä ja tulevat yrityksen rajan päälle. Täysi
+  automaattivastausten kiintiö ei siis estä agentin lähetystä eikä hälytystä.
+- Agentin tekemä eskalaatio (`POST /email/escalate`) kuluttaa agentin ja yrityksen kiintiötä.
+- Raja 0 pysäyttää kaikki taulukon lähetykset, myös järjestelmän viestit. Se ei koske
+  outreach-kampanjoiden kylmäviestejä, joilla on omat rajansa.
+- Lähetys kuluttaa kiintiötä vasta, kun muut tarkistukset on läpäisty. Jos
+  palveluntarjoaja hylkää viestin (4xx), kiintiö palautetaan. Aikakatkaisu ja 5xx
+  eivät palauta sitä, koska viesti on voinut lähteä.
+- Jos eskalaatioiden kiintiö täyttyy, loput odottavat seuraavaa UTC-vuorokautta. Vanhin
+  viesti eskaloidaan ensin.
+
 ## Inbound
 
 Resendin inbound-webhook osoittaa endpointtiin:

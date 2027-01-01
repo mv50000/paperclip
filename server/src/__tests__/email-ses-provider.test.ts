@@ -60,6 +60,18 @@ describe("SesProvider.send", () => {
       errorMessage: "Email address is not verified",
     });
   });
+
+  // RK9-1410: a 4xx gives the daily quota back, a 502 does not.
+  it.each([
+    ["CredentialsProviderError", 401],
+    ["TimeoutError", 502],
+  ])("reports %s as status %i", async (name, status) => {
+    const client = fakeClient(async () => {
+      throw Object.assign(new Error(name), { name });
+    });
+    const provider = new SesProvider({ region: "eu-west-1", client });
+    expect(await provider.send(input)).toMatchObject({ ok: false, status, errorCode: name });
+  });
 });
 
 describe("SesProvider.getDomainStatus", () => {
