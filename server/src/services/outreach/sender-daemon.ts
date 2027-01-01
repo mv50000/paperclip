@@ -43,6 +43,15 @@ export const MAX_REFUSED_REPORTS = 3;
  * does the same to every mail, and none of them is ever sent again.
  */
 export const UNCONFIRMED_PAUSE_MS = 30 * 60_000;
+/**
+ * RK9-1440: the mail server takes nothing, for a reason that is not the recipient.
+ * So many different mails without a delivered one in between, and then a pause.
+ * After it, one more failure starts the next pause.
+ */
+export const MAX_SERVER_FAILURES = 3;
+export const SERVER_FAILURE_PAUSE_MS = 30 * 60_000;
+/** RK9-1440: the mail server does not answer at all. Short, because a restart of it is normal. */
+export const NO_SERVICE_PAUSE_MS = 5 * 60_000;
 
 /** What the report route accepts, for any outcome of the SMTP dialog. */
 export function toSendReport(result: SmtpResult, attempt?: number, envelopeTo?: string): SendReport {
@@ -133,8 +142,20 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   /** RK9-1437: false for an older server, which does not have the clearance route. */
   let serverClears = false;
   let warnedOldServer = false;
-  /** The end of the pause after an unknown outcome. */
-  let pausedUntil = 0;
+  /**
+   * The end of the pause after a fault of the mail server. RK9-1440: a new process
+   * keeps the pause after an unknown outcome. A time in the future is a wrong clock.
+   */
+  let pausedUntil = journal?.unconfirmedAt
+    ? Math.min(Date.parse(journal.unconfirmedAt), Date.now()) + UNCONFIRMED_PAUSE_MS
+    : 0;
+  if (Date.now() < pausedUntil) {
+    console.error(
+      `outreach-sender: pausing until ${new Date(pausedUntil).toISOString()}, because nobody knows whether the last mail left. Check the mail server`,
+    );
+  }
+  /** RK9-1440: mails that the mail server did not take since it last took one. */
+  const serverFailures = new Set<string>();
   /** Set when only a new process can go on. */
   let fatal: Error | undefined;
 
@@ -249,6 +270,13 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     );
   }
 
+  /** Not a sleep: the loop goes on with the journal and the open reports. */
+  function pauseSending(ms: number): "stop" {
+    console.error(`outreach-sender: pausing ${ms / 60_000} minutes, check the mail server`);
+    pausedUntil = Date.now() + ms;
+    return "stop";
+  }
+
   /**
    * `skipped`: the mail was not sent, because its outcome is already known here
    * or the server stopped it. `stop`: send nothing more from this batch.
@@ -290,6 +318,12 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
       if (err instanceof JournalReplacedError) fatal = err;
       return "stop";
     }
+    if (result.noService) {
+      // RK9-1440: no report, because it would use up a try of a mail that the server has not seen.
+      // The mail stays in the queue, and `outreach_queue_oldest_age_seconds` shows a long fault.
+      console.error(`outreach-sender: did not send ${item.id}, the mail server does not answer (${describeResult(result)})`);
+      return pauseSending(NO_SERVICE_PAUSE_MS);
+    }
     const report = toSendReport(result, item.attempt, item.envelopeTo);
     if (isFinal(report)) finished.set(item.id, report);
     journal?.outcome(item.id, report);
@@ -298,11 +332,12 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     else if (result.unconfirmed) console.error(`outreach-sender: nobody knows whether ${to} left (${describeResult(result)})`);
     else console.warn(`outreach-sender: send failed ${to} (${describeResult(result)})`);
     await deliverReport(item.id, report, REPORT_RETRY_DELAYS_MS);
-    if (!result.unconfirmed) return "sent";
-    console.error(`outreach-sender: pausing ${UNCONFIRMED_PAUSE_MS / 60_000} minutes, check the mail server`);
-    // Not a sleep here: the loop goes on with the journal and the open reports.
-    pausedUntil = Date.now() + UNCONFIRMED_PAUSE_MS;
-    return "stop";
+    if (result.unconfirmed) return pauseSending(UNCONFIRMED_PAUSE_MS);
+    if (result.ok) serverFailures.clear();
+    else if (!result.recipientRefused && serverFailures.add(item.id).size >= MAX_SERVER_FAILURES) {
+      return pauseSending(SERVER_FAILURE_PAUSE_MS);
+    }
+    return "sent";
   }
 
   // RK9-1437: the process ends only when the next one will know the mails whose

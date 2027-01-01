@@ -82,7 +82,9 @@ oversized body, same rule as `ses-inbound.ts`/`resend-inbound.ts`.
   bounce at all. `extractOriginalMessageId` prefers the embedded
   `message/rfc822` attachment's `Message-ID` over the DSN's own `References`
   (MTAs generally don't thread the bounce notification itself onto the
-  original message).
+  original message). `bouncedRecipients` gives the addresses that a DSN names.
+  Which of them goes on the suppression list is decided in
+  `bounced-address.ts` (RK9-1440, see [outreach-sender.md](outreach-sender.md)).
 - `inbound-verify.ts` — the HMAC scheme above, pure.
 - `inbound.ts` — DB orchestration. Resolves the specific prospect/message via
   `extractReferencedMessageIds` (reused from `../email/inbound-router.ts` —

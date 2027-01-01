@@ -44,6 +44,8 @@ export interface SendJournal {
   finished: Map<string, SendReport>;
   /** Reports from earlier processes that the API server has not taken. */
   unreported: Map<string, SendReport>;
+  /** RK9-1440: when an earlier process last handed a mail over whose outcome nobody knows. */
+  unconfirmedAt: string | undefined;
   /**
    * Throws when the line is not on the disk: then the mail must not be handed
    * over. `JournalReplacedError`: no later call can work either.
@@ -158,6 +160,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   const oldest = new Date(now.getTime() - KEEP_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const finished = new Map<string, SendReport>();
   const unreported = new Map<string, SendReport>();
+  let unconfirmedAt: string | undefined;
   /** What the file should hold. It outlives the file, which somebody can remove. */
   const entries = read(file);
   let kept = "";
@@ -169,6 +172,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
     }
     if (isFinal(report)) finished.set(id, report);
     if (!settled) unreported.set(id, report);
+    if (report.outcome === "sent" && report.confirmed === false && at > (unconfirmedAt ?? "")) unconfirmedAt = at;
     kept += toLines(id, entry);
   }
 
@@ -188,6 +192,8 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   let inode = fs.fstatSync(log).ino;
   /** Never true again after `handToNextProcess` has found another file: what that file says can come from another process. */
   let isOwnFile = true;
+  /** RK9-1440: mails whose line in the file can be wrong, or can be lost with the power. */
+  const doubtful = new Set<string>();
   /** A second process, or a person, replaced the file: the next process would not see what this one writes. */
   function assertStillTheFile(): void {
     const current = fs.statSync(file, { throwIfNoEntry: false });
@@ -218,7 +224,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
       if (!other && !isNeeded(entry)) continue;
       // Another process can have sent the mail after this one failed to.
       if (!isOwnFile && other && isFinal(other.report) && !isFinal(entry.report)) continue;
-      if (!other || toLines(id, other) !== toLines(id, entry)) lines += toLines(id, entry);
+      if (!other || doubtful.has(id) || toLines(id, other) !== toLines(id, entry)) lines += toLines(id, entry);
     }
     return lines;
   }
@@ -226,11 +232,15 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   function writeMissing(fd: number): void {
     for (let attempt = 1; ; attempt += 1) {
       const lines = missingLines();
-      if (!lines) return;
+      if (!lines) {
+        doubtful.clear();
+        return;
+      }
       if (attempt > 3) throw new Error(`${file} does not keep what this process writes`);
-      console.error(`outreach-sender: WARNING somebody has changed ${file}. Writing back what it lacks`);
+      console.error(`outreach-sender: WARNING ${file} is not what this process wrote. Writing back what it lacks`);
       fs.writeFileSync(fd, `\n${lines}`);
       fs.fsyncSync(fd);
+      doubtful.clear();
     }
   }
   function verify(): void {
@@ -269,6 +279,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   return {
     finished,
     unreported,
+    unconfirmedAt,
     handover: (id) => {
       verify();
       const line: JournalLine = { id, at: at(), event: "handover" };
@@ -279,6 +290,13 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
         // must know better: the mail is not handed over, and nothing about it is open.
         const report: SendReport = { outcome: "failed", smtpCode: 451, response: "" };
         if (!entries.has(id)) entries.set(id, { report, at: line.at, settled: true });
+        // RK9-1440: now, because the process can die before the next check. That one tries again.
+        doubtful.add(id);
+        try {
+          writeMissing(log);
+        } catch (again) {
+          console.error(`outreach-sender: could not take the handover of ${id} back in the journal`, again);
+        }
         throw err;
       }
       applyLine(entries, line);

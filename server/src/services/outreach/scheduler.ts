@@ -23,6 +23,7 @@ import {
   type SendClearance,
 } from "./send-report.js";
 import { verifyApprovedContent } from "./approved-content.js";
+import { bouncedAddress } from "./bounced-address.js";
 import {
   checkRecipientDomain,
   recipientDomain,
@@ -508,40 +509,6 @@ function rejectedAfterHandout(message: typeof outreachMessages.$inferSelect): bo
 /** RK9-1434: a report that the mail left is true whatever the queue did in the meantime. */
 function mayHaveLeft(message: typeof outreachMessages.$inferSelect): boolean {
   return message.status === "queued" || message.status === "unknown" || rejectedAfterHandout(message);
-}
-
-/**
- * Whom a 5xx is about, or null when nobody can tell. Suppression entries are
- * permanent, so a wrong guess would block a working address for good.
- *
- * RK9-1439: the daemon names the address (`envelopeTo`). It counts when it is the
- * prospect's present one, or the one that the approval was for. So an edited text
- * or an edited recipient does not hide that the address is dead.
- *
- * An older daemon, or one that has restarted, names nobody. Then the bounce counts
- * only while the message is as it was approved (RK9-1437). A message from before
- * RK9-475 has no hash of that: it counts while it is in the queue, but not after a
- * rejection.
- */
-async function bouncedAddress(
-  tx: Db,
-  message: typeof outreachMessages.$inferSelect,
-  envelopeTo: string | undefined,
-): Promise<string | null> {
-  const [prospect] = await tx
-    .select({ email: outreachProspects.email })
-    .from(outreachProspects)
-    .where(eq(outreachProspects.id, message.prospectId));
-  const present = prospect?.email ?? null;
-  const approval = (recipientEmail: string | null) =>
-    verifyApprovedContent(message.approvedContentHash, { ...message, recipientEmail });
-  if (envelopeTo !== undefined) {
-    if (present && normalizeEmail(present) === normalizeEmail(envelopeTo)) return present;
-    const verdict = approval(envelopeTo);
-    return verdict.ok && !verdict.legacy ? envelopeTo : null;
-  }
-  const verdict = approval(present);
-  return verdict.ok && (!verdict.legacy || message.status === "queued") ? present : null;
 }
 
 /** `reportedAt`: when the mail server took the mail. The report itself can come much later. */

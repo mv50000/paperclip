@@ -19,6 +19,11 @@ export interface SmtpResult {
   unconfirmed?: true;
   /** RK9-1439: the server refused this recipient for good, and not us, the sender or the content. */
   recipientRefused?: true;
+  /**
+   * RK9-1440: no dialog started, because the server did not answer or sent us away
+   * at once. It has seen nothing of the mail, so the mail is not the reason.
+   */
+  noService?: true;
   /** What went wrong without a reply from the server. Our own text, so it holds no address of a person. */
   localError?: string;
 }
@@ -135,7 +140,7 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
   // This one is always there, so that never happens; readResponse's own
   // listener still does the real work of rejecting its promise.
   socket.on("error", () => {});
-  let phase: "dialog" | "before_handover" | "handed_over" = "dialog";
+  let phase: "connect" | "dialog" | "before_handover" | "handed_over" = "connect";
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -148,7 +153,8 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     });
 
     const greeting = await readResponse(socket, timeoutMs);
-    if (greeting.code !== 220) return finish(socket, { ok: false, code: greeting.code, response: greeting.text });
+    if (greeting.code !== 220) return finish(socket, { ok: false, code: greeting.code, response: greeting.text, noService: true });
+    phase = "dialog";
 
     write(socket, `EHLO ${heloDomain}`);
     const ehlo = await readResponse(socket, timeoutMs);
@@ -189,7 +195,14 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     // Connection-level failure: no SMTP code was ever returned. 421 (service
     // unavailable) is the closest standard code and is retryable (4xx).
     const response = err instanceof Error ? err.message : String(err);
-    return { ok: false, code: 421, response, localError: response, ...(phase === "handed_over" ? { unconfirmed: true } : {}) };
+    return {
+      ok: false,
+      code: 421,
+      response,
+      localError: response,
+      ...(phase === "handed_over" ? { unconfirmed: true } : {}),
+      ...(phase === "connect" ? { noService: true } : {}),
+    };
   }
 }
 

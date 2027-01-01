@@ -36,6 +36,9 @@ import { outreachSenderRoutes } from "../routes/outreach-sender.js";
 import {
   MAX_REFUSED_REPORTS,
   MAX_REPORT_RESPONSE_CHARS,
+  MAX_SERVER_FAILURES,
+  NO_SERVICE_PAUSE_MS,
+  SERVER_FAILURE_PAUSE_MS,
   UNCONFIRMED_PAUSE_MS,
   UNEXPECTED_SMTP_CODE,
   runOutreachSender,
@@ -459,6 +462,57 @@ describe("runOutreachSender", () => {
     }
   });
 
+  // RK9-1440
+  describe("a mail server that takes nothing", () => {
+    const DENIED: SmtpResult = { ok: false, code: 554, response: "554 5.7.1 <matti@y.fi>: Relay access denied" };
+    const NO_SERVICE: SmtpResult = { ok: false, code: 421, response: "connect ECONNREFUSED", localError: "connect ECONNREFUSED", noService: true };
+    let now = 0;
+    beforeEach(() => {
+      now = 0;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+    });
+    afterEach(() => {
+      vi.mocked(Date.now).mockRestore();
+    });
+    /** Runs with a clock that moves `tickMs` at each sleep. Gives also the time of each poll. */
+    async function timed(polls: string[][], smtp: SmtpResult[], tickMs: number) {
+      const pollTimes: number[] = [];
+      const onSleep = () => void (now += tickMs);
+      const result = await run(polls, [], smtp, { onPoll: () => pollTimes.push(now), onSleep });
+      return { ...result, pollTimes, sent: result.steps.filter((step) => step.startsWith("send")) };
+    }
+
+    it("stops after some different mails, tries one after the pause and stops again", async () => {
+      const ids = ["m1", "m2", "m3", "m4", "m5"];
+      const { sent: sends, posted, pollTimes } = await timed([ids, ids.slice(3), ids.slice(4), []], Array(4).fill(DENIED), SERVER_FAILURE_PAUSE_MS / 3);
+      expect(MAX_SERVER_FAILURES).toBe(3);
+      // m4 is the try after the pause. Then the server works, and m5 leaves.
+      expect(sends).toEqual(["send m1", "send m2", "send m3", "send m4", "send m5"]);
+      expect(posted).toHaveLength(5);
+      expect(pollTimes[1] - pollTimes[0]).toBeGreaterThanOrEqual(SERVER_FAILURE_PAUSE_MS);
+      expect(pollTimes[2] - pollTimes[1]).toBeGreaterThanOrEqual(SERVER_FAILURE_PAUSE_MS);
+    });
+
+    it.each<[string, string[][], SmtpResult[]]>([
+      ["one mail fails each time", [["m1"], ["m1"], ["m1"], ["m1"], []], Array(4).fill(DENIED)],
+      ["a mail leaves in between", [["m1", "m2", "m3", "m4", "m5"], []], [DENIED, DENIED, OK, DENIED, DENIED]],
+      ["the recipients are refused", [["m1", "m2", "m3", "m4"], []], Array(4).fill(failed(550, "550 5.1.1 unknown"))],
+    ])("does not pause when %s", async (_name, polls, smtp) => {
+      const envelopeTo = (id: string) => `${id}@y.fi`;
+      const mails = polls.flat().length;
+      expect((await run(polls, [], smtp, { envelopeTo })).sends).toBe(mails);
+      expect(vi.mocked(console.error).mock.calls.flat().join("\n")).not.toContain("pausing");
+    });
+
+    it("uses up no try while the server does not answer, and continues soon after it does", async () => {
+      const { posted, pollTimes, sent: sends } = await timed([["m1", "m2"], ["m1"], []], [NO_SERVICE], NO_SERVICE_PAUSE_MS / 2);
+      expect(sends).toEqual(["send m1", "send m1"]);
+      expect(posted).toEqual([sent("m1")]);
+      expect(pollTimes[1] - pollTimes[0]).toBe(NO_SERVICE_PAUSE_MS);
+      expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("the mail server does not answer (421 connect ECONNREFUSED)");
+    });
+  });
+
   it("logs no address and no text of the mail server", async () => {
     const refusal = failed(550, "550 5.1.1 <matti@y.fi>: user matti unknown");
     const envelopeTo = (id: string) => (id === "m1" ? "matti@y.fi" : "maija@y.fi");
@@ -477,6 +531,8 @@ describe("runOutreachSender", () => {
     const file = () => path.join(dir, "send-journal.jsonl");
     /** As after a crash: nothing but the file is left. */
     const restart = () => openSendJournal(dir);
+    /** As `restart`, but the pause after an unknown outcome (RK9-1440) is over. */
+    const afterThePause = (): SendJournal => ({ ...restart(), unconfirmedAt: undefined });
 
     beforeEach(() => {
       dir = mkdtempSync(path.join(tmpdir(), "outreach-journal-"));
@@ -499,9 +555,29 @@ describe("runOutreachSender", () => {
 
     it("treats a crash during the handover as a mail that may have left", async () => {
       restart().handover("m1");
-      const { posted, sends } = await run([["m1"], []], [], [], { journal: restart() });
+      const { posted, sends } = await run([["m1"], []], [], [], { journal: afterThePause() });
       expect(sends).toBe(0);
       expect(posted).toEqual([unconfirmed("m1"), unconfirmed("m1")]);
+    });
+
+    // RK9-1440: a Postfix that hangs does the same to the next mail.
+    it("keeps the pause after an unknown outcome when a new process starts, but not for longer", async () => {
+      const start = Date.now();
+      await run([["m1"], []], [], [LOST_REPLY], { journal: restart() });
+      let now = start + UNCONFIRMED_PAUSE_MS / 2;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const pollTimes: number[] = [];
+        const onSleep = () => void (now += UNCONFIRMED_PAUSE_MS / 10);
+        const next = await run([["m2"], []], [], [], { journal: restart(), onPoll: () => pollTimes.push(now), onSleep });
+        expect(next.posted).toEqual([sent("m2")]);
+        expect(pollTimes[0]).toBeGreaterThanOrEqual(start + UNCONFIRMED_PAUSE_MS);
+        expect(pollTimes[0]).toBeLessThan(start + UNCONFIRMED_PAUSE_MS * 1.2);
+        // The mail stays in the journal, and it stops nothing later.
+        expect((await run([["m3"], []], [], [], { journal: restart() })).sleeps).toEqual([7]);
+      } finally {
+        clock.mockRestore();
+      }
     });
 
     it("sends a mail again after a reported failure, and repeats an unreported one first", async () => {
@@ -579,7 +655,7 @@ describe("runOutreachSender", () => {
       const journal = restart();
       await expect(run([["m1", "m2"], []], Array(100).fill(400), [], { journal, clearance })).rejects.toThrow(JournalReplacedError);
       expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("the next process reports these: m1 (sent)");
-      const { posted, steps } = await run([["m1", "m2"], []], [], [], { journal: restart(), clearance: () => Response.json({ send: true }) });
+      const { posted, steps } = await run([["m1", "m2"], []], [], [], { journal: afterThePause(), clearance: () => Response.json({ send: true }) });
       expect(steps.filter((step) => step.startsWith("send"))).toEqual(["send m2"]);
       expect(posted).toContainEqual(sent("m1"));
     });
@@ -686,6 +762,42 @@ describe("runOutreachSender", () => {
       if (!restarts) return;
       const next = await run([["m1"], []], [], [], { journal: restart() });
       expect(next).toMatchObject({ sends: 1, posted: [sent("m1")] });
+    });
+
+    // RK9-1440
+    const failFsync = (times: number) => {
+      const fsync = vi.spyOn(fs, "fsyncSync");
+      for (let i = 0; i < times; i += 1) {
+        fsync.mockImplementationOnce(() => {
+          throw new Error("EIO");
+        });
+      }
+      return fsync;
+    };
+
+    it("takes the handover back at once, so that a sudden death right after the disk failure loses nothing", () => {
+      const journal = restart();
+      const fsync = failFsync(1);
+      expect(() => journal.handover("m1")).toThrow("EIO");
+      fsync.mockRestore();
+      // No check in between, as after a SIGKILL.
+      expect(restart()).toMatchObject({ finished: new Map(), unreported: new Map(), unconfirmedAt: undefined });
+    });
+
+    it("writes the correction again at the next check when the disk did not take it", () => {
+      const journal = restart();
+      const fsync = failFsync(3);
+      expect(() => journal.handover("m1")).toThrow("EIO");
+      // The disk still fails, so the daemon must hold the sending.
+      expect(() => journal.verify()).toThrow("EIO");
+      const before = readFileSync(file(), "utf8");
+      journal.verify();
+      const after = readFileSync(file(), "utf8");
+      expect(after.length).toBeGreaterThan(before.length);
+      journal.verify();
+      expect(readFileSync(file(), "utf8")).toBe(after);
+      fsync.mockRestore();
+      expect(restart().unreported).toEqual(new Map());
     });
 
     it("does not lose an open report when the file is removed and the process then dies", async () => {
@@ -1017,6 +1129,15 @@ describe("the daemon against the real routes", () => {
     expect(await stored(id)).toMatchObject({ status: "failed", attempts: 3 });
     expect(await db.select().from(outreachEvents).where(eq(outreachEvents.messageId, id))).toEqual([]);
     expect(await db.select().from(outreachSuppressions).where(eq(outreachSuppressions.email, "works@p.example"))).toEqual([]);
+  });
+
+  // RK9-1440
+  it("keeps a mail in the queue with all its tries while Postfix is down", async () => {
+    const id = await queueMessage();
+    expect(await runDaemon({ ok: false, code: 421, response: "connect ECONNREFUSED", noService: true })).toBe(1);
+    expect(await stored(id)).toMatchObject({ status: "queued", attempts: 0, lastError: null });
+    // Otherwise the next test would send it.
+    await db.delete(outreachMessages).where(eq(outreachMessages.id, id));
   });
 
   it("stores a code outside 400-599 as a failure to retry, without a bounce", async () => {

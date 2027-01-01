@@ -38,13 +38,14 @@ export type RecordEventResult =
  *
  * `address` (RK9-1439): whom the event is about, when that is not certainly the
  * prospect's present address. The prospect keeps its status when somebody has
- * given it another address since.
+ * given it another address since. RK9-1440: null when nobody can tell. Then the
+ * event is stored and counts in the metrics, but changes no address and no status.
  */
 export async function recordEvent(
   db: Db,
   companyId: string,
   input: CreateOutreachEvent,
-  { address }: { address?: string } = {},
+  { address }: { address?: string | null } = {},
 ): Promise<RecordEventResult> {
   const prospect = await getProspect(db, companyId, input.prospectId);
   if (!prospect) return { ok: false, reason: "prospect_not_found" };
@@ -54,8 +55,9 @@ export async function recordEvent(
   }
 
   const effect = applyEventToProspect(prospect.status as OutreachProspectStatus, input.type);
-  const email = address ?? prospect.email;
-  const isPresentAddress = !address || (!!prospect.email && normalizeEmail(address) === normalizeEmail(prospect.email));
+  const email = address === undefined ? prospect.email : address;
+  const isPresentAddress =
+    address === undefined || (!!address && !!prospect.email && normalizeEmail(address) === normalizeEmail(prospect.email));
 
   // Order matters (no transaction across these autocommit statements): the
   // legally important write — the global suppression row — goes first, so a
@@ -98,5 +100,5 @@ export async function recordEvent(
       occurredAt: input.occurredAt ?? new Date(),
     })
     .returning();
-  return { ok: true, event, prospectStatus, suppressed: effect.suppress !== null };
+  return { ok: true, event, prospectStatus, suppressed: effect.suppress !== null && address !== null };
 }

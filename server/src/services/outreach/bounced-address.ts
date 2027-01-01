@@ -1,0 +1,68 @@
+// RK9-1439, RK9-1440: whom a hard bounce is about. The entries of the suppression
+// list are permanent, and somebody can edit a prospect's address after the mail has
+// left. So a wrong guess blocks a working address for good.
+import { eq } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import { outreachProspects, type outreachMessages } from "@paperclipai/db";
+import { verifyApprovedContent } from "./approved-content.js";
+import { normalizeEmail } from "./logic.js";
+
+type OutreachMessage = typeof outreachMessages.$inferSelect;
+
+async function presentAddress(db: Db, message: OutreachMessage): Promise<string | null> {
+  const [prospect] = await db
+    .select({ email: outreachProspects.email })
+    .from(outreachProspects)
+    .where(eq(outreachProspects.id, message.prospectId));
+  return prospect?.email ?? null;
+}
+
+/** The hash of the approval covers the recipient, so it proves whom the mail was for. */
+function approvalFor(message: OutreachMessage, recipientEmail: string | null) {
+  const { approvedContentHash, subject, bodyText, bodyHtml, inReplyTo } = message;
+  const verdict = verifyApprovedContent(approvedContentHash, { subject, bodyText, bodyHtml, inReplyTo, recipientEmail });
+  return { ok: verdict.ok, proven: verdict.ok && !verdict.legacy };
+}
+
+/**
+ * For the daemon's report of a 5xx: the address that it is about, or null when
+ * nobody can tell.
+ *
+ * RK9-1439: the daemon names the address (`envelopeTo`). It counts when it is the
+ * prospect's present one, or the one that the approval was for. So an edited text
+ * or an edited recipient does not hide that the address is dead.
+ *
+ * An older daemon, or one that has restarted, names nobody. Then the bounce counts
+ * only while the message is as it was approved (RK9-1437). A message from before
+ * RK9-475 has no hash of that: it counts while it is in the queue, but not after a
+ * rejection.
+ */
+export async function bouncedAddress(
+  db: Db,
+  message: OutreachMessage,
+  envelopeTo: string | undefined,
+): Promise<string | null> {
+  const present = await presentAddress(db, message);
+  if (envelopeTo !== undefined) {
+    if (present && normalizeEmail(present) === normalizeEmail(envelopeTo)) return present;
+    return approvalFor(message, envelopeTo).proven ? envelopeTo : null;
+  }
+  const approval = approvalFor(message, present);
+  return approval.ok && (approval.proven || message.status === "queued") ? present : null;
+}
+
+/**
+ * RK9-1440: the same for a bounce that comes back as a mail (a DSN), up to some days
+ * later. `named`: the addresses in it (`bouncedRecipients`). Anybody can write a DSN,
+ * so they only help to find the address that the approval proves. A DSN can name
+ * another one: info@ forwards to a person, and the person's server refuses.
+ *
+ * Without a proof the present address counts only when the DSN names it.
+ */
+export async function dsnAddress(db: Db, message: OutreachMessage, named: string[]): Promise<string | null> {
+  const present = await presentAddress(db, message);
+  const proven = [present, ...named].find((address) => address && approvalFor(message, address).proven);
+  if (proven) return proven;
+  const isNamed = present && named.some((address) => normalizeEmail(address) === normalizeEmail(present));
+  return isNamed ? present : null;
+}

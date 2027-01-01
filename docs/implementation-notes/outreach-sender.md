@@ -538,6 +538,52 @@ gap after it. What is left is the time of the answer itself (at most 10 seconds)
 **Log.** An error of the sender's routes now has `frames`, the lines of the stack
 without the message. Before this an error that was not from the database had only its name.
 
+## RK9-1440 addendum: a mail server with a fault, and whom a late bounce is about
+
+**A mail server that takes nothing** used to cost each mail of the queue its three tries.
+Now the daemon stops by itself:
+
+| What happens | What the daemon does | Tries of the mail |
+|---|---|---|
+| The server does not answer: no connection, no greeting, or a greeting other than 220 (`noService`) | Stops at once, for 5 minutes | Not used. There is no report, because the server has not seen the mail |
+| 3 different mails in a row fail, and not because of the recipient (`MAX_SERVER_FAILURES`) | Pauses 30 minutes, then tries one mail. One more failure starts the next pause | Used: one mail can be the reason itself, for example its content, and it must leave the queue |
+| Nobody knows whether a mail left | Pauses 30 minutes, as before | The mail never goes out again |
+
+- A delivered mail starts the count again. A refused recipient changes nothing in it.
+- In a pause the daemon still reads the journal and repeats the open reports.
+- Nobody gets a message when Postfix is down. `outreach_queue_oldest_age_seconds` and the
+  digest show that the queue waits.
+- An answer that was not sent for this reason loses its right to get its quota back, as
+  after a clearance that failed.
+- With a fault that lasts, one mail per 30 minutes still uses up a try. The auto-pause
+  (`delivery_error_rate`) or a person must stop the sender.
+
+**Journal**
+
+- **A new process keeps the pause after an unknown outcome.** It reads the time from the
+  journal (`unconfirmedAt`). A mail that was in the handover when the process died counts
+  too. The other two pauses are not kept: no mail is lost when they start again.
+- **A handover that did not take place is taken back at once.** When the write of the line
+  fails, the daemon writes the correction immediately, and again at the next check when
+  the disk did not take it. Only a process that dies when both writes have failed leaves
+  an unsent mail that the next process reports as `unknown`.
+
+**Whom a bounce mail (DSN) is about.** A DSN can come days after the mail, and somebody can
+have edited the prospect's address since. Before this the present address went on the
+permanent list. `dsnAddress` in `bounced-address.ts` now decides:
+
+1. The address that the hash of the approval proves: the present one, or one that the DSN
+   names (`To` of the returned mail, `Original-Recipient`, `Final-Recipient`).
+2. Without a proof (for example no hash): the present one, when the DSN names it.
+3. Otherwise nobody. The bounce is stored and counts for the auto-pause, but it changes no
+   address and no status. The log has `a bounce of a message whose recipient may have changed`.
+
+Anybody can write a DSN, so an address in it is never used without rule 1 or 2. When the
+old address goes on the list, the prospect keeps its status, as with a 5xx.
+
+**The comment about an answer that failed** names the code of the mail server, for example
+554, and not the 451 that the daemon reports for it (`mailServerCode`).
+
 **Install the daemon** on rk9-prod after the server. The unit needs
 `StateDirectory=outreach-sender`, because `ProtectSystem=strict` blocks every
 other path. A new process does not know the open reports of a process without a

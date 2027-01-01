@@ -364,6 +364,8 @@ describe("processOutreachInboundMail", () => {
       expect.anything(),
       "company-1",
       expect.objectContaining({ prospectId: "prospect-1", messageId: "msg-1", type: "bounce_hard" }),
+      // RK9-1440: nothing here proves whom the mail was for. The DB test has the other cases.
+      { address: null },
     );
   });
 
@@ -382,6 +384,7 @@ describe("processOutreachInboundMail", () => {
       expect.anything(),
       "company-1",
       expect.objectContaining({ type: "bounce_soft" }),
+      { address: null },
     );
   });
 
