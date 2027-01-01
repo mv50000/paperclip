@@ -27,7 +27,7 @@ interface Entry {
   settled: boolean;
 }
 
-/** The file is not the one that this process writes to. Only a new process can read the right one. */
+/** The file is not the one that this process writes to, or it knows more. Only a new process can read it. */
 export class JournalReplacedError extends Error {}
 
 /**
@@ -52,9 +52,15 @@ export interface SendJournal {
   outcome(id: string, report: SendReport): void;
   settled(id: string): void;
   /**
-   * For the end of the process: when the file is no longer this process's own,
-   * puts what the process knows into the file that the next one reads. False: the
-   * next process would send a mail again whose report is still open.
+   * RK9-1439: reads the file and writes back what somebody has cleared from it, so
+   * that a sudden death loses nothing. Throws when that fails, and
+   * `JournalReplacedError` like `handover`.
+   */
+  verify(): void;
+  /**
+   * For the end of the process: makes sure that the file that the next one reads
+   * has all that this process knows, also when the file is no longer its own. False:
+   * the next process would send a mail again whose report is still open.
    */
   handToNextProcess(): boolean;
   close(): void;
@@ -87,16 +93,20 @@ function isJournalLine(value: unknown): value is JournalLine {
 
 const LOST_MEMORY = "A mail that left without a report can go out again: check the open ids before you let the daemon send";
 
-function read(file: string): Map<string, Entry> {
+/** `quiet`: for a check by a process that still has its memory, so nothing is lost. */
+function read(file: string, { quiet = false } = {}): Map<string, Entry> {
+  const warn = (text: string) => {
+    if (!quiet) console.error(`outreach-sender: ${text}`);
+  };
   const entries = new Map<string, Entry>();
   let text = "";
   try {
     text = fs.readFileSync(file, "utf8");
     // `openSendJournal` always leaves at least a line break.
-    if (!text) console.error(`outreach-sender: WARNING ${file} is empty, so somebody or a full disk cleared it. ${LOST_MEMORY}`);
+    if (!text) warn(`WARNING ${file} is empty, so somebody or a full disk cleared it. ${LOST_MEMORY}`);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    console.error(`outreach-sender: WARNING ${file} does not exist. This is normal only at the first start. ${LOST_MEMORY}`);
+    warn(`WARNING ${file} does not exist. This is normal only at the first start. ${LOST_MEMORY}`);
   }
   const lines = text.split("\n").filter(Boolean);
   for (const [index, line] of lines.entries()) {
@@ -108,11 +118,9 @@ function read(file: string): Map<string, Entry> {
     }
     if (isJournalLine(value)) applyLine(entries, value);
     else if (index === lines.length - 1) {
-      console.error(`outreach-sender: skipped the last journal line, which a crash has cut (${line.length} characters)`);
+      warn(`skipped the last journal line, which a crash has cut (${line.length} characters)`);
     } else {
-      console.error(
-        `outreach-sender: WARNING journal line ${index + 1} of ${lines.length} is damaged (${line.length} characters). ${LOST_MEMORY}`,
-      );
+      warn(`WARNING journal line ${index + 1} of ${lines.length} is damaged (${line.length} characters). ${LOST_MEMORY}`);
     }
   }
   return entries;
@@ -121,13 +129,19 @@ function read(file: string): Map<string, Entry> {
 const toLine = (line: JournalLine) => `${JSON.stringify(line)}\n`;
 
 function toLines(id: string, { report, at, settled }: Entry): string {
-  const outcome = toLine({ id, at, event: "outcome", report: withoutResponse(report) });
+  const outcome = toLine({ id, at, event: "outcome", report: withoutAddress(report) });
   return settled ? outcome + toLine({ id, at, event: "settled" }) : outcome;
 }
 
-function withoutResponse(report: SendReport): SendReport {
-  return report.outcome === "failed" ? { ...report, response: "" } : report;
+/** The text of a mail server can name the recipient too. */
+function withoutAddress(report: SendReport): SendReport {
+  if (report.outcome === "sent") return report;
+  const { envelopeTo: _envelopeTo, ...rest } = report;
+  return { ...rest, response: "" };
 }
+
+/** A new process needs this entry: to repeat the report, or to never send the mail again. */
+const isNeeded = (entry: Entry) => !entry.settled || isFinal(entry.report);
 
 function syncDirectory(dir: string): void {
   const fd = fs.openSync(dir, "r");
@@ -149,7 +163,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   let kept = "";
   for (const [id, entry] of entries) {
     const { report, at, settled } = entry;
-    if (settled && (!isFinal(report) || at < oldest)) {
+    if (!isNeeded(entry) || (settled && at < oldest)) {
       entries.delete(id);
       continue;
     }
@@ -193,22 +207,50 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
       console.error(`outreach-sender: could not write "${line.event}" of ${line.id} to the journal`, err);
     }
   }
+  /** What this process knows and the file does not say in the same way. */
+  function missingLines(isOwnFile: boolean): string {
+    const inFile = read(file, { quiet: true });
+    let lines = "";
+    for (const [id, entry] of entries) {
+      const other = inFile.get(id);
+      if (!other && !isNeeded(entry)) continue;
+      // Another process can have sent the mail after this one failed to.
+      if (!isOwnFile && other && isFinal(other.report) && !isFinal(entry.report)) continue;
+      if (!other || toLines(id, other) !== toLines(id, entry)) lines += toLines(id, entry);
+    }
+    return lines;
+  }
+  /** Returns only when the file has everything. A copy that is still running can overwrite the first try. */
+  function writeMissing(fd: number, isOwnFile: boolean): void {
+    for (let attempt = 1; ; attempt += 1) {
+      const lines = missingLines(isOwnFile);
+      if (!lines) return;
+      if (attempt > 3) throw new Error(`${file} does not keep what this process writes`);
+      console.error(`outreach-sender: WARNING somebody has changed ${file}. Writing back what it lacks`);
+      fs.writeFileSync(fd, `\n${lines}`);
+      fs.fsyncSync(fd);
+    }
+  }
+  function verify(): void {
+    assertStillTheFile();
+    for (const [id, entry] of read(file, { quiet: true })) {
+      // For example a backup that somebody copied over a lost journal.
+      if (!entries.has(id) && isNeeded(entry)) {
+        throw new JournalReplacedError(`${file} names mails that this process does not know`);
+      }
+    }
+    writeMissing(log, true);
+  }
   function handToNextProcess(): boolean {
     let next: number | undefined;
     try {
-      const current = fs.statSync(file, { throwIfNoEntry: false });
-      if (current?.ino === inode) return true;
-      const known = current ? read(file) : new Map<string, Entry>();
-      let lines = "\n";
-      for (const [id, entry] of entries) {
-        const other = known.get(id);
-        // Another process can have sent the mail after this one failed to.
-        if (other && isFinal(other.report) && !isFinal(entry.report)) continue;
-        lines += toLines(id, entry);
+      if (fs.statSync(file, { throwIfNoEntry: false })?.ino === inode) {
+        // RK9-1439: the same file can still have lost its content (`> file`, `cp backup file`).
+        writeMissing(log, true);
+        return true;
       }
       next = fs.openSync(file, "a", 0o600);
-      fs.writeFileSync(next, lines);
-      fs.fsyncSync(next);
+      writeMissing(next, false);
       syncDirectory(dir);
       fs.closeSync(log);
       log = next;
@@ -225,13 +267,14 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
     finished,
     unreported,
     handover: (id) => {
-      assertStillTheFile();
+      verify();
       const line: JournalLine = { id, at: at(), event: "handover" };
       append(line);
       applyLine(entries, line);
     },
-    outcome: (id, report) => tryAppend({ id, at: at(), event: "outcome", report: withoutResponse(report) }),
+    outcome: (id, report) => tryAppend({ id, at: at(), event: "outcome", report: withoutAddress(report) }),
     settled: (id) => tryAppend({ id, at: at(), event: "settled" }),
+    verify,
     handToNextProcess,
     close: () => fs.closeSync(log),
   };

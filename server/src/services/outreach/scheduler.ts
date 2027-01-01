@@ -511,23 +511,37 @@ function mayHaveLeft(message: typeof outreachMessages.$inferSelect): boolean {
 }
 
 /**
- * RK9-1437: suppression entries are permanent, and the report does not name the
- * address. So a bounce counts only while the message is as it was approved:
- * an edited recipient would put the new, working address on the list.
+ * Whom a 5xx is about, or null when nobody can tell. Suppression entries are
+ * permanent, so a wrong guess would block a working address for good.
  *
- * A message from before RK9-475 has no hash, so nobody can tell. Its bounce
- * counts while it is in the queue, as before, but not after a rejection.
+ * RK9-1439: the daemon names the address (`envelopeTo`). It counts when it is the
+ * prospect's present one, or the one that the approval was for. So an edited text
+ * or an edited recipient does not hide that the address is dead.
+ *
+ * An older daemon, or one that has restarted, names nobody. Then the bounce counts
+ * only while the message is as it was approved (RK9-1437). A message from before
+ * RK9-475 has no hash of that: it counts while it is in the queue, but not after a
+ * rejection.
  */
-async function hasApprovedRecipient(tx: Db, message: typeof outreachMessages.$inferSelect): Promise<boolean> {
+async function bouncedAddress(
+  tx: Db,
+  message: typeof outreachMessages.$inferSelect,
+  envelopeTo: string | undefined,
+): Promise<string | null> {
   const [prospect] = await tx
     .select({ email: outreachProspects.email })
     .from(outreachProspects)
     .where(eq(outreachProspects.id, message.prospectId));
-  const verdict = verifyApprovedContent(message.approvedContentHash, {
-    ...message,
-    recipientEmail: prospect?.email ?? null,
-  });
-  return verdict.ok && (!verdict.legacy || message.status === "queued");
+  const present = prospect?.email ?? null;
+  const approval = (recipientEmail: string | null) =>
+    verifyApprovedContent(message.approvedContentHash, { ...message, recipientEmail });
+  if (envelopeTo !== undefined) {
+    if (present && normalizeEmail(present) === normalizeEmail(envelopeTo)) return present;
+    const verdict = approval(envelopeTo);
+    return verdict.ok && !verdict.legacy ? envelopeTo : null;
+  }
+  const verdict = approval(present);
+  return verdict.ok && (!verdict.legacy || message.status === "queued") ? present : null;
 }
 
 /** `reportedAt`: when the mail server took the mail. The report itself can come much later. */
@@ -597,6 +611,7 @@ export async function markMessageUnconfirmed(db: Db, id: string, reportedAt?: Da
  *
  * `attempt` is the number that the queue gave to this try. The daemon repeats a
  * report until it gets an answer, so the same try can be reported many times.
+ * `envelopeTo`: see `bouncedAddress`.
  */
 export async function markMessageFailed(
   db: Db,
@@ -604,6 +619,7 @@ export async function markMessageFailed(
   smtpCode: number,
   response: string,
   attempt?: number,
+  envelopeTo?: string,
 ): Promise<ReportSendResult> {
   return inReportTransaction(db, async (tx) => {
     const message = await lockMessage(tx, id);
@@ -611,8 +627,8 @@ export async function markMessageFailed(
     const isHardBounce = classifySmtpCode(smtpCode) === "bounce_hard";
     const isQueued = message.status === "queued";
     if (!isQueued && !(isHardBounce && rejectedAfterHandout(message))) return { ok: false, reason: "invalid_transition" };
-    const isSuppressible = isHardBounce && (await hasApprovedRecipient(tx, message));
-    if (isHardBounce && !isSuppressible) {
+    const address = isHardBounce ? await bouncedAddress(tx, message, envelopeTo) : null;
+    if (isHardBounce && !address) {
       logger.warn({ messageId: id, smtpCode }, "outreach report: a bounce of a message whose recipient may have changed");
       if (!isQueued) return { ok: false, reason: "invalid_transition" };
     }
@@ -624,13 +640,13 @@ export async function markMessageFailed(
         .set({ status: "failed", lastError: response, updatedAt: now })
         .where(eq(outreachMessages.id, id))
         .returning();
-      if (!isSuppressible) return { ok: true, message: updated };
-      const event = await recordEvent(tx, message.companyId, {
-        prospectId: message.prospectId,
-        messageId: message.id,
-        type: "bounce_hard",
-        payload: { smtpCode, response },
-      });
+      if (!address) return { ok: true, message: updated };
+      const event = await recordEvent(
+        tx,
+        message.companyId,
+        { prospectId: message.prospectId, messageId: message.id, type: "bounce_hard", payload: { smtpCode, response } },
+        { address },
+      );
       // Without the event the address is not on the suppression list, so the message must not look finished.
       if (!event.ok) throw new Error(`outreach report: the hard bounce was not recorded (${event.reason})`);
       return { ok: true, message: updated };

@@ -222,6 +222,61 @@ describe("sendMail (raw SMTP dialog)", () => {
     expect(onData).not.toHaveBeenCalled();
   });
 
+  // RK9-1439: the caller may ask its server before the handover.
+  describe("while the caller decides about the handover", () => {
+    const mail = (port: number, beforeHandover: () => Promise<void>) => ({
+      host: "127.0.0.1",
+      port,
+      envelopeFrom: "outreach@example.fi",
+      envelopeTo: "prospect@example.fi",
+      data: "Subject: hi\r\n\r\nHello.",
+      timeoutMs: 1000,
+      beforeHandover,
+    });
+    const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+    it("writes nothing before the decision, and the mail after it", async () => {
+      const onData = vi.fn();
+      const fake = await startFakeSmtp({ onData });
+      server = fake.server;
+      const result = await sendMail(
+        mail(fake.port, async () => {
+          await pause();
+          expect(onData).not.toHaveBeenCalled();
+        }),
+      );
+      expect(result.ok).toBe(true);
+      expect(onData).toHaveBeenCalledTimes(1);
+    });
+
+    it("writes nothing when the decision is no", async () => {
+      const onData = vi.fn();
+      const fake = await startFakeSmtp({ onData });
+      server = fake.server;
+      await expect(sendMail(mail(fake.port, () => pause().then(() => Promise.reject(new Error("stopped")))))).rejects.toThrow("stopped");
+      await pause();
+      expect(onData).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, (socket: Socket) => void]>([
+      ["resets the connection", (s) => s.resetAndDestroy()],
+      ["says 421 and closes", (s) => s.end("421 4.4.2 timeout exceeded\r\n")],
+    ])("it is a normal retry when the server %s", async (_name, close) => {
+      const sockets: Socket[] = [];
+      const fake = await startFakeSmtp();
+      server = fake.server;
+      server.on("connection", (socket: Socket) => sockets.push(socket));
+      const result = await sendMail(
+        mail(fake.port, () => {
+          close(sockets[0]);
+          return pause();
+        }),
+      );
+      expect(result).toMatchObject({ ok: false, code: 421, localError: "smtp connection closed before the mail" });
+      expect(result.unconfirmed).toBeUndefined();
+    });
+  });
+
   it("does not crash the process when the socket errors right after the final response", async () => {
     // The server slams the connection shut (RST) the instant it replies, so
     // the client's socket can emit a late 'error' after sendMail() has

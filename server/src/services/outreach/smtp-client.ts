@@ -35,9 +35,10 @@ export interface SmtpSendOptions {
   timeoutMs?: number;
   /**
    * Runs right before the mail itself is written. From here on the server can
-   * have the mail. An error stops the dialog, and `sendMail` throws it.
+   * have the mail. An error stops the dialog, and `sendMail` throws it: the server
+   * drops a mail whose end it has not seen.
    */
-  beforeHandover?: () => void;
+  beforeHandover?: () => void | Promise<void>;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -158,7 +159,12 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     if (dataStart.code !== 354) return finish(socket, { ok: false, code: dataStart.code, response: dataStart.text });
 
     phase = "before_handover";
-    opts.beforeHandover?.();
+    await opts.beforeHandover?.();
+    // RK9-1439: nothing read the socket in the meantime, and a mail written to a closed one would look unconfirmed.
+    if (socket.readyState !== "open") {
+      phase = "dialog";
+      throw new Error("smtp connection closed before the mail");
+    }
     phase = "handed_over";
     socket.write(`${dotStuff(opts.data)}\r\n.\r\n`);
     const { code, text } = await readResponse(socket, opts.timeoutMs ?? DEFAULT_FINAL_REPLY_TIMEOUT_MS);

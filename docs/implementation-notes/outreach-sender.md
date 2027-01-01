@@ -409,8 +409,8 @@ The queue checks the suppression list when the daemon fetches a batch. The daemo
 then pauses 30–180 seconds between the mails, so the last mail of a batch of five
 left up to about 8 minutes after that check. A refusal in between did not stop it.
 
-- **One question per mail.** Right before the SMTP dialog the daemon posts
-  `{"envelopeTo": "<address>"}` to `POST /api/outreach/messages/:id/clearance`. The
+- **One question per mail.** Right before it hands the mail over (RK9-1439: inside the
+  SMTP dialog, after the answer to `DATA`) the daemon posts `{"envelopeTo": "<address>"}` to `POST /api/outreach/messages/:id/clearance`. The
   server answers `{"send": true}` or `{"send": false, "reason": "..."}`.
 - **What the server checks** (`clearMessage`, `clearReply`): the message is still
   `queued`, the sender is not paused, the recipient is the one in the daemon's copy,
@@ -436,12 +436,9 @@ The same ticket closed these gaps:
 - **A late 5xx for a rejected message** now records the bounce and the suppression, and
   the message becomes `failed`. Two exceptions still get a 409: a message that the
   daemon never had or a person rejected, and a message that no longer matches its
-  approved content (RK9-475) or has no hash of it. The report does not name the address.
-  If somebody has edited the recipient, the new address would go on a list whose entries
-  are permanent.
-- **A 5xx for a queued message whose recipient was edited** ends the message as `failed`,
-  without a bounce or a suppression. The old address is then not on the list. The log has
-  `a bounce of a message whose recipient may have changed`.
+  approved content (RK9-475) or has no hash of it. Without the address in the report,
+  nobody can then tell whom the refusal is about, and the entries of the list are
+  permanent. RK9-1439 below adds the address.
 - **Two polls at the same time.** A poll no longer rejects a message that another poll
   has just reserved.
 - **A rejection and its activity row** are one transaction.
@@ -472,6 +469,62 @@ Not changed, on purpose:
   lock would stop all sending.
 - **`unknown` does not count as sent** in the metrics and the auto-pause, see
   [outreach-metrics.md](outreach-metrics.md).
+
+## RK9-1439 addendum: a cleared journal, and whom a 5xx is about
+
+**Journal**
+
+- **The daemon reads its own file** before each poll, before each handover and at the
+  end (`verify`, `handToNextProcess`). It writes back every open report and every mail
+  that must not go out again, when the file lacks it or has it in another state. Before
+  this it compared only the inode, which `> file`, `truncate` and `cp backup file` keep.
+  A restart then sent a mail with an open report again.
+- **A file that names a mail that the daemon does not know** ends the process, like a
+  replaced file. This happens when somebody restores a backup over a lost journal. The
+  new process reads it.
+- **A file that cannot be read or written** stops the sending: `sending is on hold until
+  the journal works again`.
+- **What is left:** the file is cleared, and the process dies suddenly (SIGKILL, out of
+  memory, a power cut) before the next check. The check runs every 30 seconds when the
+  queue is empty. Inside a batch the gap is one pause between two mails, at most about
+  three minutes. Only a mail whose report is open at that moment can go out again.
+
+**Whom a 5xx is about**
+
+- **The report of a 5xx has `envelopeTo`**, the address that the mail server refused. An
+  older server ignores it.
+- **The server takes the address** when it is the prospect's present one, or the one that
+  the approval was for (the hash of RK9-475 proves it). So an edited text no longer hides
+  a dead address. After an edited recipient the old address goes on the list and the
+  bounce counts for the auto-pause, but the prospect keeps its status: the new address
+  may work.
+- **Any other address** changes nothing on the list. The message becomes `failed`, and
+  the log has `a bounce of a message whose recipient may have changed`. This is so when both
+  the text and the recipient were edited, and after an edited recipient of a message from
+  before RK9-475.
+- **The journal keeps no address.** After a restart the report has no `envelopeTo`, and
+  the rules of RK9-1437 apply.
+- **The address is read once.** The address that was checked is the one that goes on the
+  list, so an edit at the same moment cannot put the new address there.
+- **Two mails to one address.** While the server has not taken the report of a 5xx, the
+  daemon sends nothing more to that address. The server does not know of the refusal, so
+  the clearance alone would let the next mail go. A restart forgets this, for the same
+  reason as above.
+
+**What the clearance promises**
+
+The clearance is the last thing before the mail is written, so a slow SMTP dialog leaves no
+gap after it. What is left is the time of the answer itself (at most 10 seconds), and this:
+
+- Postfix answers 250 when the mail is in its own queue. When the recipient's server does
+  not take it at once, Postfix keeps it and tries again, by default for up to 5 days. A
+  refusal in that time does not stop it. So **a person who has opted out can still get a mail
+  that Postfix had taken before that**. To stop such a mail, remove it from the queue on
+  rk9-prod by hand (`postqueue -p`, `postsuper -d <queue id>`).
+- A mail that is stopped leaves `lost connection after DATA` in the Postfix log. It is no error.
+
+**Log.** An error of the sender's routes now has `frames`, the lines of the stack
+without the message. Before this an error that was not from the database had only its name.
 
 **Install the daemon** on rk9-prod after the server. The unit needs
 `StateDirectory=outreach-sender`, because `ProtectSystem=strict` blocks every
@@ -522,6 +575,8 @@ sends it again after the lease.
         else .report end) as $report
      | "\(.id) \($report | tojson)"'
    ```
+
+   For a 5xx, add `"envelopeTo": "<address>"` when the Postfix log names the recipient.
 
    No output means that every id is settled.
 3. Send each report by hand, see below.

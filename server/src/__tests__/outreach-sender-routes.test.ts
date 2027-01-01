@@ -144,7 +144,7 @@ describe("outreach sender machine API", () => {
       .set("authorization", `Bearer ${API_KEY}`)
       .send({ outcome: "failed", smtpCode: 550, response: "5.1.1 no such user" });
     expect(res.status).toBe(200);
-    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 550, "5.1.1 no such user", undefined);
+    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 550, "5.1.1 no such user", undefined, undefined);
   });
 
   it("passes on the number of the try, the time of the delivery and a missing confirmation", async () => {
@@ -156,7 +156,9 @@ describe("outreach sender machine API", () => {
     const sentAt = "2027-01-04T08:00:00.000Z";
 
     await report({ outcome: "failed", smtpCode: 450, response: "busy", attempt: 2 });
-    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 450, "busy", 2);
+    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 450, "busy", 2, undefined);
+    await report({ outcome: "failed", smtpCode: 550, response: "no", attempt: 2, envelopeTo: "b@y.fi" });
+    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 550, "no", 2, "b@y.fi");
     await report({ outcome: "sent", sentAt });
     expect(mockScheduler.markMessageSent).toHaveBeenCalledWith({}, "m1", new Date(sentAt));
     await report({ outcome: "sent", sentAt, confirmed: false });

@@ -1,10 +1,20 @@
 // RK9-1411: a mail that the SMTP server accepted must not go out twice when its
 // report does not get through. Nothing here talks to a mail server.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import express from "express";
 import type { Server } from "node:http";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,6 +41,7 @@ import {
   runOutreachSender,
   toSendReport,
 } from "../services/outreach/sender-daemon.js";
+import { computeApprovedContentHash } from "../services/outreach/approved-content.js";
 import { handoutLeaseMs } from "../services/outreach/scheduler-logic.js";
 import { JournalReplacedError, openSendJournal, type SendJournal } from "../services/outreach/send-journal.js";
 import type { SmtpResult, SmtpSendOptions } from "../services/outreach/smtp-client.js";
@@ -69,6 +80,16 @@ describe("toSendReport", () => {
     });
   });
 
+  // RK9-1439
+  it("names the recipient of a 5xx, and only of that", () => {
+    const report = toSendReport(failed(550, "550 no"), 1, "matti@y.fi");
+    expect(report).toMatchObject({ attempt: 1, envelopeTo: "matti@y.fi" });
+    expect(reportOutreachSendResultSchema.parse(report)).toEqual(report);
+    for (const result of [OK, failed(450, "450 busy"), failed(999, "999 ?")]) {
+      expect(toSendReport(result, 1, "matti@y.fi")).not.toHaveProperty("envelopeTo");
+    }
+  });
+
   it("tells when the mail left, and whether the mail server confirmed it", () => {
     expect(toSendReport(OK)).toEqual({ outcome: "sent", sentAt: expect.any(String) });
     const report = toSendReport({ ...failed(421, "smtp response timeout"), unconfirmed: true }, 2);
@@ -87,6 +108,7 @@ describe("toSendReport", () => {
       }),
     ]);
     expect(older.parse(toSendReport(failed(450, "450 busy"), 1))).toMatchObject({ outcome: "failed", smtpCode: 450 });
+    expect(older.parse(toSendReport(failed(550, "550 no"), 1, "matti@y.fi"))).toMatchObject({ outcome: "failed", smtpCode: 550 });
     expect(older.parse(toSendReport({ ...failed(421, "timeout"), unconfirmed: true }))).toMatchObject({ outcome: "sent" });
   });
 });
@@ -96,6 +118,8 @@ describe("runOutreachSender", () => {
    * `polls`: the ids in each answer of the queue; the daemon stops after the last one, or after 12 poll intervals.
    * `reports`: the status of each report answer, "down" for a network error; 200 after the last one.
    * `clearance`: the server's answer before each send. Without it the server is older than RK9-1437.
+   * `onPoll`: runs when the daemon asks for the queue, with the number of the poll from 1.
+   * `onDial`: runs during the SMTP dialog, before the mail is handed over. `onSent`: right after that.
    */
   async function run(
     polls: string[][],
@@ -105,32 +129,50 @@ describe("runOutreachSender", () => {
       journal,
       attempt,
       clearance,
-    }: { journal?: SendJournal; attempt?: number; clearance?: (id: string) => Response | Promise<Response> } = {},
+      onPoll,
+      onDial,
+      onSent,
+      envelopeTo = () => "matti@y.fi",
+    }: {
+      journal?: SendJournal;
+      attempt?: number;
+      clearance?: (id: string) => Response | Promise<Response>;
+      onPoll?: (poll: number) => void;
+      onDial?: (id: string) => void;
+      onSent?: (id: string) => void;
+      envelopeTo?: (id: string) => string;
+    } = {},
   ) {
     const stop = new AbortController();
     /** What happened, in order. */
     const steps: string[] = [];
     const posted: Array<{ id: string; body: unknown }> = [];
     const sleeps: number[] = [];
-    const sendMail = vi.fn(async (mail: SmtpSendOptions) => {
-      mail.beforeHandover?.();
+    let sends = 0;
+    let pollCount = 0;
+    const sendMail = async (mail: SmtpSendOptions) => {
+      onDial?.(mail.data);
+      await mail.beforeHandover?.();
+      sends += 1;
       steps.push(`send ${mail.data}`);
+      onSent?.(mail.data);
       return smtp.shift() ?? OK;
-    });
+    };
     const fetchStub = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const path = new URL(String(url)).pathname;
       if (path.endsWith("/send-queue")) {
+        onPoll?.((pollCount += 1));
         const ids = polls.shift() ?? [];
         if (polls.length === 0 && ids.length === 0) stop.abort();
         return Response.json({
-          items: ids.map((id) => ({ id, attempt, envelopeFrom: "a@x.fi", envelopeTo: "matti@y.fi", raw: id })),
+          items: ids.map((id) => ({ id, attempt, envelopeFrom: "a@x.fi", envelopeTo: envelopeTo(id), raw: id })),
           ...(clearance ? { clearance: true } : {}),
         });
       }
       if (path.endsWith("/clearance")) {
         const id = path.split("/").at(-2)!;
         steps.push(`clear ${id}`);
-        expect(JSON.parse(String(init?.body))).toEqual({ envelopeTo: "matti@y.fi" });
+        expect(JSON.parse(String(init?.body))).toEqual({ envelopeTo: envelopeTo(id) });
         return clearance!(id);
       }
       posted.push({ id: path.split("/").at(-2)!, body: JSON.parse(String(init?.body)) });
@@ -155,7 +197,7 @@ describe("runOutreachSender", () => {
         if (sleeps.filter((s) => s === 7).length === 12) stop.abort();
       },
     });
-    return { posted, steps, sleeps, sends: sendMail.mock.calls.length, pollsLeft: polls.length };
+    return { posted, steps, sleeps, sends, pollsLeft: polls.length };
   }
   const sent = (id: string) => ({ id, body: { outcome: "sent", sentAt: expect.any(String) } });
   const unconfirmed = (id: string) => ({ id, body: { outcome: "sent", confirmed: false, sentAt: expect.any(String) } });
@@ -317,6 +359,37 @@ describe("runOutreachSender", () => {
       }
     });
 
+    // RK9-1439: a slow dialog left more than a minute between the clearance and the mail.
+    it("sees a refusal that comes during the SMTP dialog", async () => {
+      let refused = false;
+      const { sends, posted } = await run([["m1"], []], [], [], {
+        onDial: () => {
+          refused = true;
+        },
+        clearance: () => (refused ? no() : yes()),
+      });
+      expect(sends).toBe(0);
+      expect(posted).toEqual([]);
+    });
+
+    it("sends no second mail to a refused address while the server does not know of the refusal", async () => {
+      const envelopeTo = (id: string) => (id === "m3" ? "other@y.fi" : id === "m2" ? " Matti@Y.fi" : "matti@y.fi");
+      // The server refuses the report of m1 once, and then takes it and stops the address itself.
+      let suppressed = false;
+      const { steps, posted } = await run([["m1", "m2", "m3"], ["m2"], []], [400, 200, 200], [failed(550, "550 no such user")], {
+        envelopeTo,
+        onPoll: (poll) => {
+          suppressed = poll > 1;
+        },
+        clearance: (id) => (suppressed && id === "m2" ? no() : yes()),
+      });
+      expect(steps.filter((step) => step !== "pause")).toEqual(["clear m1", "send m1", "clear m3", "send m3", "clear m2"]);
+      expect(posted.filter(({ id }) => id === "m1")).toHaveLength(2);
+      const log = (["log", "warn", "error"] as const).flatMap((m) => vi.mocked(console[m]).mock.calls.flat()).join("\n");
+      expect(log).toContain("did not send m2, its recipient was refused");
+      expect(log).not.toMatch(/matti|@/i);
+    });
+
     it("is not asked from an older server, and the log says so once", async () => {
       const { sends, steps } = await run([["m1"], ["m2"], []], []);
       expect(sends).toBe(2);
@@ -336,7 +409,10 @@ describe("runOutreachSender", () => {
   it("does not send a mail again after a final refusal, and repeats the refusal", async () => {
     const { posted, sends } = await run([["m1"], ["m1"], []], [], [failed(550, "550 no such user")]);
     expect(sends).toBe(1);
-    const report = { id: "m1", body: { outcome: "failed", smtpCode: 550, response: "550 no such user" } };
+    const report = {
+      id: "m1",
+      body: { outcome: "failed", smtpCode: 550, response: "550 no such user", envelopeTo: "matti@y.fi" },
+    };
     expect(posted).toEqual([report, report]);
   });
 
@@ -361,9 +437,11 @@ describe("runOutreachSender", () => {
 
   it("logs no address and no text of the mail server", async () => {
     const refusal = failed(550, "550 5.1.1 <matti@y.fi>: user matti unknown");
-    await run([["m1", "m2", "m3"], []], [500, 400], [refusal, LOST_REPLY]);
+    const envelopeTo = (id: string) => (id === "m1" ? "matti@y.fi" : "maija@y.fi");
+    await run([["m1", "m2", "m3"], []], [500, 400], [refusal, LOST_REPLY], { envelopeTo });
     await run([["m4"], []], [], []);
     const log = (["log", "warn", "error"] as const).flatMap((m) => vi.mocked(console[m]).mock.calls.flat()).join("\n");
+    expect(log).not.toContain("maija");
     expect(log).toContain("send failed m1 to y.fi (550 5.1.1)");
     expect(log).toContain("nobody knows whether m2 to y.fi left (421 smtp response timeout)");
     expect(log).toContain("sent m4 to y.fi (250)");
@@ -482,6 +560,120 @@ describe("runOutreachSender", () => {
       expect(posted).toContainEqual(sent("m1"));
     });
 
+    // RK9-1439: these keep the inode, so the process did not see them.
+    const withMail = (id: string) => `${JSON.stringify({ id, at: new Date().toISOString(), event: "handover" })}\n`;
+    const inPlace: Array<[string, () => void]> = [
+      ["emptied in place", () => truncateSync(file())],
+      ["overwritten in place with an older copy", () => copyFileSync(`${file()}.backup`, file())],
+    ];
+    const withBackup = () => {
+      const journal = restart();
+      journal.handover("m0");
+      journal.outcome("m0", { outcome: "sent", sentAt: new Date().toISOString() });
+      journal.settled("m0");
+      copyFileSync(file(), `${file()}.backup`);
+      return journal;
+    };
+    const afterwards = async () => {
+      const next = await run([["m1"], []], [], [], { journal: restart() });
+      expect(next.sends).toBe(0);
+      expect(next.posted).toContainEqual(sent("m1"));
+    };
+
+    it.each(inPlace)("does not send a mail again after the file was %s before the process ends", async (_name, change) => {
+      const journal = withBackup();
+      const inode = statSync(file()).ino;
+      // The last poll: after it, the daemon only ends.
+      await run([["m1"], []], Array(100).fill(400), [], { journal, onPoll: (poll) => void (poll === 2 && change()) });
+      expect(statSync(file()).ino).toBe(inode);
+      const log = vi.mocked(console.error).mock.calls.flat().join("\n");
+      expect(log).toContain("the next process reports these: m1 (sent)");
+      await afterwards();
+    });
+
+    it.each(inPlace)("writes the open report back at the next poll after the file was %s", async (_name, change) => {
+      const journal = withBackup();
+      let atPoll = "";
+      await run([["m1"], [], []], Array(100).fill(400), [], {
+        journal,
+        onPoll: (poll) => {
+          if (poll === 2) change();
+          // What a SIGKILL here would leave.
+          if (poll === 3) atPoll = readFileSync(file(), "utf8");
+        },
+      });
+      writeFileSync(file(), atPoll);
+      await afterwards();
+    });
+
+    it("writes the open report back before the next mail is handed over", async () => {
+      const journal = withBackup();
+      let atHandover = "";
+      await run([["m1", "m2"], []], [400], [], {
+        journal,
+        onDial: (id) => void (id === "m2" && truncateSync(file())),
+        onSent: () => {
+          atHandover = readFileSync(file(), "utf8");
+        },
+      });
+      expect(atHandover).toContain('"m1"');
+      expect(atHandover).toContain('"m2"');
+    });
+
+    it("does not lose an open report when the file is removed and the process then dies", async () => {
+      const journal = restart();
+      // The process finds it at the next poll, and ends by itself.
+      const running = run([["m1"], [], ["m2"], []], Array(100).fill(400), [], {
+        journal,
+        onPoll: (poll) => void (poll === 2 && rmSync(file())),
+      });
+      await expect(running).rejects.toThrow(JournalReplacedError);
+      await afterwards();
+    });
+
+    it("leaves the state of a mail to the process that knows it, and not to an older copy", () => {
+      const journal = restart();
+      journal.handover("m1");
+      copyFileSync(file(), `${file()}.backup`);
+      journal.outcome("m1", { outcome: "failed", smtpCode: 450, response: "" });
+      journal.settled("m1");
+      copyFileSync(`${file()}.backup`, file());
+      expect(journal.handToNextProcess()).toBe(true);
+      // The copy says that nobody knows whether m1 left. It did not, and the server knows that.
+      expect(restart()).toMatchObject({ finished: new Map(), unreported: new Map() });
+    });
+
+    it("ends the process when somebody restores a journal with mails that it does not know", async () => {
+      const journal = restart();
+      const running = run([[], ["m0"], []], [], [], {
+        journal,
+        onPoll: (poll) => void (poll === 1 && writeFileSync(file(), withMail("m0"))),
+      });
+      await expect(running).rejects.toThrow("does not know");
+      expect((await run([["m0"], []], [], [], { journal: restart() })).sends).toBe(0);
+    });
+
+    it("holds the sending while the file cannot be read, and writes nothing to an unchanged one", async () => {
+      const journal = restart();
+      journal.handover("m0");
+      journal.settled("m0");
+      const before = readFileSync(file(), "utf8");
+      journal.verify();
+      expect(journal.handToNextProcess()).toBe(true);
+      expect(readFileSync(file(), "utf8")).toBe(before);
+
+      const broken: SendJournal = {
+        ...journal,
+        verify: () => {
+          throw new Error("EIO");
+        },
+      };
+      const polls = [["m1"], []];
+      const { sends } = await run(polls, [], [], { journal: broken });
+      expect({ sends, polls }).toEqual({ sends: 0, polls: [["m1"], []] });
+      expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("on hold until the journal works again");
+    });
+
     it("stays and sends nothing when it cannot pass on an open report, and ends after the server took it", async () => {
       const clearance = (id: string) => {
         if (id === "m2") rmSync(dir, { recursive: true });
@@ -512,7 +704,7 @@ describe("runOutreachSender", () => {
       expect(posted).toEqual([
         { id: "m1", body: { outcome: "failed", smtpCode: 550, response: expect.any(String), attempt: 1 } },
       ]);
-      expect(readFileSync(file(), "utf8")).not.toContain("matti");
+      expect(readFileSync(file(), "utf8")).not.toMatch(/matti|@/);
     });
 
     it("warns about a file that is missing, empty or damaged, and not about a normal one", () => {
@@ -593,6 +785,7 @@ describe("the daemon against the real routes", () => {
   let apiUrl = "";
   /** Answers of a broken server, before the request reaches the route. */
   let brokenReports = 0;
+  let onBrokenReport: () => Promise<unknown> = async () => {};
   /** Answers that the daemon does not get although the route has done its work. */
   let lostAnswers = 0;
 
@@ -601,13 +794,14 @@ describe("the daemon against the real routes", () => {
     db = createDb(tempDb.connectionString);
     const app = express();
     app.use(express.json());
-    app.post("/api/outreach/messages/:id/report", (_req, res, next) => {
+    app.post("/api/outreach/messages/:id/report", async (_req, res, next) => {
       if (lostAnswers > 0) {
         lostAnswers -= 1;
         res.json = () => res.status(502).end();
       }
       if (brokenReports === 0) return next();
       brokenReports -= 1;
+      await onBrokenReport();
       res.status(500).end();
     });
     app.use("/api", outreachSenderRoutes(db, { apiKey: "k", unsubscribeBaseUrl: "https://paperclip.example" }));
@@ -652,7 +846,12 @@ describe("the daemon against the real routes", () => {
   /** Runs until the daemon has nothing left to send; each idle poll also ends every handout lease. */
   async function runDaemon(result: SmtpResult, onPauseBetweenMails: () => Promise<unknown> = async () => {}) {
     const stop = new AbortController();
-    const sendMail = vi.fn(async (_mail: SmtpSendOptions) => result);
+    recipients = [];
+    const sendMail = async (mail: SmtpSendOptions) => {
+      await mail.beforeHandover?.();
+      recipients.push(mail.envelopeTo);
+      return result;
+    };
     let idle = 0;
     await runOutreachSender({
       apiUrl,
@@ -670,8 +869,7 @@ describe("the daemon against the real routes", () => {
         if (idle === 5) stop.abort();
       },
     });
-    recipients = sendMail.mock.calls.map(([mail]) => mail.envelopeTo);
-    return sendMail.mock.calls.length;
+    return recipients.length;
   }
   let recipients: string[] = [];
 
@@ -694,6 +892,25 @@ describe("the daemon against the real routes", () => {
       sentAt: null,
     });
     expect(await stored(third)).toMatchObject({ status: "sent" });
+  });
+
+  // RK9-1439
+  it("suppresses the refused address although somebody edited the recipient before the report", async () => {
+    const id = await queueMessage("old@p.example");
+    const { prospectId } = await stored(id);
+    await db
+      .update(outreachMessages)
+      .set({
+        approvedContentHash: computeApprovedContentHash({ subject: "s", bodyText: "b", bodyHtml: null, inReplyTo: null, recipientEmail: "old@p.example" }),
+      })
+      .where(eq(outreachMessages.id, id));
+    brokenReports = 1;
+    onBrokenReport = () => db.update(outreachProspects).set({ email: "new@p.example" }).where(eq(outreachProspects.id, prospectId));
+    expect(await runDaemon(failed(550, "550 no such user"))).toBe(1);
+    expect(await stored(id)).toMatchObject({ status: "failed" });
+    const entries = await db.select().from(outreachSuppressions).where(like(outreachSuppressions.email, "%@p.example"));
+    expect(entries.map((entry) => entry.email)).toContain("old@p.example");
+    expect(entries.map((entry) => entry.email)).not.toContain("new@p.example");
   });
 
   it("stores a hard failure whose response is too long and ends in half an emoji", async () => {
