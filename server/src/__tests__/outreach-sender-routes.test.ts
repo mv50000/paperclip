@@ -6,6 +6,7 @@ const mockScheduler = vi.hoisted(() => ({
   listSendQueue: vi.fn(),
   markMessageSent: vi.fn(),
   markMessageFailed: vi.fn(),
+  markMessageUnconfirmed: vi.fn(),
 }));
 const mockMessages = vi.hoisted(() => ({
   getMessageById: vi.fn(),
@@ -37,6 +38,7 @@ describe("outreach sender machine API", () => {
     mockScheduler.listSendQueue.mockReset();
     mockScheduler.markMessageSent.mockReset();
     mockScheduler.markMessageFailed.mockReset();
+    mockScheduler.markMessageUnconfirmed.mockReset();
     mockMessages.getMessageById.mockReset();
   });
 
@@ -135,7 +137,24 @@ describe("outreach sender machine API", () => {
       .set("authorization", `Bearer ${API_KEY}`)
       .send({ outcome: "failed", smtpCode: 550, response: "5.1.1 no such user" });
     expect(res.status).toBe(200);
-    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 550, "5.1.1 no such user");
+    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 550, "5.1.1 no such user", undefined);
+  });
+
+  it("passes on the number of the try, the time of the delivery and a missing confirmation", async () => {
+    mockMessages.getMessageById.mockResolvedValue({ id: "m1" });
+    for (const mark of Object.values(mockScheduler)) mark.mockResolvedValue({ ok: true, message: { id: "m1" } });
+    const app = await createApp();
+    const report = (body: Record<string, unknown>) =>
+      request(app).post("/api/outreach/messages/m1/report").set("authorization", `Bearer ${API_KEY}`).send(body).expect(200);
+    const sentAt = "2027-01-04T08:00:00.000Z";
+
+    await report({ outcome: "failed", smtpCode: 450, response: "busy", attempt: 2 });
+    expect(mockScheduler.markMessageFailed).toHaveBeenCalledWith({}, "m1", 450, "busy", 2);
+    await report({ outcome: "sent", sentAt });
+    expect(mockScheduler.markMessageSent).toHaveBeenCalledWith({}, "m1", new Date(sentAt));
+    await report({ outcome: "sent", sentAt, confirmed: false });
+    expect(mockScheduler.markMessageUnconfirmed).toHaveBeenCalledWith({}, "m1", new Date(sentAt));
+    expect(mockScheduler.markMessageSent).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a failed report missing smtpCode/response (validation)", async () => {

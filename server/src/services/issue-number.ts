@@ -4,7 +4,7 @@ import { companies, issues } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
 import { notFound } from "../errors.js";
 
-type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /**
  * Reserves the company's next issue number. Call it in the transaction that

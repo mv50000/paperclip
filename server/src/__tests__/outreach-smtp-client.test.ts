@@ -1,5 +1,5 @@
-import { createServer, type Server, type Socket } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sendMail } from "../services/outreach/smtp-client.js";
 
 interface FakeSmtpOptions {
@@ -147,6 +147,79 @@ describe("sendMail (raw SMTP dialog)", () => {
     });
     expect(result.ok).toBe(false);
     expect(result.code).toBe(421);
+  });
+
+  // RK9-1434: the server may have the mail, so a 421 (a retry) would send it twice.
+  describe("after the whole mail is handed over", () => {
+    async function send(atEnd: (socket: Socket) => void, atData: (socket: Socket) => void = (s) => s.write("354 Go ahead\r\n")) {
+      server = createServer((socket: Socket) => {
+        socket.on("error", () => {});
+        socket.write("220 fake.local ESMTP\r\n");
+        socket.on("data", (chunk) => {
+          const text = chunk.toString("utf8");
+          if (/^DATA/i.test(text)) atData(socket);
+          else if (text.endsWith("\r\n.\r\n")) atEnd(socket);
+          else if (!/^QUIT/i.test(text)) socket.write("250 OK\r\n");
+        });
+      });
+      await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+      const beforeHandover = vi.fn();
+      const result = await sendMail({
+        host: "127.0.0.1",
+        port: (server.address() as AddressInfo).port,
+        envelopeFrom: "outreach@example.fi",
+        envelopeTo: "prospect@example.fi",
+        data: "Subject: hi\r\n\r\nHello.",
+        timeoutMs: 300,
+        beforeHandover,
+      });
+      return { result, handovers: beforeHandover.mock.calls.length };
+    }
+
+    it.each<[string, (socket: Socket) => void]>([
+      ["closes the connection", (s) => s.destroy()],
+      ["says nothing", () => {}],
+      ["sends half a reply", (s) => s.end("25")],
+      ["sends a code that is no answer", (s) => s.write("354 Go ahead\r\n")],
+    ])("the outcome is unconfirmed when the server %s", async (_name, atEnd) => {
+      expect(await send(atEnd)).toMatchObject({ result: { ok: false, unconfirmed: true }, handovers: 1 });
+    });
+
+    it("the first reply counts when the server takes the mail and then shuts down", async () => {
+      const { result } = await send((s) => s.end("250 2.0.0 queued\r\n421 4.3.2 shutting down\r\n"));
+      expect(result).toMatchObject({ ok: true, code: 250, response: "250 2.0.0 queued" });
+    });
+
+    it("a refusal of the mail is no unconfirmed outcome", async () => {
+      const { result } = await send((s) => s.write("451 4.3.0 try later\r\n"));
+      expect(result).toMatchObject({ ok: false, code: 451 });
+      expect(result.unconfirmed).toBeUndefined();
+    });
+
+    it("a connection that breaks before the handover is a normal retry", async () => {
+      const { result, handovers } = await send(() => {}, (s) => s.destroy());
+      expect(result).toMatchObject({ ok: false, code: 421 });
+      expect(result.unconfirmed).toBeUndefined();
+      expect(handovers).toBe(0);
+    });
+  });
+
+  it("writes no mail when the caller stops the handover", async () => {
+    const onData = vi.fn();
+    const fake = await startFakeSmtp({ onData });
+    server = fake.server;
+    const sending = sendMail({
+      host: "127.0.0.1",
+      port: fake.port,
+      envelopeFrom: "outreach@example.fi",
+      envelopeTo: "prospect@example.fi",
+      data: "Subject: hi\r\n\r\nHello.",
+      beforeHandover: () => {
+        throw new Error("disk full");
+      },
+    });
+    await expect(sending).rejects.toThrow("disk full");
+    expect(onData).not.toHaveBeenCalled();
   });
 
   it("does not crash the process when the socket errors right after the final response", async () => {

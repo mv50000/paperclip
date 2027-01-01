@@ -19,9 +19,15 @@
 //   SMTP_PORT                 default: 25
 //   OUTREACH_SENDER_POLL_MS   default: 30000 (queue-empty poll interval)
 //   OUTREACH_SENDER_BATCH     default: 5 (messages fetched per poll)
+//   STATE_DIRECTORY           set by systemd (`StateDirectory=` in the unit). The
+//                             daemon keeps there which mails it has handed over
+//                             (send-journal.ts). Without it a crash can send a
+//                             mail twice, and the daemon says so at the start.
 //
-// Exits 1 on missing required config. Runs until killed (SIGINT/SIGTERM).
+// Exits 1 on missing required config, or when the state directory cannot be
+// written. Runs until killed (SIGINT/SIGTERM).
 
+import { openSendJournal } from "../src/services/outreach/send-journal.js";
 import { runOutreachSender } from "../src/services/outreach/sender-daemon.js";
 
 const API_URL = process.env.PAPERCLIP_API_URL?.replace(/\/+$/, "");
@@ -36,6 +42,13 @@ if (!API_URL || !API_KEY) {
   process.exit(1);
 }
 
+// systemd separates several directories with a colon.
+const STATE_DIR = process.env.STATE_DIRECTORY?.split(":")[0];
+if (!STATE_DIR) {
+  console.warn("outreach-sender: no STATE_DIRECTORY, so a crash can send a mail twice. Add StateDirectory= to the unit");
+}
+const journal = STATE_DIR ? openSendJournal(STATE_DIR) : undefined;
+
 const stop = new AbortController();
 process.on("SIGINT", () => stop.abort());
 process.on("SIGTERM", () => stop.abort());
@@ -49,5 +62,6 @@ await runOutreachSender({
   pollMs: POLL_MS,
   batchSize: BATCH_SIZE,
   signal: stop.signal,
+  journal,
 });
 console.log("outreach-sender: stopped");

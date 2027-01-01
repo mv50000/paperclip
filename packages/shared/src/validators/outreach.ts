@@ -259,13 +259,23 @@ export type CheckOutreachSuppression = z.infer<typeof checkOutreachSuppressionSc
 // RK9-194: the rk9-prod sender daemon's report-back payload after dialing
 // Postfix for one queued message. `smtpCode`/`response` are required on a
 // failure so the scheduler can classify 4xx (retry) vs 5xx (bounce+suppress).
+// RK9-1434: the daemon is installed separately, so every later field is optional,
+// and a server that does not know it must still do the safe thing without it.
 export const reportOutreachSendResultSchema = z.discriminatedUnion("outcome", [
   z.object({
     outcome: z.literal("sent"),
     sentAt: z.coerce.date().optional(),
+    /**
+     * False: the whole mail was handed over, but the final reply never came, so
+     * nobody knows whether it left. It is a kind of `sent` and not an outcome of
+     * its own, because an older server then also never sends the mail again.
+     */
+    confirmed: z.boolean().optional(),
   }),
   z.object({
     outcome: z.literal("failed"),
+    /** The `attempt` of the queue item. Lets the server skip a report that it has already counted. */
+    attempt: z.number().int().min(1).max(1_000_000).optional(),
     smtpCode: z.number().int().min(400).max(599),
     response: z.string().trim().min(1).max(2000),
   }),

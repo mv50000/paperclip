@@ -1,10 +1,15 @@
 import { timingSafeEqual } from "node:crypto";
 import { Router, type RequestHandler } from "express";
 import type { Db } from "@paperclipai/db";
-import { isUuidLike, reportOutreachSendResultSchema } from "@paperclipai/shared";
+import { isUuidLike, reportOutreachSendResultSchema, type ReportOutreachSendResult } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { notFound, unauthorized } from "../errors.js";
-import { listSendQueue, markMessageFailed, markMessageSent } from "../services/outreach/scheduler.js";
+import {
+  listSendQueue,
+  markMessageFailed,
+  markMessageSent,
+  markMessageUnconfirmed,
+} from "../services/outreach/scheduler.js";
 import { getMessageById } from "../services/outreach/messages.js";
 import { reportReplySend } from "../services/outreach/reply-send.js";
 
@@ -63,10 +68,13 @@ export function outreachSenderRoutes(
         return;
       }
 
+      const report = req.body as ReportOutreachSendResult;
       const result =
-        req.body.outcome === "sent"
-          ? await markMessageSent(db, messageId, req.body.sentAt)
-          : await markMessageFailed(db, messageId, req.body.smtpCode, req.body.response);
+        report.outcome === "failed"
+          ? await markMessageFailed(db, messageId, report.smtpCode, report.response, report.attempt)
+          : report.confirmed === false
+            ? await markMessageUnconfirmed(db, messageId, report.sentAt)
+            : await markMessageSent(db, messageId, report.sentAt);
 
       if (!result.ok) {
         res.status(result.reason === "not_found" ? 404 : 409).json({ error: result.reason });

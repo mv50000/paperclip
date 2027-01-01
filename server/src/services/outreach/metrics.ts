@@ -16,6 +16,7 @@ import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
 import { logger } from "../../middleware/logger.js";
 import { listPauseBounces, type PauseBounce } from "./bounces.js";
 import { OPT_OUT_REVIEW_ORIGIN_KIND } from "./opt-out-review.js";
+import { UNCONFIRMED_SEND_ORIGIN_KIND } from "./send-report.js";
 import { countQueuedReplies } from "./reply-send.js";
 import { listActivePauses, type OutreachSenderPause } from "./sender-pauses.js";
 import { getOutreachDnsblState, isDnsblListTrustworthy, type OutreachDnsblState } from "./dnsbl.js";
@@ -506,8 +507,8 @@ async function listOpenReplies(db: Db): Promise<{ total: number; oldest: Outreac
       sql`not exists (
             select 1 from rk9_email_messages answer, unnest(answer.to_addresses) recipient
             where answer.company_id = ${issues.companyId} and answer.direction = 'outbound'
-              -- RK9-1396: a queued or failed answer has not reached anybody.
-              and answer.status not in ('bounced', 'queued', 'failed')
+              -- RK9-1396: a queued or failed answer has not reached anybody, an unknown one perhaps not (RK9-1434).
+              and answer.status not in ('bounced', 'queued', 'failed', 'unknown')
               and answer.in_reply_to_id in (
                 select parent.id from rk9_email_messages parent where parent.issue_id = ${issues.id}
               )
@@ -537,26 +538,27 @@ async function listOpenReplies(db: Db): Promise<{ total: number; oldest: Outreac
 
 const DIGEST_OPEN_REPLIES_SHOWN = 5;
 
-async function listOpenOptOutReviews(db: Db): Promise<string[]> {
+/** Identifiers of the open issues that an outreach job opened for a human. */
+async function listOpenIssues(db: Db, originKind: string): Promise<string[]> {
   const rows = await db
     .select({ identifier: issues.identifier })
     .from(issues)
     .where(
       and(
-        eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND),
+        eq(issues.originKind, originKind),
         notInArray(issues.status, ["done", "cancelled"]),
         visibleIssueCondition(),
       ),
     )
-    // A sender that matches a prospect first: spam from strangers must not hide it.
+    // Opt-out requests: a sender that matches a prospect first. Spam from strangers must not hide it.
     .orderBy(sql`${issues.originId} is null`, issues.createdAt);
   return rows.map((r) => r.identifier ?? "?");
 }
 
-function formatOptOutReviewLine(identifiers: string[]): string | null {
+function formatOpenIssuesLine(label: string, identifiers: string[]): string | null {
   if (identifiers.length === 0) return null;
   const more = identifiers.length - DIGEST_OPEN_REPLIES_SHOWN;
-  return `🛑 Opt-out käsittelemättä ${identifiers.length}: ${identifiers.slice(0, DIGEST_OPEN_REPLIES_SHOWN).join(", ")}${more > 0 ? `, +${more}` : ""}`;
+  return `${label} ${identifiers.length}: ${identifiers.slice(0, DIGEST_OPEN_REPLIES_SHOWN).join(", ")}${more > 0 ? `, +${more}` : ""}`;
 }
 
 function formatOpenRepliesLine(total: number, oldest: OutreachOpenReply[], now: Date): string | null {
@@ -581,6 +583,7 @@ function formatDigestText(
   replyUnmatchedToday: number,
   openRepliesLine: string | null,
   optOutReviewLine: string | null,
+  unconfirmedSendLine: string | null,
 ): string {
   const warningLine =
     approvedWithoutSequenceTotal > 0
@@ -600,7 +603,7 @@ function formatDigestText(
       : null;
   if (senders.length === 0) {
     const empty = `Outreach-digest ${date}: ei aktiivisia lähettäjiä.`;
-    const lines = [empty, optOutReviewLine, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
+    const lines = [empty, optOutReviewLine, unconfirmedSendLine, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
       (l): l is string => l !== null,
     );
     return lines.join("\n");
@@ -608,6 +611,7 @@ function formatDigestText(
   const lines = [`Outreach-digest ${date}:`];
   // First, because the morning digest cuts this text at 600 characters.
   if (optOutReviewLine) lines.push(optOutReviewLine);
+  if (unconfirmedSendLine) lines.push(unconfirmedSendLine);
   if (openRepliesLine) lines.push(openRepliesLine);
   for (const s of senders) {
     const status = s.paused ? " [PAUSELLA]" : "";
@@ -688,7 +692,8 @@ export async function buildOutreachDigest(
   const inboundUnroutedTotal = await countInboundUnrouted(db);
   const replyUnmatchedToday = await countReplyUnmatchedToday(db, range);
   const openReplies = await listOpenReplies(db);
-  const openOptOutReviews = await listOpenOptOutReviews(db);
+  const openOptOutReviews = await listOpenIssues(db, OPT_OUT_REVIEW_ORIGIN_KIND);
+  const openUnconfirmedSends = await listOpenIssues(db, UNCONFIRMED_SEND_ORIGIN_KIND);
 
   const senders: OutreachDigestSenderSummary[] = await Promise.all(
     sequenceRows.map(async (seq) => {
@@ -736,7 +741,8 @@ export async function buildOutreachDigest(
       inboundUnroutedTotal,
       replyUnmatchedToday,
       formatOpenRepliesLine(openReplies.total, openReplies.oldest, now),
-      formatOptOutReviewLine(openOptOutReviews),
+      formatOpenIssuesLine("🛑 Opt-out käsittelemättä", openOptOutReviews),
+      formatOpenIssuesLine("❓ Lähtöä ei tiedetä, tarkista", openUnconfirmedSends),
     ),
   };
 }

@@ -2,7 +2,7 @@
 // decisions (window, cap, ramp, retry, SMTP classification) live in
 // `scheduler-logic.ts` and are unit-tested there without a database.
 
-import { and, asc, eq, gte, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
 import type { OutreachProspectStatus } from "@paperclipai/shared";
@@ -14,6 +14,7 @@ import { recordEvent } from "./events.js";
 import { listActivePauses } from "./sender-pauses.js";
 import { listReplyQueue } from "./reply-send.js";
 import { logActivity } from "../activity-log.js";
+import { inReportTransaction, plausibleSentAt, reportUnconfirmedSend } from "./send-report.js";
 import { verifyApprovedContent } from "./approved-content.js";
 import {
   checkRecipientDomain,
@@ -26,6 +27,7 @@ import {
   classifySmtpCode,
   effectiveDailyCap,
   handoutLeaseMs,
+  isCountedAttempt,
   isWithinSendWindow,
   remainingDailyCapacity,
   retryDelayMs,
@@ -67,7 +69,8 @@ async function countSentOrQueuedToday(
         eq(outreachSequences.senderIdentity, senderIdentity),
         or(
           and(
-            eq(outreachMessages.status, "sent"),
+            // RK9-1434: an `unknown` mail has probably left, so it uses the cap too.
+            inArray(outreachMessages.status, ["sent", "unknown"]),
             gte(outreachMessages.sentAt, range.start),
             lt(outreachMessages.sentAt, range.end),
           ),
@@ -81,6 +84,9 @@ async function countSentOrQueuedToday(
     );
   return Number(rows[0]?.count ?? 0);
 }
+
+/** `rejected_by` of a message that left the queue without a human decision. */
+const SCHEDULER_ACTOR = "system:scheduler";
 
 /**
  * A message that can no longer be sent never leaves the queue silently.
@@ -101,7 +107,7 @@ async function rejectQueuedMessage(
     .update(outreachMessages)
     .set({
       status: "rejected",
-      rejectedBy: "system:scheduler",
+      rejectedBy: SCHEDULER_ACTOR,
       rejectedAt: now,
       rejectReason: reason,
       updatedAt: now,
@@ -272,6 +278,8 @@ async function runQueueDueMessages(
 
 export interface SendQueueItem {
   id: string;
+  /** RK9-1434: which try this is, from 1. The daemon sends it back with a failure. */
+  attempt: number;
   envelopeFrom: string;
   envelopeTo: string;
   raw: string;
@@ -404,6 +412,7 @@ export async function listSendQueue(
     });
     items.push({
       id: row.message.id,
+      attempt: row.message.attempts + 1,
       envelopeFrom: row.senderIdentity,
       envelopeTo: row.prospectEmail,
       raw: buildRawEmail({
@@ -426,13 +435,74 @@ export type ReportSendResult =
   | { ok: true; message: typeof outreachMessages.$inferSelect }
   | { ok: false; reason: "not_found" | "invalid_transition" };
 
-export async function markMessageSent(db: Db, id: string, sentAt: Date = new Date()): Promise<ReportSendResult> {
-  const [updated] = await db
-    .update(outreachMessages)
-    .set({ status: "sent", sentAt, lastError: null, nextRetryAt: null, updatedAt: sentAt })
-    .where(and(eq(outreachMessages.id, id), eq(outreachMessages.status, "queued")))
-    .returning();
-  return updated ? { ok: true, message: updated } : { ok: false, reason: "invalid_transition" };
+/** `no key update`, because other rows (events) reference the message while this runs. */
+async function lockMessage(tx: Db, id: string) {
+  const [message] = await tx.select().from(outreachMessages).where(eq(outreachMessages.id, id)).for("no key update");
+  return message ?? null;
+}
+
+/**
+ * RK9-1434: a report that the mail left is true whatever the queue did in the
+ * meantime. When the reports do not get through, the lease ends, and a prospect
+ * who is no longer contactable makes `listSendQueue` reject the message.
+ * `messageId` is set at the first handout, so without it the daemon never had the mail.
+ */
+function mayHaveLeft(message: typeof outreachMessages.$inferSelect): boolean {
+  if (message.status === "queued" || message.status === "unknown") return true;
+  return message.status === "rejected" && message.rejectedBy === SCHEDULER_ACTOR && message.messageId !== null;
+}
+
+/** `reportedAt`: when the mail server took the mail. The report itself can come much later. */
+export async function markMessageSent(db: Db, id: string, reportedAt?: Date): Promise<ReportSendResult> {
+  return inReportTransaction(db, async (tx) => {
+    const message = await lockMessage(tx, id);
+    if (!message) return { ok: false, reason: "not_found" };
+    if (!mayHaveLeft(message)) return { ok: false, reason: "invalid_transition" };
+    if (message.status === "rejected") {
+      logger.warn({ messageId: id, rejectReason: message.rejectReason }, "outreach report: a rejected message had left");
+    }
+    const now = new Date();
+    const sentAt = plausibleSentAt(reportedAt, message.queuedAt ?? message.createdAt, now);
+    const [updated] = await tx
+      .update(outreachMessages)
+      // `updatedAt` is the time of this change: the cutover export selects its rows by it.
+      .set({ status: "sent", sentAt, lastError: null, nextRetryAt: null, updatedAt: now })
+      .where(eq(outreachMessages.id, id))
+      .returning();
+    return { ok: true, message: updated };
+  });
+}
+
+/**
+ * RK9-1434: the connection broke after the whole mail was handed over. The
+ * message leaves the queue for good, and a human finds out whether it left.
+ */
+export async function markMessageUnconfirmed(db: Db, id: string, reportedAt?: Date): Promise<ReportSendResult> {
+  return inReportTransaction(db, async (tx, publications) => {
+    const message = await lockMessage(tx, id);
+    if (!message) return { ok: false, reason: "not_found" };
+    if (!mayHaveLeft(message) || message.status === "unknown") return { ok: false, reason: "invalid_transition" };
+    const now = new Date();
+    const sentAt = plausibleSentAt(reportedAt, message.queuedAt ?? message.createdAt, now);
+    const [updated] = await tx
+      .update(outreachMessages)
+      .set({
+        status: "unknown",
+        sentAt,
+        lastError: "the connection broke before the mail server answered",
+        nextRetryAt: null,
+        updatedAt: now,
+      })
+      .where(eq(outreachMessages.id, id))
+      .returning();
+    await reportUnconfirmedSend(tx, publications, {
+      companyId: message.companyId,
+      messageId: id,
+      rfc822Id: message.messageId,
+      handedOverAt: sentAt,
+    });
+    return { ok: true, message: updated };
+  });
 }
 
 /**
@@ -440,59 +510,56 @@ export async function markMessageSent(db: Db, id: string, sentAt: Date = new Dat
  * failure is not a status change); after `MAX_SEND_ATTEMPTS` it gives up
  * (`failed`, no auto-suppression). SMTP 5xx → `failed` + a `bounce_hard`
  * event, which suppresses the prospect globally (see `logic.ts`).
+ *
+ * `attempt` is the number that the queue gave to this try. The daemon repeats a
+ * report until it gets an answer, so the same try can be reported many times.
  */
 export async function markMessageFailed(
   db: Db,
   id: string,
   smtpCode: number,
   response: string,
+  attempt?: number,
 ): Promise<ReportSendResult> {
-  const message = await db
-    .select()
-    .from(outreachMessages)
-    .where(eq(outreachMessages.id, id))
-    .then((rows) => rows[0] ?? null);
-  if (!message) return { ok: false, reason: "not_found" };
+  return inReportTransaction(db, async (tx) => {
+    const message = await lockMessage(tx, id);
+    if (!message) return { ok: false, reason: "not_found" };
+    if (message.status !== "queued") return { ok: false, reason: "invalid_transition" };
+    const now = new Date();
 
-  const outcome = classifySmtpCode(smtpCode);
-  const now = new Date();
+    if (classifySmtpCode(smtpCode) === "bounce_hard") {
+      const [updated] = await tx
+        .update(outreachMessages)
+        .set({ status: "failed", lastError: response, updatedAt: now })
+        .where(eq(outreachMessages.id, id))
+        .returning();
+      const event = await recordEvent(tx, message.companyId, {
+        prospectId: message.prospectId,
+        messageId: message.id,
+        type: "bounce_hard",
+        payload: { smtpCode, response },
+      });
+      // Without the event the address is not on the suppression list, so the message must not look finished.
+      if (!event.ok) throw new Error(`outreach report: the hard bounce was not recorded (${event.reason})`);
+      return { ok: true, message: updated };
+    }
 
-  if (outcome === "bounce_hard") {
-    const [updated] = await db
+    if (isCountedAttempt(attempt, message.attempts)) return { ok: true, message };
+    const attempts = message.attempts + 1;
+    const givesUp = attempts >= MAX_SEND_ATTEMPTS;
+    const [updated] = await tx
       .update(outreachMessages)
-      .set({ status: "failed", lastError: response, updatedAt: now })
-      .where(and(eq(outreachMessages.id, id), eq(outreachMessages.status, "queued")))
+      .set({
+        status: givesUp ? "failed" : "queued",
+        attempts,
+        lastError: response,
+        nextRetryAt: givesUp ? null : new Date(now.getTime() + retryDelayMs(attempts)),
+        updatedAt: now,
+      })
+      .where(eq(outreachMessages.id, id))
       .returning();
-    if (!updated) return { ok: false, reason: "invalid_transition" };
-    await recordEvent(db, message.companyId, {
-      prospectId: message.prospectId,
-      messageId: message.id,
-      type: "bounce_hard",
-      payload: { smtpCode, response },
-    });
     return { ok: true, message: updated };
-  }
-
-  const attempts = message.attempts + 1;
-  if (attempts >= MAX_SEND_ATTEMPTS) {
-    const [updated] = await db
-      .update(outreachMessages)
-      .set({ status: "failed", attempts, lastError: response, nextRetryAt: null, updatedAt: now })
-      .where(and(eq(outreachMessages.id, id), eq(outreachMessages.status, "queued")))
-      .returning();
-    return updated ? { ok: true, message: updated } : { ok: false, reason: "invalid_transition" };
-  }
-  const [updated] = await db
-    .update(outreachMessages)
-    .set({
-      attempts,
-      lastError: response,
-      nextRetryAt: new Date(now.getTime() + retryDelayMs(attempts)),
-      updatedAt: now,
-    })
-    .where(and(eq(outreachMessages.id, id), eq(outreachMessages.status, "queued")))
-    .returning();
-  return updated ? { ok: true, message: updated } : { ok: false, reason: "invalid_transition" };
+  });
 }
 
 export interface OutreachSendCronHandle {

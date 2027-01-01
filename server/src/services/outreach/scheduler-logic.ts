@@ -86,6 +86,15 @@ export function retryDelayMs(attempts: number): number {
   return RETRY_DELAYS_MS[index];
 }
 
+/**
+ * RK9-1434: has the server already counted the failure of this try? `counted`:
+ * the failures so far. A daemon from before RK9-1434 sends no number, and each
+ * of its reports counts.
+ */
+export function isCountedAttempt(attempt: number | undefined, counted: number): boolean {
+  return attempt !== undefined && attempt <= counted;
+}
+
 /** The daemon's longest pause after a message (`jitterMs`, 3 min) plus the SMTP timeouts of one message. */
 const HANDOUT_LEASE_PER_ITEM_MS = 5 * 60_000;
 

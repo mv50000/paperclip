@@ -1842,6 +1842,8 @@ export const OUTREACH_MESSAGE_STATUSES = [
   "queued",
   "sent",
   "failed",
+  // RK9-1434: handed over, but the mail server's answer never came. Never sent again.
+  "unknown",
 ] as const;
 export type OutreachMessageStatus = (typeof OUTREACH_MESSAGE_STATUSES)[number];
 

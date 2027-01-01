@@ -127,9 +127,11 @@ const MESSAGE_TRANSITIONS: Record<OutreachMessageStatus, ReadonlyArray<OutreachM
   draft: ["approved", "rejected"],
   approved: ["queued", "rejected"],
   rejected: [],
-  queued: ["sent", "failed"],
+  queued: ["sent", "failed", "unknown"],
   sent: [],
   failed: ["queued"],
+  // RK9-1434: never back to `queued`, because the recipient may have the mail.
+  unknown: ["sent"],
 };
 
 export function canTransitionMessage(

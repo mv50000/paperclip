@@ -12,6 +12,13 @@ export interface SmtpResult {
   /** Final SMTP reply code for the DATA transaction (or the failing step). */
   code: number;
   response: string;
+  /**
+   * RK9-1434: the whole mail was handed over, but no usable final reply came, so
+   * nobody knows whether the server took it. Never send the same mail again.
+   */
+  unconfirmed?: true;
+  /** What went wrong without a reply from the server. Our own text, so it holds no address of a person. */
+  localError?: string;
 }
 
 export interface SmtpSendOptions {
@@ -26,14 +33,19 @@ export interface SmtpSendOptions {
   /** HELO/EHLO identity. Defaults to the envelope sender's domain. */
   heloDomain?: string;
   timeoutMs?: number;
+  /**
+   * Runs right before the mail itself is written. From here on the server can
+   * have the mail. An error stops the dialog, and `sendMail` throws it.
+   */
+  beforeHandover?: () => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 /**
  * RK9-1411: the wait for the reply to the whole message. The server may already
- * have accepted the mail while it still scans or signs it, and a timeout here is
- * reported as a retry, so the same mail would go out twice. RFC 5321 asks for a
- * long wait in this step (10 minutes).
+ * have accepted the mail while it still scans or signs it, and after a timeout
+ * here a human must find out whether it left. RFC 5321 asks for a long wait in
+ * this step (10 minutes).
  */
 const DEFAULT_FINAL_REPLY_TIMEOUT_MS = 60_000;
 
@@ -54,12 +66,12 @@ function readResponse(socket: Socket, timeoutMs: number): Promise<SmtpResponse> 
     function onData(chunk: Buffer) {
       buffer += chunk.toString("utf8");
       const lines = buffer.split("\r\n").filter((l) => l.length > 0);
-      const last = lines[lines.length - 1];
       // A final line has a space (not '-') as the 4th character: "250 OK" vs "250-PIPELINING".
-      if (last && /^\d{3} /.test(last)) {
+      // The first one, not the last: a "421 shutting down" right after "250 queued" does not take the mail back.
+      const end = lines.findIndex((line) => /^\d{3} /.test(line));
+      if (end !== -1) {
         cleanup();
-        const code = Number(last.slice(0, 3));
-        resolve({ code, text: lines.join("\n") });
+        resolve({ code: Number(lines[end].slice(0, 3)), text: lines.slice(0, end + 1).join("\n") });
       }
     }
     function onError(err: Error) {
@@ -96,9 +108,10 @@ function dotStuff(data: string): string {
 
 /**
  * Dials `host:port`, sends one message, and reports the terminal SMTP code.
- * Never throws for a rejected message (4xx/5xx) — only for a connection-level
- * failure (timeout, refused, reset), which the caller should treat like a 4xx
- * (transient, retryable) since it says nothing about the message itself.
+ * Never throws for a rejected message (4xx/5xx), nor for a connection-level
+ * failure (timeout, refused, reset). Before the mail is handed over, such a failure
+ * comes back as a 421 (transient, retryable), since the server cannot have the
+ * mail. After that it comes back as `unconfirmed`.
  */
 export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -111,6 +124,7 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
   // This one is always there, so that never happens; readResponse's own
   // listener still does the real work of rejecting its promise.
   socket.on("error", () => {});
+  let phase: "dialog" | "before_handover" | "handed_over" = "dialog";
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -143,14 +157,22 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     const dataStart = await readResponse(socket, timeoutMs);
     if (dataStart.code !== 354) return finish(socket, { ok: false, code: dataStart.code, response: dataStart.text });
 
+    phase = "before_handover";
+    opts.beforeHandover?.();
+    phase = "handed_over";
     socket.write(`${dotStuff(opts.data)}\r\n.\r\n`);
-    const dataEnd = await readResponse(socket, opts.timeoutMs ?? DEFAULT_FINAL_REPLY_TIMEOUT_MS);
-    return finish(socket, { ok: dataEnd.code >= 200 && dataEnd.code < 300, code: dataEnd.code, response: dataEnd.text });
+    const { code, text } = await readResponse(socket, opts.timeoutMs ?? DEFAULT_FINAL_REPLY_TIMEOUT_MS);
+    if (code >= 200 && code < 300) return finish(socket, { ok: true, code, response: text });
+    // Only a 4xx or a 5xx says that the server did not take the mail.
+    const refused = code >= 400 && code <= 599;
+    return finish(socket, { ok: false, code, response: text, ...(refused ? {} : { unconfirmed: true }) });
   } catch (err) {
     socket.destroy();
+    if (phase === "before_handover") throw err;
     // Connection-level failure: no SMTP code was ever returned. 421 (service
     // unavailable) is the closest standard code and is retryable (4xx).
-    return { ok: false, code: 421, response: err instanceof Error ? err.message : String(err) };
+    const response = err instanceof Error ? err.message : String(err);
+    return { ok: false, code: 421, response, localError: response, ...(phase === "handed_over" ? { unconfirmed: true } : {}) };
   }
 }
 

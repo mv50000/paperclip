@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -422,11 +422,12 @@ describe("answer to an outreach reply", () => {
       });
 
       it.each([
-        [450, noneLeft],
-        [421, oneEach], // also the code of a broken connection: the mail may have left
-      ])("after SMTP %i and then a refusal", async (first, expected) => {
+        [450, undefined, noneLeft],
+        [421, undefined, oneEach], // an old daemon reports a broken connection so too: the mail may have left
+        [421, 1, noneLeft], // RK9-1434: this daemon would have said that it does not know
+      ])("after SMTP %i (attempt %s) and then a refusal", async (first, attempt, expected) => {
         const id = await queuedByAgent();
-        expect((await report(id, refused(first))).body.status).toBe("queued");
+        expect((await report(id, { ...refused(first), attempt })).body.status).toBe("queued");
         expect((await report(id, refused(550))).body.status).toBe("failed");
         expect(await used()).toEqual(expected);
       });
@@ -473,6 +474,109 @@ describe("answer to an outreach reply", () => {
         expect((await queue())[0].raw).not.toMatch(/x-quota-day|x-unreported/);
         await report(id, { outcome: "sent" });
         expect(await used()).toEqual(oneEach);
+      });
+    });
+
+    // RK9-1434
+    describe("a repeated, late or broken report", () => {
+      const change = async (id: string, headers: Record<string, string>) =>
+        db
+          .update(rk9EmailMessages)
+          .set({ headers: { ...((await mailById(id)).headers as object), ...headers } })
+          .where(eq(rk9EmailMessages.id, id));
+      const endLease = (id: string) => change(id, { "x-retry-at": new Date(Date.now() - 1000).toISOString() });
+      const quota = async () => (await db.select().from(emailRateLimits)).map((row) => row.count);
+      const busy = (attempt: number) => ({ outcome: "failed", smtpCode: 450, response: "busy", attempt });
+
+      it("counts one try once", async () => {
+        const { id } = await queued();
+        const [item] = await queue();
+        expect(item.attempt).toBe(1);
+        await Promise.all([report(id, busy(1)), report(id, busy(1))]);
+        const first = await mailById(id);
+        expect((await report(id, busy(1))).body.status).toBe("queued");
+        expect(await mailById(id)).toEqual(first);
+        await endLease(id);
+        expect((await queue())[0].attempt).toBe(2);
+      });
+
+      it.each(["email_outbound_audit", "issue_comments"])(
+        "changes nothing when the write to %s fails, and the next report does all of it",
+        async (table) => {
+          const { id, parent } = await queued();
+          await queue();
+          const refusal = { outcome: "failed", smtpCode: 550, response: "no such user", attempt: 1 };
+          await db.execute(sql`CREATE OR REPLACE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$`);
+          await db.execute(sql.raw(`CREATE TRIGGER refuse BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION refuse_write()`));
+          try {
+            expect((await report(id, refusal)).status).toBe(500);
+            // The queue has the same step for an opt-out. One broken answer must not stop the poll.
+            await endLease(id);
+            await refuse("a@example.com");
+            expect(await queue()).toEqual([]);
+          } finally {
+            await db.execute(sql.raw(`DROP TRIGGER refuse ON ${table}`));
+          }
+          expect((await mailById(id)).status).toBe("queued");
+          expect(await quota()).toEqual([1]);
+
+          expect((await report(id, refusal)).body.status).toBe("failed");
+          expect(await quota()).toEqual([0]);
+          expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 550")]);
+        },
+      );
+
+      it("corrects the issue when the answer had left before the queue stopped it", async () => {
+        const { id, parent } = await queued();
+        await queue();
+        await endLease(id);
+        await refuse("a@example.com");
+        await queue();
+        expect((await mailById(id)).status).toBe("failed");
+        expect((await report(id, { outcome: "sent" })).body.status).toBe("sent");
+        expect(await comments(parent.issueId!)).toEqual([
+          expect.stringContaining("estolistalla"),
+          expect.stringContaining("lähti sittenkin"),
+        ]);
+        expect(await quota()).toEqual([1]);
+      });
+
+      it("does not take a late delivery of an answer that the daemon never had, or has reported as refused", async () => {
+        const never = await queued();
+        await refuse("a@example.com");
+        await queue();
+        expect((await report(never.id, { outcome: "sent" })).status).toBe(404);
+        const refused = await queued(await prospect("b@example.com"));
+        await queue();
+        await report(refused.id, { outcome: "failed", smtpCode: 550, response: "no" });
+        expect((await report(refused.id, { outcome: "sent" })).status).toBe(404);
+      });
+
+      it("asks a human when nobody knows whether the answer left, and never sends it again", async () => {
+        const { id, parent, rfc822Id } = await queued();
+        await queue();
+        const lost = { outcome: "sent", confirmed: false, sentAt: new Date().toISOString() };
+        expect((await report(id, lost)).body.status).toBe("unknown");
+        expect((await report(id, lost)).status).toBe(404);
+        await endLease(id);
+        expect(await queue()).toEqual([]);
+        expect(await comments(parent.issueId!)).toEqual([expect.stringContaining(rfc822Id)]);
+        expect(await openReplies()).toBe(1);
+        expect(await quota()).toEqual([1]);
+      });
+
+      it.each(["done", "cancelled"])("opens an issue for it when the reply's own issue is %s", async (status) => {
+        const { id, parent } = await queued();
+        await db.update(issues).set({ status }).where(eq(issues.id, parent.issueId!));
+        await report(id, { outcome: "sent", confirmed: false });
+        expect(await db.select().from(issues).where(eq(issues.originKind, "outreach_send_unconfirmed"))).toHaveLength(1);
+      });
+
+      it("opens an issue for it when the thread has none", async () => {
+        const { id } = await queued();
+        await db.update(rk9EmailMessages).set({ issueId: null }).where(eq(rk9EmailMessages.id, id));
+        await report(id, { outcome: "sent", confirmed: false });
+        expect(await db.select().from(issues).where(eq(issues.originKind, "outreach_send_unconfirmed"))).toHaveLength(1);
       });
     });
 
