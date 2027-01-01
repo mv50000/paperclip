@@ -186,6 +186,8 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
 
   let log = fs.openSync(file, "a", 0o600);
   let inode = fs.fstatSync(log).ino;
+  /** Never true again after `handToNextProcess` has found another file: what that file says can come from another process. */
+  let isOwnFile = true;
   /** A second process, or a person, replaced the file: the next process would not see what this one writes. */
   function assertStillTheFile(): void {
     const current = fs.statSync(file, { throwIfNoEntry: false });
@@ -208,7 +210,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
     }
   }
   /** What this process knows and the file does not say in the same way. */
-  function missingLines(isOwnFile: boolean): string {
+  function missingLines(): string {
     const inFile = read(file, { quiet: true });
     let lines = "";
     for (const [id, entry] of entries) {
@@ -221,9 +223,9 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
     return lines;
   }
   /** Returns only when the file has everything. A copy that is still running can overwrite the first try. */
-  function writeMissing(fd: number, isOwnFile: boolean): void {
+  function writeMissing(fd: number): void {
     for (let attempt = 1; ; attempt += 1) {
-      const lines = missingLines(isOwnFile);
+      const lines = missingLines();
       if (!lines) return;
       if (attempt > 3) throw new Error(`${file} does not keep what this process writes`);
       console.error(`outreach-sender: WARNING somebody has changed ${file}. Writing back what it lacks`);
@@ -239,18 +241,19 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
         throw new JournalReplacedError(`${file} names mails that this process does not know`);
       }
     }
-    writeMissing(log, true);
+    writeMissing(log);
   }
   function handToNextProcess(): boolean {
     let next: number | undefined;
     try {
       if (fs.statSync(file, { throwIfNoEntry: false })?.ino === inode) {
         // RK9-1439: the same file can still have lost its content (`> file`, `cp backup file`).
-        writeMissing(log, true);
+        writeMissing(log);
         return true;
       }
+      isOwnFile = false;
       next = fs.openSync(file, "a", 0o600);
-      writeMissing(next, false);
+      writeMissing(next);
       syncDirectory(dir);
       fs.closeSync(log);
       log = next;

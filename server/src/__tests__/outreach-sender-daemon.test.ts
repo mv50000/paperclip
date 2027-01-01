@@ -762,7 +762,28 @@ describe("runOutreachSender", () => {
       const second = restart();
       second.handover("m1");
       expect(first.handToNextProcess()).toBe(true);
+      // The daemon calls it again at its end. The file is still that of the other process.
+      expect(first.handToNextProcess()).toBe(true);
       expect([...restart().finished.keys()]).toEqual(["m1"]);
+    });
+
+    it("leaves the mail of another process alone when it ends, although its own try had failed", async () => {
+      const running = run([["m1"], [], []], [], [failed(450, "450 busy")], {
+        journal: restart(),
+        // Another process starts, sends m1 and dies before the server has its report.
+        onPoll: (poll) => {
+          if (poll !== 2) return;
+          const other = restart();
+          other.handover("m1");
+          other.outcome("m1", { outcome: "sent", sentAt: new Date().toISOString() });
+        },
+      });
+      await expect(running).rejects.toThrow(JournalReplacedError);
+      const next = await run([["m1"], []], [], [], { journal: restart() });
+      expect(next.sends).toBe(0);
+      // Once as an open report, and once because the queue still had the mail.
+      const report = { id: "m1", body: { outcome: "sent", sentAt: expect.any(String) } };
+      expect(next.posted).toEqual([report, report]);
     });
 
     it("remembers a final refusal after a restart, when a restored database has lost it", async () => {
