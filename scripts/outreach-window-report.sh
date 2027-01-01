@@ -16,14 +16,16 @@
 #   - saapuneet vastaukset: rk9_email_messages inbound yhteensä, ja käsittelemättömät (route_key ja
 #     issue_id tyhjiä; sama kysely kuin metriikka outreach_inbound_unrouted, RK9-234)
 #   - outreach.reply_unmatched-rivit (RK9-235) ja kaksoiskappaleet (sama message_id kahdessa viestissä)
-#   - jokaisen outreach-viestin (id, status, message_id), jotta compare vertaa viestejä yksitellen
+#   - jokaisen outreach-viestin (id, status, message_id) ja jokaisen vastauksen prospektille (id, status),
+#     jotta compare vertaa viestejä yksitellen
 #
 # compare vertaa viestejä id:llä, ei laskureilla (laskuri ei erota uutta luonnosta häviöstä):
-#   HÄVIÖ     viesti, joka oli ennen tilassa queued, approved tai sent, puuttuu jälkeen-tilasta kokonaan
+#   HÄVIÖ     viesti, joka oli ennen tilassa queued, approved tai sent, puuttuu jälkeen-tilasta kokonaan,
+#             tai jonossa ollut, lähetetty tai palautunut vastaus puuttuu (RK9-1411)
 #   KAKSOIS   lähetetty viesti on jälkeen-tilassa jokin muu kuin sent (jono voi lähettää sen uudelleen),
-#             tai sama message_id on useammassa viestissä
+#             käsitelty vastaus on taas jonossa, tai sama message_id on useammassa viestissä
 #   INBOUND   saapuneiden vastausten määrä laski (vastaus ei säilynyt)
-#   PYSÄYTYS  --expect-paused: lähetettyjen viestien määrä muuttui ikkunan aikana
+#   PYSÄYTYS  --expect-paused: lähetettyjen viestien määrä muuttui tai vastaus lähti ikkunan aikana
 #   Normaali päivä (uusi luonnos hyväksytään ja lähetetään) ei ole löydös.
 #
 # export --since <aika> --out <hakemisto> tallentaa CSV:nä kaikki ikkunan aikana syntyneet tai muuttuneet
@@ -38,7 +40,7 @@ die() { echo "[outreach-window-report] VIRHE: $*" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || die "jq puuttuu"
 
 MODE=${1:-}
-[ -n "$MODE" ] || { sed -n '2,33p' "$0"; exit 2; }
+[ -n "$MODE" ] || { sed -n '2,35p' "$0"; exit 2; }
 shift || true
 
 need_db() {
@@ -71,7 +73,9 @@ SELECT json_build_object(
   'inbound_unrouted', (SELECT count(*) FROM rk9_email_messages
                        WHERE direction = 'inbound' AND route_key IS NULL AND issue_id IS NULL),
   'reply_unmatched', (SELECT count(*) FROM activity_log WHERE action = 'outreach.reply_unmatched'),
-  'messages',      (SELECT coalesce(json_agg(json_build_array(id, status, message_id)), '[]'::json) FROM outreach_messages)
+  'messages',      (SELECT coalesce(json_agg(json_build_array(id, status, message_id)), '[]'::json) FROM outreach_messages),
+  'replies',       (SELECT coalesce(json_agg(json_build_array(id, status)), '[]'::json) FROM rk9_email_messages
+                    WHERE direction = 'outbound' AND route_key = 'outreach')
 )
 SQL
 )
@@ -111,7 +115,7 @@ compare() {
   [ -f "$before" ] && [ -f "$after" ] || die "compare vaatii kaksi JSON-tiedostoa"
   [ "${3:-}" != "--expect-paused" ] || expect_paused=1
   n() { jq -r ".$2" "$1"; }
-  local i0 i1 u0 u1 r0 r1 dup1 s0 s1 diff lost reverted moved
+  local i0 i1 u0 u1 r0 r1 dup1 s0 s1 diff lost reverted moved rlost rreverted rmoved
   i0=$(n "$before" inbound_total); i1=$(n "$after" inbound_total)
   u0=$(n "$before" inbound_unrouted); u1=$(n "$after" inbound_unrouted)
   r0=$(n "$before" reply_unmatched); r1=$(n "$after" reply_unmatched)
@@ -122,12 +126,21 @@ compare() {
   diff=$(jq -n --slurpfile b "$before" --slurpfile a "$after" '
     def m: map({key: (.[0] | tostring), value: .[1]}) | from_entries;
     ($b[0].messages | m) as $B | ($a[0].messages | m) as $A |
+    # Ennen RK9-1411:tä otetussa tiedostossa ei ole vastauksia: silloin niitä ei verrata.
+    ($b[0].replies // [] | m) as $RB | ($a[0].replies // [] | m) as $RA | ($b[0].replies != null and $a[0].replies != null) as $R |
     {
       lost:     [$B | to_entries[] | select((.value == "queued" or .value == "approved" or .value == "sent") and ($A[.key] == null)) | .key],
       reverted: [$B | to_entries[] | select(.value == "sent" and $A[.key] != null and $A[.key] != "sent") | .key],
-      moved:    [$B | to_entries[] | select((.value == "queued" or .value == "approved") and $A[.key] == "sent") | .key]
+      moved:    [$B | to_entries[] | select((.value == "queued" or .value == "approved") and $A[.key] == "sent") | .key],
+      # Vastauksen tilat: queued -> sent -> bounced tai queued -> failed. Paluu lopputilasta on aina löydös.
+      rlost:     [$RB | to_entries[] | select($R and .value != "failed" and $RA[.key] == null) | .key],
+      rreverted: [$RB | to_entries[] | select($RA[.key] != null and (
+                    ((.value == "sent" or .value == "bounced") and $RA[.key] != "sent" and $RA[.key] != "bounced")
+                    or (.value == "failed" and $RA[.key] == "queued"))) | .key],
+      rmoved:    [$RA | to_entries[] | select($R and (.value == "sent" or .value == "bounced") and $RB[.key] != "sent" and $RB[.key] != "bounced") | .key]
     }')
   lost=$(jq '.lost | length' <<<"$diff"); reverted=$(jq '.reverted | length' <<<"$diff"); moved=$(jq '.moved | length' <<<"$diff")
+  rlost=$(jq '.rlost | length' <<<"$diff"); rreverted=$(jq '.rreverted | length' <<<"$diff"); rmoved=$(jq '.rmoved | length' <<<"$diff")
 
   echo "Ikkunan ero (ennen $(n "$before" taken_at) -> jälkeen $(n "$after" taken_at))"
   local depth='queued + (.queued_replies // 0)'
@@ -145,6 +158,14 @@ compare() {
     echo "  KAKSOIS: $reverted lähetettyä viestiä ei ole enää tilassa sent (jono voi lähettää ne uudelleen): $(jq -r '.reverted[:5] | join(", ")' <<<"$diff")" >&2
     findings=$((findings + 1))
   fi
+  if [ "$rlost" -gt 0 ]; then
+    echo "  HÄVIÖ: $rlost vastausta prospektille oli ennen jonossa tai lähetetty ja puuttuu nyt kokonaan: $(jq -r '.rlost[:5] | join(", ")' <<<"$diff")" >&2
+    findings=$((findings + 1))
+  fi
+  if [ "$rreverted" -gt 0 ]; then
+    echo "  KAKSOIS: $rreverted käsiteltyä vastausta palasi aiempaan tilaan (jono voi lähettää ne uudelleen): $(jq -r '.rreverted[:5] | join(", ")' <<<"$diff")" >&2
+    findings=$((findings + 1))
+  fi
   if [ "$dup1" -gt 0 ]; then
     echo "  KAKSOIS: $dup1 message_id:tä esiintyy useammassa viestissä." >&2
     findings=$((findings + 1))
@@ -157,6 +178,11 @@ compare() {
     echo "  PYSÄYTYS: lähetettyjen määrä muuttui $s0 -> $s1 pysäytetyn ikkunan aikana." >&2
     findings=$((findings + 1))
   fi
+  if [ "$expect_paused" = 1 ] && [ "$rmoved" -gt 0 ]; then
+    echo "  PYSÄYTYS: $rmoved vastausta prospektille lähti pysäytetyn ikkunan aikana: $(jq -r '.rmoved[:5] | join(", ")' <<<"$diff")" >&2
+    findings=$((findings + 1))
+  fi
+  [ "$(n "$before" replies)" != null ] && [ "$(n "$after" replies)" != null ] || echo "  HUOM: vastauksia prospekteille ei verrattu, koska toinen tiedosto on otettu vanhalla skriptillä."
   [ "$r1" -le "$r0" ] || echo "  HUOM: $((r1 - r0)) uutta reply_unmatched-riviä (vastaus pudotettu, ei säilytetty; RK9-235). Tarkista käsin."
   [ "$u1" -le "$u0" ] || echo "  HUOM: $((u1 - u0)) uutta käsittelemätöntä vastausta. Ne on tallennettu, mutta kukaan ei omista niitä: lisää email_routes-rivi."
   if [ "$findings" = 0 ]; then echo "  TULOS: ei löydöksiä (ei häviötä, ei kaksoiskappaleita, vastaukset säilyivät)"; return 0; fi
@@ -194,6 +220,6 @@ case "$MODE" in
   snapshot) snapshot "$@" ;;
   compare) compare "$@" ;;
   export) export_window "$@" ;;
-  -h|--help) sed -n '2,33p' "$0" ;;
+  -h|--help) sed -n '2,35p' "$0" ;;
   *) die "tuntematon komento: $MODE (snapshot | compare | export)" ;;
 esac

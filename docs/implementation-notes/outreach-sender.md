@@ -291,7 +291,43 @@ again, so two polls at the same time cannot both take a message.
 - When the daemon stops in the middle of a batch, or the response is lost, the
   rest of the batch waits for the lease to end.
 
-Known limit: the lease slows the loop down but does not end it. If every report
-of a message is rejected, the message goes out again each time the lease ends.
+Known limit: the lease slows the loop down but does not end it. RK9-1411
+below ends it in the daemon.
 A queued message cannot be rejected in the API. To stop it, pause the sender
 identity, or put the recipient on the suppression list if they refused.
+
+## RK9-1411 addendum: the daemon never sends an accepted mail twice
+
+The loop moved from `server/scripts/outreach-sender.ts` to
+`server/src/services/outreach/sender-daemon.ts`, so that it can be tested. The
+script only reads the environment.
+
+- **The report is always valid.** `toSendReport` cuts `response` to 2000
+  characters and turns a code outside 400-599 into 451, which is a retry and
+  not a bounce. The original code stays in the text. It also removes NUL
+  characters and half an emoji at the cut, because Postgres rejects both.
+- **A report is repeated.** After a network error, a 5xx, a 408 or a 429 the
+  daemon tries 3 more times within about 40 seconds. After that it tries once
+  before each poll. Before this, a network error in the report ended the process,
+  and systemd started a new one that knew nothing of the mail.
+- **A 404 or a 409 settles a report.** The message is no longer queued, usually
+  because the answer to an earlier try was lost.
+- **A known message is not sent.** The daemon remembers every mail that Postfix
+  accepted and every outcome that the server does not know yet. When such a
+  message is in the queue again, the daemon repeats the report instead.
+- **The final SMTP reply has 60 seconds**, not 15. Postfix may have accepted the
+  mail while it still signs it, and a timeout is reported as a retry.
+
+Known limits:
+
+- The memory ends with the process. On SIGTERM the daemon interrupts its pause,
+  tries the open reports once more and logs `stopped with undelivered reports`
+  with the ids. A crash or a SIGKILL at that moment can still cause one repeat.
+- If the connection breaks after the whole message was sent and before the final
+  reply, nobody knows whether Postfix has the mail. The daemon reports a retry,
+  so the mail can go out twice.
+- A failure whose answer was lost is counted twice in `attempts`. The message
+  then gives up one try earlier.
+
+Coverage: `outreach-sender-daemon.test.ts` (stubbed API, and the real routes on
+embedded PG). The daemon on rk9-prod must be rebuilt and installed separately.
