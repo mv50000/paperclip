@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -56,6 +56,10 @@ describe("remote recovery diagnostic shell receipts", () => {
       await writeFile(cmdline, "");
       const script = REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT.replaceAll('"/proc/$pid/cmdline"', JSON.stringify(cmdline));
       expect(shellExit(script, [marker, "nonce", "runner", String(process.pid)])).toBe(45);
+      // A failed read of a live process proves nothing about an exit.
+      await rm(cmdline);
+      await mkdir(cmdline);
+      expect(shellExit(script, [marker, "nonce", "runner", String(process.pid)])).toBe(1);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
