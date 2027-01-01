@@ -26,6 +26,7 @@ const EMPTY_METRICS: OutreachPrometheusMetrics = {
   replyTotal: 0,
   unsubscribeTotal: 0,
   queueDepth: 0,
+  queueOldestAgeSeconds: 0,
   senderPaused: [],
   pauseBounces: [],
   approvedWithoutSequence: [],

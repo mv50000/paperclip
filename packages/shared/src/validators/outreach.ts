@@ -282,6 +282,14 @@ export const reportOutreachSendResultSchema = z.discriminatedUnion("outcome", [
 ]);
 export type ReportOutreachSendResult = z.infer<typeof reportOutreachSendResultSchema>;
 
+// RK9-1437: the daemon asks with this right before it sends one mail. Not
+// `outreachEmailSchema`: an address that the queue has given out must not get a 400 here.
+export const outreachSendClearanceSchema = z.object({
+  /** The recipient of the copy that the daemon holds. */
+  envelopeTo: z.string().trim().min(1).max(320),
+});
+export type OutreachSendClearance = z.infer<typeof outreachSendClearanceSchema>;
+
 // RK9-197: auto-pause. `pauseOutreachSenderSchema` is for a board-triggered
 // manual pause outside the three automatic rules; the automatic rules call
 // the service function directly, not this route/schema.

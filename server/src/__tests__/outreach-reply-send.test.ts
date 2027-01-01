@@ -34,8 +34,10 @@ import { COMPANY_AGENT_SENTINEL } from "../services/email/rate-limiter.ts";
 import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
 import { recordEvent } from "../services/outreach/events.ts";
 import { buildOutreachDigest, collectOutreachPrometheusMetrics } from "../services/outreach/metrics.ts";
+import { markReplyBounced } from "../services/outreach/reply-send.ts";
 import { listSendQueue } from "../services/outreach/scheduler.ts";
 import { addOutreachSuppression } from "../services/outreach/suppressions.ts";
+import { waitForBlockedQuery } from "./helpers/blocked-query.ts";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
 
 const DOMAIN = "outreach.rk9.fi";
@@ -154,15 +156,19 @@ describe("answer to an outreach reply", () => {
     (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).map((c) => c.body);
   const refuse = (email: string, reason = "unsubscribe") => db.insert(outreachSuppressions).values({ email, reason });
 
-  function report(id: string, body: Record<string, unknown>) {
+  function post(route: "report" | "clearance", id: string, body: Record<string, unknown>) {
     const app = express();
     app.use(express.json());
     app.use("/api", outreachSenderRoutes(db, { apiKey: SENDER_KEY, unsubscribeBaseUrl: BASE_URL }));
     app.use((err: { status?: number }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       res.status(err.status ?? 500).json({});
     });
-    return request(app).post(`/api/outreach/messages/${id}/report`).set("authorization", `Bearer ${SENDER_KEY}`).send(body);
+    return request(app).post(`/api/outreach/messages/${id}/${route}`).set("authorization", `Bearer ${SENDER_KEY}`).send(body);
   }
+
+  const report = (id: string, body: Record<string, unknown>) => post("report", id, body);
+  const clear = async (id: string) => (await post("clearance", id, { envelopeTo: "a@example.com" })).body;
+  const sharedIssues = (originKind: string) => db.select().from(issues).where(eq(issues.originKind, originKind));
 
   async function queued(p?: Awaited<ReturnType<typeof prospect>>) {
     const parent = await reply(p ?? (await prospect("a@example.com")));
@@ -440,6 +446,18 @@ describe("answer to an outreach reply", () => {
           .where(eq(rk9EmailMessages.id, id));
       };
 
+      // RK9-1437
+      it("comes back when an opt-out stops the answer after the fetch", async () => {
+        const id = await queuedByAgent();
+        expect(await queue()).toHaveLength(1);
+        expect(await clear(id)).toEqual({ send: true });
+        await refuse("a@example.com");
+        expect(await clear(id)).toEqual({ send: false, reason: "not_contactable" });
+        expect((await mailById(id)).status).toBe("failed");
+        expect(await used()).toEqual(noneLeft);
+        expect(await clear(id)).toEqual({ send: false, reason: "not_queued" });
+      });
+
       it("stays used when the daemon fetched the answer without a report, before an opt-out", async () => {
         const id = await queuedByAgent();
         expect(await queue()).toHaveLength(1);
@@ -572,6 +590,55 @@ describe("answer to an outreach reply", () => {
         expect(await db.select().from(issues).where(eq(issues.originKind, "outreach_send_unconfirmed"))).toHaveLength(1);
       });
 
+      it("opens an issue for it when the reply's own issue is hidden", async () => {
+        const { id, parent } = await queued();
+        await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, parent.issueId!));
+        await report(id, { outcome: "sent", confirmed: false });
+        expect(await sharedIssues("outreach_send_unconfirmed")).toHaveLength(1);
+        expect(await comments(parent.issueId!)).toEqual([]);
+      });
+
+      // RK9-1437: nobody reads a comment on a closed issue.
+      describe("when the reply's own issue is closed", () => {
+        const close = (issueId: string) => db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+
+        it.each<[string, (id: string, rfc822Id: string) => Promise<unknown>, string]>([
+          ["a refusal", (id) => report(id, { outcome: "failed", smtpCode: 550, response: "<a@example.com> unknown" }), "SMTP 550"],
+          ["an opt-out", (id) => refuse("a@example.com").then(() => clear(id)), "estolistalla"],
+          [
+            "a bounce",
+            async (id, rfc822Id) => {
+              await report(id, { outcome: "sent" });
+              expect(await markReplyBounced(db, rfc822Id)).toBe(true);
+            },
+            "palautui",
+          ],
+        ])("tells about %s on a shared issue, which the digest names", async (_name, fail, why) => {
+          const { id, parent, rfc822Id } = await queued();
+          await queue();
+          await close(parent.issueId!);
+          await fail(id, rfc822Id);
+          const [issue, ...others] = await sharedIssues("outreach_reply_undelivered");
+          expect(others).toEqual([]);
+          const [own] = await db.select().from(issues).where(eq(issues.id, parent.issueId!));
+          expect(issue).toMatchObject({ companyId: rk9, status: "todo", description: expect.stringContaining(why) });
+          expect(issue.description).toContain(own.identifier);
+          expect(issue.description).not.toContain("a@example.com");
+          expect((await buildOutreachDigest(db)).text).toContain(`Vastaus ei mennyt perille, tarkista 1: ${issue.identifier}`);
+          expect(await comments(parent.issueId!)).toEqual([]);
+        });
+
+        it("corrects an unknown answer on the shared issue", async () => {
+          const { id, parent } = await queued();
+          await queue();
+          await close(parent.issueId!);
+          await report(id, { outcome: "sent", confirmed: false });
+          expect((await report(id, { outcome: "sent" })).body.status).toBe("sent");
+          const [issue] = await sharedIssues("outreach_send_unconfirmed");
+          expect(await comments(issue.id)).toEqual([expect.stringContaining("lähti sittenkin")]);
+        });
+      });
+
       it("opens an issue for it when the thread has none", async () => {
         const { id } = await queued();
         await db.update(rk9EmailMessages).set({ issueId: null }).where(eq(rk9EmailMessages.id, id));
@@ -604,6 +671,34 @@ describe("answer to an outreach reply", () => {
     it("gives an answer to one of two polls at the same time", async () => {
       await queued();
       expect((await Promise.all([queue(), queue(), queue()])).flat()).toHaveLength(1);
+    });
+
+    // RK9-1437: the second poll read the row before the first one took it.
+    it("does not stop an answer that another poll is handing out", async () => {
+      const { id } = await queued();
+      await refuse("a@example.com");
+      let second: Promise<unknown> = Promise.resolve();
+      await db.transaction(async (first) => {
+        const { headers } = await mailById(id);
+        const leased = { ...(headers as object), "x-retry-at": new Date(Date.now() + 60_000).toISOString() };
+        await first.update(rk9EmailMessages).set({ headers: leased }).where(eq(rk9EmailMessages.id, id));
+        second = queue();
+        await waitForBlockedQuery(db);
+      });
+      expect(await second).toEqual([]);
+      expect((await mailById(id)).status).toBe("queued");
+      // The daemon asks before it sends, so the mail stops there.
+      expect(await clear(id)).toEqual({ send: false, reason: "not_contactable" });
+    });
+
+    it("asks for the clearance with the sender's key and a known id only", async () => {
+      const { id } = await queued();
+      expect((await post("clearance", randomUUID(), { envelopeTo: "a@example.com" })).status).toBe(404);
+      expect((await post("clearance", "no-uuid", { envelopeTo: "a@example.com" })).status).toBe(404);
+      expect((await post("clearance", id, { envelopeTo: "a@example.com" }).set("authorization", "Bearer wrong")).status).toBe(401);
+      await db.insert(outreachSenderPauses).values({ senderIdentity: `RK9@${DOMAIN}`, reason: "manual" });
+      expect(await clear(id)).toEqual({ send: false, reason: "sender_paused" });
+      expect((await mailById(id)).status).toBe("queued");
     });
 
     it("counts a waiting answer in the queue depth", async () => {

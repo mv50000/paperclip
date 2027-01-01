@@ -5,6 +5,7 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachSenderPauses } from "@paperclipai/db";
 import type { OutreachPauseReason } from "@paperclipai/shared";
+import { normalizeEmail } from "./logic.js";
 
 export type OutreachSenderPause = typeof outreachSenderPauses.$inferSelect;
 
@@ -21,6 +22,11 @@ export async function getActivePause(db: Db, senderIdentity: string): Promise<Ou
 /** Every identity with an active pause right now — the scheduler's gate and the `/metrics` gauge both use this. */
 export async function listActivePauses(db: Db): Promise<OutreachSenderPause[]> {
   return db.select().from(outreachSenderPauses).where(isNull(outreachSenderPauses.resumedAt));
+}
+
+/** As the gate of the queue, for one address. Case does not matter: an answer stores its sender in lower case. */
+export async function isSenderPaused(db: Db, address: string): Promise<boolean> {
+  return (await listActivePauses(db)).some((p) => normalizeEmail(p.senderIdentity) === normalizeEmail(address));
 }
 
 /** Pause + resume history for one identity, newest first — for operator triage. */

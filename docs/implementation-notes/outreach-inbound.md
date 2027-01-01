@@ -369,8 +369,10 @@ sending domain and answered `unknown_route_key`. A company without a
   identity holds them.
 - **Queue.** The outbound `rk9_email_messages` row itself: `queued`, then `sent`,
   `failed`, `bounced` or `unknown`. Only `sent` drops the issue from the digest. On
-  `failed`, `bounced` and `unknown` the issue gets a comment. `outreach_queue_depth` counts
-  the queued answers too.
+  `failed`, `bounced` and `unknown` the issue gets a comment. When that issue is closed,
+  hidden or missing, nobody would read the comment, so a shared issue opens instead
+  (RK9-1437, `outreach_reply_undelivered` or `outreach_send_unconfirmed`, one open
+  issue per company) and the digest names it. `outreach_queue_depth` counts the queued answers too.
 - **Retry.** Same as a cold message: three attempts, 5 and 30 minutes apart. The
   state is in the row's `headers` (`x-send-attempts`, `x-retry-at`). The delay is
   necessary: the daemon polls again at once after a non-empty queue. When the

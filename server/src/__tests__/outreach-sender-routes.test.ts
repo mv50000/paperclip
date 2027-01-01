@@ -1,8 +1,11 @@
+import { Writable } from "node:stream";
 import express from "express";
+import pino from "pino";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockScheduler = vi.hoisted(() => ({
+  clearMessage: vi.fn(),
   listSendQueue: vi.fn(),
   markMessageSent: vi.fn(),
   markMessageFailed: vi.fn(),
@@ -17,7 +20,7 @@ vi.mock("../services/outreach/messages.js", () => mockMessages);
 
 const API_KEY = "test-secret";
 
-async function createApp(apiKey: string | undefined = API_KEY) {
+async function createApp(apiKey: string | undefined = API_KEY, httpLog?: Writable) {
   vi.resetModules();
   const [{ errorHandler }, { outreachSenderRoutes }] = await Promise.all([
     import("../middleware/index.js") as Promise<typeof import("../middleware/index.js")>,
@@ -25,6 +28,7 @@ async function createApp(apiKey: string | undefined = API_KEY) {
   ]);
   const app = express();
   app.use(express.json());
+  if (httpLog) app.use((await import("../middleware/logger.js")).createHttpLogger(pino(httpLog)));
   app.use(
     "/api",
     outreachSenderRoutes({} as any, { apiKey, unsubscribeBaseUrl: "https://paperclip.rk9.fi" }),
@@ -35,6 +39,7 @@ async function createApp(apiKey: string | undefined = API_KEY) {
 
 describe("outreach sender machine API", () => {
   beforeEach(() => {
+    mockScheduler.clearMessage.mockReset();
     mockScheduler.listSendQueue.mockReset();
     mockScheduler.markMessageSent.mockReset();
     mockScheduler.markMessageFailed.mockReset();
@@ -93,6 +98,8 @@ describe("outreach sender machine API", () => {
       .set("authorization", `Bearer ${API_KEY}`);
     expect(res.status).toBe(200);
     expect(res.body.items).toHaveLength(1);
+    // RK9-1437: a newer daemon asks for a clearance only when the server says that it gives one.
+    expect(res.body.clearance).toBe(true);
     expect(mockScheduler.listSendQueue).toHaveBeenCalledWith(
       {},
       expect.objectContaining({ limit: 3, unsubscribeBaseUrl: "https://paperclip.rk9.fi" }),
@@ -155,6 +162,52 @@ describe("outreach sender machine API", () => {
     await report({ outcome: "sent", sentAt, confirmed: false });
     expect(mockScheduler.markMessageUnconfirmed).toHaveBeenCalledWith({}, "m1", new Date(sentAt));
     expect(mockScheduler.markMessageSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives the clearance of the service for one mail, and only with the key", async () => {
+    const id = "0b8f3c52-5f0e-4a68-9d53-3c1f9d3c8a11";
+    mockScheduler.clearMessage.mockResolvedValue({ send: false, reason: "not_contactable" });
+    const app = await createApp();
+    const ask = () => request(app).post(`/api/outreach/messages/${id}/clearance`).send({ envelopeTo: "b@y.fi" });
+    expect((await ask()).status).toBe(401);
+    expect(mockScheduler.clearMessage).not.toHaveBeenCalled();
+    const res = await ask().set("authorization", `Bearer ${API_KEY}`);
+    expect(res.body).toEqual({ send: false, reason: "not_contactable" });
+    expect(mockScheduler.clearMessage).toHaveBeenCalledWith({}, id, "b@y.fi");
+    await ask().set("authorization", `Bearer ${API_KEY}`).send({ envelopeTo: " " }).expect(400);
+  });
+
+  // RK9-1437: the text of a mail server and a failed query can both name the recipient.
+  it("keeps the recipient out of the HTTP log", async () => {
+    let log = "";
+    const app = await createApp(
+      API_KEY,
+      new Writable({
+        write(chunk, _encoding, done) {
+          log += String(chunk);
+          done();
+        },
+      }),
+    );
+    mockMessages.getMessageById.mockResolvedValue({ id: "m1" });
+    const refusal = "550 <matti@y.fi> unknown";
+    const report = (body: Record<string, unknown>) =>
+      request(app).post("/api/outreach/messages/m1/report").set("authorization", `Bearer ${API_KEY}`).send(body);
+
+    mockScheduler.markMessageFailed.mockResolvedValueOnce({ ok: false, reason: "invalid_transition" });
+    await report({ outcome: "failed", smtpCode: 550, response: refusal }).expect(409);
+    mockScheduler.markMessageFailed.mockRejectedValueOnce(new Error(`Failed query: update x params: ${refusal}`));
+    await report({ outcome: "failed", smtpCode: 550, response: refusal }).expect(500);
+    await report({ outcome: "failed", response: refusal }).expect(400);
+    mockScheduler.clearMessage.mockRejectedValueOnce(new Error("Failed query: select params: matti@y.fi"));
+    await request(app)
+      .post("/api/outreach/messages/0b8f3c52-5f0e-4a68-9d53-3c1f9d3c8a11/clearance")
+      .set("authorization", `Bearer ${API_KEY}`)
+      .send({ envelopeTo: "matti@y.fi" })
+      .expect(500);
+
+    expect(log.match(/"statusCode":(409|500|400)/g)).toHaveLength(4);
+    expect(log).not.toMatch(/matti|y\.fi/);
   });
 
   it("rejects a failed report missing smtpCode/response (validation)", async () => {

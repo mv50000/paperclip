@@ -17,9 +17,10 @@ except through code we control). So sending splits into two pieces:
    many" decision. Once a minute it promotes `approved` → `queued` for every
    active sequence whose send window is open, up to the sender identity's
    ramp-adjusted daily cap. It has the DB, so it also composes the full raw
-   RFC 5322 message (`message-format.ts`) and does the final
-   suppression/contactability re-check right before a message leaves the
-   queue — "tarkistus lähetyshetkellä, ei vain importissa" per the AC.
+   RFC 5322 message (`message-format.ts`) and does the
+   suppression/contactability re-check when the daemon fetches a message, and
+   again right before the daemon sends it (RK9-1437 below) — "tarkistus
+   lähetyshetkellä, ei vain importissa" per the AC.
 2. **`outreach-sender` daemon** (`server/scripts/outreach-sender.ts`, runs on
    rk9-prod) — the "how" of actually talking to Postfix. No DB access at all:
    it polls `GET /api/outreach/send-queue` (bearer `OUTREACH_SENDER_API_KEY`),
@@ -392,18 +393,75 @@ mail out again.
 
 Known limits:
 
-- A settled 5xx is not kept in the journal. After a rollback the import of the
-  suppressions (step R9 of the cutover runbook) keeps that address out of the queue.
 - A single message whose report always gets a 5xx blocks the whole queue. This is
   on purpose: the queue waits for a person, and nobody gets the same mail twice.
+  `outreach_queue_oldest_age_seconds` and the digest show it (RK9-1437).
 - A daemon from before RK9-1434 still counts one failure many times and reports a
   lost final reply as a retry. Install the server first and the daemon right after.
-- A late hard failure for a message that the queue has already rejected gets a 409,
-  and no event is stored.
 
 Coverage: `outreach-send-report-db.test.ts`, `outreach-reply-send.test.ts`,
 `outreach-sender-daemon.test.ts` and `outreach-smtp-client.test.ts`.
 `outreach-window-report-script.test.ts` runs the cutover script's own test in CI.
+
+## RK9-1437 addendum: the clearance right before each mail
+
+The queue checks the suppression list when the daemon fetches a batch. The daemon
+then pauses 30–180 seconds between the mails, so the last mail of a batch of five
+left up to about 8 minutes after that check. A refusal in between did not stop it.
+
+- **One question per mail.** Right before the SMTP dialog the daemon posts
+  `{"envelopeTo": "<address>"}` to `POST /api/outreach/messages/:id/clearance`. The
+  server answers `{"send": true}` or `{"send": false, "reason": "..."}`.
+- **What the server checks** (`clearMessage`, `clearReply`): the message is still
+  `queued`, the sender is not paused, the recipient is the one in the daemon's copy,
+  the address is not on the suppression list, and the prospect is still contactable.
+  An answer has the same checks as in the queue.
+
+| Reason | What happens to the message |
+|---|---|
+| `not_contactable` | The queue rejects it at once (an answer becomes `failed`, with a comment and its quota back) |
+| `sender_paused`, `recipient_changed` | It stays `queued`. The next handout after the lease decides again |
+| `not_queued` | Nothing: something else has already ended it |
+
+- **No clear yes means no.** After an error, a timeout (10 s) or another answer the
+  daemon does not send that mail. It continues with the next one, so that one broken
+  message does not hold its batch. The lease ends, and the queue gives the mail out again.
+- **Versions.** The answer of `GET /outreach/send-queue` has `clearance: true`. A
+  daemon that does not see it sends as before and logs `the server is older` once. An
+  older daemon ignores the field. So the install order is free, but the check works
+  only when both are new.
+
+The same ticket closed these gaps:
+
+- **A late 5xx for a rejected message** now records the bounce and the suppression, and
+  the message becomes `failed`. Two exceptions still get a 409: a message that the
+  daemon never had or a person rejected, and a message that no longer matches its
+  approved content (RK9-475). The report does not name the address. If somebody has
+  edited the recipient, the new address would go on a list whose entries are permanent.
+- **Two polls at the same time.** A poll no longer rejects a message that another poll
+  has just reserved.
+- **A rejection and its activity row** are one transaction.
+- **A correction** (`sent` after `unknown`) also goes to the shared issue that named the mail.
+- **A 5xx stays in the journal** like a delivered mail. When a restored database has lost
+  the suppression, the daemon repeats the refusal instead of sending.
+- **A replaced or removed journal ends the process** with exit 1, and systemd starts a
+  new one that reads the right file. Before this it kept fetching and sent nothing.
+- **A lost journal is loud.** A missing, empty or damaged file gives a line with `WARNING`.
+  At the very first start it is normal. At any other start, check the open ids first
+  ("Install the daemon", steps 3–5). The first start after this update can also warn
+  about an empty file, when the old process had sent nothing.
+- **The HTTP log of the report and clearance routes** keeps neither the body nor the error
+  text. Both can name the recipient. For a failed report the log has the id and the
+  Postgres code (`outreach report failed`).
+
+Not changed, on purpose:
+
+- **No lock on the state directory.** Two processes can still start within the same
+  millisecond. One systemd unit runs the daemon, and a second process is found at the next
+  handover. Node has no file lock that the system releases after a crash, and a stale
+  lock would stop all sending.
+- **`unknown` does not count as sent** in the metrics and the auto-pause, see
+  [outreach-metrics.md](outreach-metrics.md).
 
 **Install the daemon** on rk9-prod after the server. The unit needs
 `StateDirectory=outreach-sender`, because `ProtectSystem=strict` blocks every

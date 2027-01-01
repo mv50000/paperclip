@@ -86,6 +86,22 @@ export function isApprovalPayloadHttpRequest(method: string | undefined, url: st
   return /^\/api\/(?:companies\/[^/]+\/(?:approvals|agent-hires)|agents\/[^/]+\/approve|approvals\/[^/]+\/(?:resubmit|approve|reject|request-revision))\/?$/i.test(pathname);
 }
 
+/**
+ * RK9 Custom (RK9-1437): the sender daemon posts what the mail server answered,
+ * and the recipient of a mail. Both can name a person, and a failed query
+ * repeats them in its error message.
+ */
+function isOutreachSenderHttpRequest(method: string | undefined, url: string | undefined): boolean {
+  if (method?.toUpperCase() !== "POST" || !url) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  return /^\/api\/outreach\/messages\/[^/]+\/(?:report|clearance)\/?$/i.test(pathname);
+}
+
+/** RK9 Custom: routes whose body a log never keeps, not even with redacted fields. */
+export function hidesHttpBody(method: string | undefined, url: string | undefined): boolean {
+  return isApprovalPayloadHttpRequest(method, url) || isOutreachSenderHttpRequest(method, url);
+}
+
 /** Provider payloads are private even when a method/signature is rejected. */
 export function isPrivateWebhookHttpRequest(
   method: string | undefined,
@@ -138,7 +154,7 @@ export function isSecretSensitiveHttpRequest(
 
 /** Routes whose error text can repeat request content that a log must not keep. */
 export function hidesHttpErrorText(method: string | undefined, url: string | undefined): boolean {
-  return isSecretSensitiveHttpRequest(method, url) || isApprovalPayloadHttpRequest(method, url);
+  return isSecretSensitiveHttpRequest(method, url) || hidesHttpBody(method, url);
 }
 
 export function shouldSilenceHttpSuccessLog(

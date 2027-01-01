@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import express from "express";
 import type { Server } from "node:http";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -18,6 +18,7 @@ import {
   outreachMessages,
   outreachProspects,
   outreachSequences,
+  outreachSuppressions,
 } from "@paperclipai/db";
 import { reportOutreachSendResultSchema } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
@@ -31,7 +32,7 @@ import {
   toSendReport,
 } from "../services/outreach/sender-daemon.js";
 import { handoutLeaseMs } from "../services/outreach/scheduler-logic.js";
-import { openSendJournal, type SendJournal } from "../services/outreach/send-journal.js";
+import { JournalReplacedError, openSendJournal, type SendJournal } from "../services/outreach/send-journal.js";
 import type { SmtpResult, SmtpSendOptions } from "../services/outreach/smtp-client.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -94,18 +95,26 @@ describe("runOutreachSender", () => {
   /**
    * `polls`: the ids in each answer of the queue; the daemon stops after the last one, or after 12 poll intervals.
    * `reports`: the status of each report answer, "down" for a network error; 200 after the last one.
+   * `clearance`: the server's answer before each send. Without it the server is older than RK9-1437.
    */
   async function run(
     polls: string[][],
     reports: Array<number | "down">,
     smtp: SmtpResult[] = [],
-    { journal, attempt }: { journal?: SendJournal; attempt?: number } = {},
+    {
+      journal,
+      attempt,
+      clearance,
+    }: { journal?: SendJournal; attempt?: number; clearance?: (id: string) => Response | Promise<Response> } = {},
   ) {
     const stop = new AbortController();
+    /** What happened, in order. */
+    const steps: string[] = [];
     const posted: Array<{ id: string; body: unknown }> = [];
     const sleeps: number[] = [];
     const sendMail = vi.fn(async (mail: SmtpSendOptions) => {
       mail.beforeHandover?.();
+      steps.push(`send ${mail.data}`);
       return smtp.shift() ?? OK;
     });
     const fetchStub = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -115,7 +124,14 @@ describe("runOutreachSender", () => {
         if (polls.length === 0 && ids.length === 0) stop.abort();
         return Response.json({
           items: ids.map((id) => ({ id, attempt, envelopeFrom: "a@x.fi", envelopeTo: "matti@y.fi", raw: id })),
+          ...(clearance ? { clearance: true } : {}),
         });
+      }
+      if (path.endsWith("/clearance")) {
+        const id = path.split("/").at(-2)!;
+        steps.push(`clear ${id}`);
+        expect(JSON.parse(String(init?.body))).toEqual({ envelopeTo: "matti@y.fi" });
+        return clearance!(id);
       }
       posted.push({ id: path.split("/").at(-2)!, body: JSON.parse(String(init?.body)) });
       const answer = reports.shift() ?? 200;
@@ -135,10 +151,11 @@ describe("runOutreachSender", () => {
       sendMail,
       sleep: async (ms) => {
         sleeps.push(ms);
+        if (ms !== 7) steps.push("pause");
         if (sleeps.filter((s) => s === 7).length === 12) stop.abort();
       },
     });
-    return { posted, sleeps, sends: sendMail.mock.calls.length, pollsLeft: polls.length };
+    return { posted, steps, sleeps, sends: sendMail.mock.calls.length, pollsLeft: polls.length };
   }
   const sent = (id: string) => ({ id, body: { outcome: "sent", sentAt: expect.any(String) } });
   const unconfirmed = (id: string) => ({ id, body: { outcome: "sent", confirmed: false, sentAt: expect.any(String) } });
@@ -243,6 +260,86 @@ describe("runOutreachSender", () => {
     expect(sleeps).toEqual([7, 7]);
   });
 
+  // RK9-1437
+  describe("the clearance right before each mail", () => {
+    const yes = () => Response.json({ send: true });
+    const no = () => Response.json({ send: false, reason: "not_contactable" });
+
+    it("is asked after the pause, and not for the whole batch at once", async () => {
+      const { steps } = await run([["m1", "m2"], []], [], [], { clearance: yes });
+      expect(steps).toEqual(["clear m1", "send m1", "pause", "clear m2", "send m2"]);
+    });
+
+    it("stops a mail whose recipient refused after the fetch, and lets the others go", async () => {
+      const { steps, posted } = await run([["m1", "m2", "m3"], []], [], [], {
+        clearance: (id) => (id === "m2" ? no() : yes()),
+      });
+      expect(steps.filter((s) => s.startsWith("send"))).toEqual(["send m1", "send m3"]);
+      // Nothing to report: the mail never left.
+      expect(posted).toEqual([sent("m1"), sent("m3")]);
+    });
+
+    it.each<[string, () => Response | Promise<Response>]>([
+      ["a 500", () => new Response("{}", { status: 500 })],
+      ["a 404, as after a rollback of the server", () => new Response("{}", { status: 404 })],
+      ["a network error", () => Promise.reject(new TypeError("fetch failed"))],
+      ["an answer that is not JSON", () => new Response("<html>")],
+      ["an empty answer", () => Response.json({})],
+      ["null", () => Response.json(null)],
+    ])("sends nothing after %s, and does not keep the rest of the batch waiting", async (_name, answer) => {
+      const { steps, sleeps } = await run([["m1", "m2"], []], [], [], {
+        clearance: (id) => (id === "m1" ? answer() : yes()),
+      });
+      expect(steps.filter((s) => s.startsWith("send"))).toEqual(["send m2"]);
+      // Only after the last poll, which was empty.
+      expect(sleeps).toEqual([7]);
+    });
+
+    it("waits for the poll interval when it stopped every mail", async () => {
+      const { sleeps, sends } = await run([["m1", "m2"], ["m1"], []], [], [], { clearance: no });
+      expect(sends).toBe(0);
+      expect(sleeps).toEqual([7, 7, 7]);
+    });
+
+    it("does not send when the lease ended while the server answered", async () => {
+      let now = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const { sends } = await run([["m1"], []], [], [], {
+          clearance: () => {
+            now = handoutLeaseMs(5);
+            return yes();
+          },
+        });
+        expect(sends).toBe(0);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("is not asked from an older server, and the log says so once", async () => {
+      const { sends, steps } = await run([["m1"], ["m2"], []], []);
+      expect(sends).toBe(2);
+      expect(steps).toEqual(["send m1", "send m2"]);
+      expect(vi.mocked(console.warn).mock.calls.flat().filter((line) => String(line).includes("the server is older"))).toHaveLength(1);
+    });
+
+    it("does not put the address in the log", async () => {
+      await run([["m1", "m2"], []], [], [], { clearance: (id) => (id === "m1" ? no() : new Response("matti@y.fi", { status: 500 })) });
+      const log = (["log", "warn", "error"] as const).flatMap((m) => vi.mocked(console[m]).mock.calls.flat()).join("\n");
+      expect(log).toContain("did not send m1, the server stopped it (not_contactable)");
+      expect(log).toContain("did not send m2, because the clearance failed: 500");
+      expect(log).not.toMatch(/matti|@/);
+    });
+  });
+
+  it("does not send a mail again after a final refusal, and repeats the refusal", async () => {
+    const { posted, sends } = await run([["m1"], ["m1"], []], [], [failed(550, "550 no such user")]);
+    expect(sends).toBe(1);
+    const report = { id: "m1", body: { outcome: "failed", smtpCode: 550, response: "550 no such user" } };
+    expect(posted).toEqual([report, report]);
+  });
+
   it("names the undelivered reports when it stops", async () => {
     await run([["m1"], []], Array(100).fill(500));
     const log = vi.mocked(console.error).mock.calls.flat().join("\n");
@@ -324,7 +421,7 @@ describe("runOutreachSender", () => {
       const { posted, sleeps } = await run([["m1", "m2"], ["m1"], []], [], [], { journal });
       expect(posted).toEqual([]);
       expect(sleeps).toEqual([7, 7, 7]);
-      expect(restart().handedOver.size).toBe(0);
+      expect(restart().finished.size).toBe(0);
     });
 
     it("hands nothing over after a second process has replaced the file", () => {
@@ -334,6 +431,65 @@ describe("runOutreachSender", () => {
       expect(() => first.handover("m2")).toThrow("another process");
       second.handover("m3");
       expect([...restart().unreported.keys()]).toEqual(["m1", "m3"]);
+    });
+
+    // RK9-1437: systemd starts a new process, which reads the right file.
+    it.each<[string, () => void]>([
+      ["replaced", () => void restart()],
+      ["removed", () => rmSync(file())],
+    ])("ends the process after somebody has %s the file, and sends nothing more", async (_name, change) => {
+      const journal = restart();
+      const error = vi.spyOn(console, "error");
+      change();
+      await expect(run([["m1", "m2"], ["m3"], []], [], [], { journal })).rejects.toThrow(JournalReplacedError);
+      expect(error.mock.calls.flat().join("\n")).not.toContain("m2");
+      expect(restart().finished.size).toBe(0);
+    });
+
+    it("tries the open reports once more before the process ends", async () => {
+      const journal = restart();
+      const smtp = [OK];
+      const clearance = (id: string) => {
+        if (id === "m2") restart();
+        return Response.json({ send: true });
+      };
+      // The report of m1 is refused once, so it is still open when m2 finds the new file.
+      await expect(run([["m1", "m2"], []], [400], smtp, { journal, clearance })).rejects.toThrow(JournalReplacedError);
+      expect(vi.mocked(console.log).mock.calls.flat()).toContain("outreach-sender: all reports delivered");
+    });
+
+    it("remembers a final refusal after a restart, when a restored database has lost it", async () => {
+      await run([["m1"], []], [], [failed(550, "550 <matti@y.fi> unknown")], { journal: restart(), attempt: 1 });
+      const { posted, sends } = await run([["m1"], []], [], [], { journal: restart(), attempt: 1 });
+      expect(sends).toBe(0);
+      expect(posted).toEqual([
+        { id: "m1", body: { outcome: "failed", smtpCode: 550, response: expect.any(String), attempt: 1 } },
+      ]);
+      expect(readFileSync(file(), "utf8")).not.toContain("matti");
+    });
+
+    it("warns about a file that is missing, empty or damaged, and not about a normal one", () => {
+      const warnings = () => {
+        const lines = vi.mocked(console.error).mock.calls.flat().filter((line) => String(line).includes("WARNING"));
+        vi.mocked(console.error).mockClear();
+        return lines.join("\n");
+      };
+      restart();
+      expect(warnings()).toContain("does not exist");
+      restart().handover("m1");
+      expect(warnings()).toBe("");
+      // The last line: a crash during the write, which is normal.
+      appendFileSync(file(), '{"id":"m2","at":"2026');
+      restart();
+      expect(warnings()).toBe("");
+      writeFileSync(file(), `{"id":"m2","at\n${readFileSync(file(), "utf8")}`);
+      expect([...restart().unreported.keys()]).toEqual(["m1"]);
+      expect(warnings()).toContain("line 1 of 2 is damaged");
+      writeFileSync(file(), "");
+      restart();
+      expect(warnings()).toContain("is empty");
+      restart();
+      expect(warnings()).toBe("");
     });
 
     it("survives a line that a crash has cut, also when a new line follows it", () => {
@@ -353,9 +509,9 @@ describe("runOutreachSender", () => {
       journal.outcome("m1", toSendReport(OK));
       journal.settled("m1");
       journal.handover("m2");
-      expect([...openSendJournal(dir, new Date("2027-03-31T00:00:00Z")).handedOver.keys()]).toEqual(["m1", "m2"]);
+      expect([...openSendJournal(dir, new Date("2027-03-31T00:00:00Z")).finished.keys()]).toEqual(["m1", "m2"]);
       const later = openSendJournal(dir, new Date("2027-04-02T00:00:00Z"));
-      expect([...later.handedOver.keys()]).toEqual(["m2"]);
+      expect([...later.finished.keys()]).toEqual(["m2"]);
       expect([...later.unreported.keys()]).toEqual(["m2"]);
     });
 
@@ -420,7 +576,7 @@ describe("the daemon against the real routes", () => {
     await tempDb?.cleanup();
   });
 
-  async function queueMessage() {
+  async function queueMessage(email?: string) {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "RK9", issuePrefix: companyId.slice(0, 6).toUpperCase() });
     const [sequence] = await db
@@ -429,7 +585,7 @@ describe("the daemon against the real routes", () => {
       .returning();
     const [prospect] = await db
       .insert(outreachProspects)
-      .values({ companyId, orgName: "P", email: `${companyId}@p.example`, source: "manual", status: "in_sequence" })
+      .values({ companyId, orgName: "P", email: email ?? `${companyId}@p.example`, source: "manual", status: "in_sequence" })
       .returning();
     const [message] = await db
       .insert(outreachMessages)
@@ -447,9 +603,9 @@ describe("the daemon against the real routes", () => {
   }
 
   /** Runs until the daemon has nothing left to send; each idle poll also ends every handout lease. */
-  async function runDaemon(result: SmtpResult) {
+  async function runDaemon(result: SmtpResult, onPauseBetweenMails: () => Promise<unknown> = async () => {}) {
     const stop = new AbortController();
-    const sendMail = vi.fn(async () => result);
+    const sendMail = vi.fn(async (_mail: SmtpSendOptions) => result);
     let idle = 0;
     await runOutreachSender({
       apiUrl,
@@ -461,17 +617,37 @@ describe("the daemon against the real routes", () => {
       signal: stop.signal,
       sendMail,
       sleep: async (ms) => {
-        if (ms !== 7) return;
+        if (ms !== 7) return void (await onPauseBetweenMails());
         await db.update(outreachMessages).set({ nextRetryAt: null });
         idle += 1;
         if (idle === 5) stop.abort();
       },
     });
+    recipients = sendMail.mock.calls.map(([mail]) => mail.envelopeTo);
     return sendMail.mock.calls.length;
   }
+  let recipients: string[] = [];
 
   const stored = async (id: string) =>
     (await db.select().from(outreachMessages).where(eq(outreachMessages.id, id)))[0];
+
+  // RK9-1437, the first acceptance criterion.
+  it("sends nothing to an address that came on the suppression list after the fetch", async () => {
+    const first = await queueMessage("first@p.example");
+    const second = await queueMessage("second@p.example");
+    const third = await queueMessage("third@p.example");
+    const refuse = () =>
+      db.insert(outreachSuppressions).values({ email: "second@p.example", reason: "unsubscribe" }).onConflictDoNothing();
+    expect(await runDaemon(OK, refuse)).toBe(2);
+    expect(recipients).toEqual(["first@p.example", "third@p.example"]);
+    expect(await stored(first)).toMatchObject({ status: "sent" });
+    expect(await stored(second)).toMatchObject({
+      status: "rejected",
+      rejectReason: "prospect_no_longer_contactable",
+      sentAt: null,
+    });
+    expect(await stored(third)).toMatchObject({ status: "sent" });
+  });
 
   it("stores a hard failure whose response is too long and ends in half an emoji", async () => {
     const id = await queueMessage();

@@ -7,7 +7,7 @@
 // change on a feature branch — same reasoning `outreach-sender.md` gives for
 // hand-rolling the SMTP client instead of pulling in nodemailer) — the text
 // format is a handful of lines, so it's built by hand below.
-import { and, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lt, min, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, issues, rk9EmailMessages, outreachEvents, outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
 import { AUTO_REPLY_TEMPLATE_PREFIX } from "../email/auto-reply.js";
@@ -16,8 +16,8 @@ import { effectiveDailyCap, zonedDayRange } from "./scheduler-logic.js";
 import { logger } from "../../middleware/logger.js";
 import { listPauseBounces, type PauseBounce } from "./bounces.js";
 import { OPT_OUT_REVIEW_ORIGIN_KIND } from "./opt-out-review.js";
-import { UNCONFIRMED_SEND_ORIGIN_KIND } from "./send-report.js";
-import { countQueuedReplies } from "./reply-send.js";
+import { UNCONFIRMED_SEND_ORIGIN_KIND, UNDELIVERED_REPLY_ORIGIN_KIND } from "./send-report.js";
+import { countQueuedReplies, oldestQueuedReplyAt } from "./reply-send.js";
 import { listActivePauses, type OutreachSenderPause } from "./sender-pauses.js";
 import { getOutreachDnsblState, isDnsblListTrustworthy, type OutreachDnsblState } from "./dnsbl.js";
 
@@ -50,6 +50,8 @@ export interface OutreachPrometheusMetrics {
   replyTotal: number;
   unsubscribeTotal: number;
   queueDepth: number;
+  /** RK9-1437: see `oldestQueueAgeSeconds`. */
+  queueOldestAgeSeconds: number;
   senderPaused: SenderPausedGauge[];
   /** RK9-1368: the bounces behind each active `hard_bounce_rate` pause, for the pause alert's text. */
   pauseBounces: PauseBounce[];
@@ -90,6 +92,27 @@ async function countEventsByType(db: Db, types: string[]) {
     .from(outreachEvents)
     .where(inArray(outreachEvents.type, types))
     .groupBy(outreachEvents.type);
+}
+
+/**
+ * RK9-1437: how long the oldest mail has waited in the queue, 0 when none does.
+ * The daemon stops all sending while the server does not take a report, and only
+ * this shows it: the daemon has no other way to tell. Paused senders wait on purpose.
+ */
+async function oldestQueueAgeSeconds(db: Db, pausedIdentities: string[], now: Date): Promise<number> {
+  const [row] = await db
+    .select({ at: min(outreachMessages.queuedAt) })
+    .from(outreachMessages)
+    .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
+    .where(
+      and(
+        eq(outreachMessages.status, "queued"),
+        pausedIdentities.length > 0 ? notInArray(outreachSequences.senderIdentity, pausedIdentities) : undefined,
+      ),
+    );
+  const times = [row?.at, await oldestQueuedReplyAt(db, pausedIdentities)].filter((at) => at instanceof Date);
+  if (times.length === 0) return 0;
+  return Math.max(0, Math.round((now.getTime() - Math.min(...times.map((at) => at.getTime()))) / 1000));
 }
 
 export async function collectOutreachPrometheusMetrics(db: Db): Promise<OutreachPrometheusMetrics> {
@@ -151,12 +174,15 @@ export async function collectOutreachPrometheusMetrics(db: Db): Promise<Outreach
   const pausedIdentities = new Set(activePauses.map((p) => p.senderIdentity));
   const pauseBounces = await pauseBouncesOrEmpty(db, activePauses);
 
+  const queueOldestAgeSeconds = await oldestQueueAgeSeconds(db, [...pausedIdentities], new Date());
+
   return {
     sent: sentRows.map((r) => ({ companyId: r.companyId, senderIdentity: r.senderIdentity, count: Number(r.count) })),
     bounce: bounceRows.map((r) => ({ type: r.type, count: Number(r.count) })),
     replyTotal: Number(replyRows[0]?.count ?? 0),
     unsubscribeTotal: Number(unsubscribeRows[0]?.count ?? 0),
     queueDepth: Number(queueDepthRows[0]?.count ?? 0) + queuedReplies,
+    queueOldestAgeSeconds,
     senderPaused: identityRows.map((r) => ({
       senderIdentity: r.senderIdentity,
       paused: pausedIdentities.has(r.senderIdentity) ? 1 : 0,
@@ -206,6 +232,10 @@ export function renderOutreachPrometheusText(metrics: OutreachPrometheusMetrics)
   lines.push("# HELP outreach_queue_depth Outreach messages and answers to prospects currently queued for sending.");
   lines.push("# TYPE outreach_queue_depth gauge");
   lines.push(`outreach_queue_depth ${metrics.queueDepth}`);
+
+  lines.push("# HELP outreach_queue_oldest_age_seconds How long the oldest queued outreach mail of a sender that is not paused has waited (0=no queue).");
+  lines.push("# TYPE outreach_queue_oldest_age_seconds gauge");
+  lines.push(`outreach_queue_oldest_age_seconds ${metrics.queueOldestAgeSeconds}`);
 
   lines.push("# HELP outreach_sender_paused Whether outreach sending is auto-paused for a sender identity (1=paused).");
   lines.push("# TYPE outreach_sender_paused gauge");
@@ -574,6 +604,15 @@ function formatOpenRepliesLine(total: number, oldest: OutreachOpenReply[], now: 
 /** Telegram caps a message at 4096 characters. */
 const MAX_DIGEST_PAUSE_BOUNCES = 5;
 
+/** A full day's cap leaves within about two hours (`jitterMs`), so a longer wait means that something is stuck. */
+const STUCK_QUEUE_HOURS = 3;
+
+function formatStuckQueueLine(oldestAgeSeconds: number): string | null {
+  const hours = Math.floor(oldestAgeSeconds / 3600);
+  if (hours < STUCK_QUEUE_HOURS) return null;
+  return `🚨 Lähetysjono seisoo: vanhin viesti on odottanut ${hours} h. Lue rk9-prodin loki: journalctl -u outreach-sender.`;
+}
+
 function formatDigestText(
   date: string,
   senders: OutreachDigestSenderSummary[],
@@ -584,6 +623,8 @@ function formatDigestText(
   openRepliesLine: string | null,
   optOutReviewLine: string | null,
   unconfirmedSendLine: string | null,
+  undeliveredReplyLine: string | null,
+  stuckQueueLine: string | null,
 ): string {
   const warningLine =
     approvedWithoutSequenceTotal > 0
@@ -603,15 +644,17 @@ function formatDigestText(
       : null;
   if (senders.length === 0) {
     const empty = `Outreach-digest ${date}: ei aktiivisia lähettäjiä.`;
-    const lines = [empty, optOutReviewLine, unconfirmedSendLine, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
+    const lines = [empty, stuckQueueLine, optOutReviewLine, unconfirmedSendLine, undeliveredReplyLine, openRepliesLine, dnsblLine, warningLine, unroutedLine, replyUnmatchedLine].filter(
       (l): l is string => l !== null,
     );
     return lines.join("\n");
   }
   const lines = [`Outreach-digest ${date}:`];
   // First, because the morning digest cuts this text at 600 characters.
+  if (stuckQueueLine) lines.push(stuckQueueLine);
   if (optOutReviewLine) lines.push(optOutReviewLine);
   if (unconfirmedSendLine) lines.push(unconfirmedSendLine);
+  if (undeliveredReplyLine) lines.push(undeliveredReplyLine);
   if (openRepliesLine) lines.push(openRepliesLine);
   for (const s of senders) {
     const status = s.paused ? " [PAUSELLA]" : "";
@@ -694,6 +737,8 @@ export async function buildOutreachDigest(
   const openReplies = await listOpenReplies(db);
   const openOptOutReviews = await listOpenIssues(db, OPT_OUT_REVIEW_ORIGIN_KIND);
   const openUnconfirmedSends = await listOpenIssues(db, UNCONFIRMED_SEND_ORIGIN_KIND);
+  const openUndeliveredReplies = await listOpenIssues(db, UNDELIVERED_REPLY_ORIGIN_KIND);
+  const oldestAgeSeconds = await oldestQueueAgeSeconds(db, [...pausedIdentities], now);
 
   const senders: OutreachDigestSenderSummary[] = await Promise.all(
     sequenceRows.map(async (seq) => {
@@ -743,6 +788,8 @@ export async function buildOutreachDigest(
       formatOpenRepliesLine(openReplies.total, openReplies.oldest, now),
       formatOpenIssuesLine("🛑 Opt-out käsittelemättä", openOptOutReviews),
       formatOpenIssuesLine("❓ Lähtöä ei tiedetä, tarkista", openUnconfirmedSends),
+      formatOpenIssuesLine("⚠️ Vastaus ei mennyt perille, tarkista", openUndeliveredReplies),
+      formatStuckQueueLine(oldestAgeSeconds),
     ),
   };
 }

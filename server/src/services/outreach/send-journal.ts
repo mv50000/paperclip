@@ -27,12 +27,27 @@ interface Entry {
   settled: boolean;
 }
 
+/** The file is not the one that this process writes to. Only a new process can read the right one. */
+export class JournalReplacedError extends Error {}
+
+/**
+ * A mail that never goes out again: the mail server took it or may have taken
+ * it, or (RK9-1437) refused it for good. A restored database can put even a
+ * refused one back in the queue, and lose the address from the suppression list.
+ */
+export function isFinal(report: SendReport): boolean {
+  return report.outcome === "sent" || report.smtpCode >= 500;
+}
+
 export interface SendJournal {
-  /** Mails from earlier processes that the mail server took or may have taken. */
-  handedOver: Map<string, SendReport>;
+  /** Mails from earlier processes that must not go out again (`isFinal`). */
+  finished: Map<string, SendReport>;
   /** Reports from earlier processes that the API server has not taken. */
   unreported: Map<string, SendReport>;
-  /** Throws when the line is not on the disk: then the mail must not be handed over. */
+  /**
+   * Throws when the line is not on the disk: then the mail must not be handed
+   * over. `JournalReplacedError`: no later call can work either.
+   */
   handover(id: string): void;
   outcome(id: string, report: SendReport): void;
   settled(id: string): void;
@@ -64,16 +79,21 @@ function isJournalLine(value: unknown): value is JournalLine {
   return line.event === "handover" || line.event === "settled";
 }
 
+const LOST_MEMORY = "A mail that left without a report can go out again: check the open ids before you let the daemon send";
+
 function read(file: string): Map<string, Entry> {
   const entries = new Map<string, Entry>();
   let text = "";
   try {
     text = fs.readFileSync(file, "utf8");
+    // `openSendJournal` always leaves at least a line break.
+    if (!text) console.error(`outreach-sender: WARNING ${file} is empty, so somebody or a full disk cleared it. ${LOST_MEMORY}`);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    console.error(`outreach-sender: WARNING ${file} does not exist. This is normal only at the first start. ${LOST_MEMORY}`);
   }
-  for (const line of text.split("\n")) {
-    if (!line) continue;
+  const lines = text.split("\n").filter(Boolean);
+  for (const [index, line] of lines.entries()) {
     let value: unknown;
     try {
       value = JSON.parse(line);
@@ -81,7 +101,13 @@ function read(file: string): Map<string, Entry> {
       // A crash can cut a line. Then the step that the line was for did not start.
     }
     if (isJournalLine(value)) applyLine(entries, value);
-    else console.error(`outreach-sender: skipped an unreadable journal line (${line.length} characters)`);
+    else if (index === lines.length - 1) {
+      console.error(`outreach-sender: skipped the last journal line, which a crash has cut (${line.length} characters)`);
+    } else {
+      console.error(
+        `outreach-sender: WARNING journal line ${index + 1} of ${lines.length} is damaged (${line.length} characters). ${LOST_MEMORY}`,
+      );
+    }
   }
   return entries;
 }
@@ -105,13 +131,12 @@ function syncDirectory(dir: string): void {
 export function openSendJournal(dir: string, now: Date = new Date()): SendJournal {
   const file = path.join(dir, FILE_NAME);
   const oldest = new Date(now.getTime() - KEEP_DAYS * 24 * 60 * 60 * 1000).toISOString();
-  const handedOver = new Map<string, SendReport>();
+  const finished = new Map<string, SendReport>();
   const unreported = new Map<string, SendReport>();
   let kept = "";
   for (const [id, { report, at, settled }] of read(file)) {
-    const isHandedOver = report.outcome === "sent";
-    if (settled && (!isHandedOver || at < oldest)) continue;
-    if (isHandedOver) handedOver.set(id, report);
+    if (settled && (!isFinal(report) || at < oldest)) continue;
+    if (isFinal(report)) finished.set(id, report);
     if (!settled) unreported.set(id, report);
     kept += toLine({ id, at, event: "outcome", report: withoutResponse(report) });
     if (settled) kept += toLine({ id, at, event: "settled" });
@@ -121,7 +146,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   const next = `${file}.new`;
   const fd = fs.openSync(next, "w", 0o600);
   try {
-    fs.writeFileSync(fd, kept);
+    fs.writeFileSync(fd, kept || "\n");
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -133,7 +158,10 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   const inode = fs.fstatSync(log).ino;
   /** A second process, or a person, replaced the file: the next process would not see what this one writes. */
   function assertStillTheFile(): void {
-    if (fs.statSync(file).ino !== inode) throw new Error(`another process has replaced ${file}`);
+    const current = fs.statSync(file, { throwIfNoEntry: false });
+    if (current?.ino !== inode) {
+      throw new JournalReplacedError(current ? `another process has replaced ${file}` : `somebody has removed ${file}`);
+    }
   }
   function append(line: JournalLine): void {
     // The line break comes first too: a full disk can leave half a line behind, and this line must not join it.
@@ -150,7 +178,7 @@ export function openSendJournal(dir: string, now: Date = new Date()): SendJourna
   }
   const at = () => new Date().toISOString();
   return {
-    handedOver,
+    finished,
     unreported,
     handover: (id) => {
       assertStillTheFile();

@@ -3,8 +3,8 @@ import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
 import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
 import {
+  hidesHttpBody,
   hidesHttpErrorText,
-  isApprovalPayloadHttpRequest,
   isPrivateWebhookHttpRequest,
   isPrivateAgentCommentaryHttpRequest,
   isPrivateAgentObservabilityHttpRequest,
@@ -195,9 +195,9 @@ export function createHttpLogger(baseLogger: Logger) {
               : {}),
           };
         }
-        // RK9 Custom (RK9-1297)
+        // RK9 Custom (RK9-1297, RK9-1437)
         const redactBody = (body: unknown) =>
-          isApprovalPayloadHttpRequest(req.method, requestClassificationUrl(req)) ? "[REDACTED]" : redactSensitive(body);
+          hidesHttpBody(req.method, requestClassificationUrl(req)) ? "[REDACTED]" : redactSensitive(body);
         if (ctx) {
           const secretSensitiveRoute = hidesHttpErrorText(
             req.method,

@@ -7,7 +7,7 @@
 // keeps that true after a restart.
 
 import { setTimeout as delay } from "node:timers/promises";
-import type { SendJournal } from "./send-journal.js";
+import { JournalReplacedError, isFinal, type SendJournal } from "./send-journal.js";
 import { handoutLeaseMs, jitterMs } from "./scheduler-logic.js";
 import { sendMail as smtpSendMail, type SmtpResult } from "./smtp-client.js";
 
@@ -33,6 +33,7 @@ export const UNEXPECTED_SMTP_CODE = 451;
 /** Pauses before the 2nd, 3rd and 4th try of one report. After them, every poll tries again. */
 const REPORT_RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 const REPORT_TIMEOUT_MS = 30_000;
+const CLEARANCE_TIMEOUT_MS = 10_000;
 /** So many reports may stay refused before the daemon stops sending: one bad message must not block the queue. */
 export const MAX_REFUSED_REPORTS = 3;
 
@@ -94,7 +95,7 @@ export interface OutreachSenderOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** Polls the send queue until `signal` is aborted. */
+/** Polls the send queue until `signal` is aborted. Throws when only a new process can go on. */
 export async function runOutreachSender(opts: OutreachSenderOptions): Promise<void> {
   const { apiUrl, apiKey, signal, journal } = opts;
   const doFetch = opts.fetch ?? fetch;
@@ -106,14 +107,20 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
         if (!signal.aborted) throw err;
       }));
 
-  /** Mails that the SMTP server accepted or may have accepted. Some tens of ids a day. */
-  const handedOver = new Map<string, SendReport>(journal?.handedOver);
+  /** Mails that must not go out again (`isFinal`). Some tens of ids a day. */
+  const finished = new Map<string, SendReport>(journal?.finished);
   /** Outcomes that the server does not know yet. */
   const unreported = new Map<string, { report: SendReport; refused: boolean }>();
   for (const [id, report] of journal?.unreported ?? []) {
     console.warn(`outreach-sender: the last process did not report ${id} (${describeReport(report)}), reporting it now`);
     unreported.set(id, { report, refused: false });
   }
+
+  /** RK9-1437: false for an older server, which does not have the clearance route. */
+  let serverClears = false;
+  let warnedOldServer = false;
+  /** Set when only a new process can go on. */
+  let fatal: Error | undefined;
 
   async function fetchQueue(): Promise<SendQueueItem[]> {
     const res = await doFetch(`${apiUrl}/api/outreach/send-queue?limit=${opts.batchSize}`, {
@@ -124,9 +131,41 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
       await res.body?.cancel().catch(() => {});
       throw new Error(`send-queue fetch failed: ${res.status}`);
     }
-    const body = (await res.json()) as { items?: SendQueueItem[] } | null;
+    const body = (await res.json()) as { items?: SendQueueItem[]; clearance?: boolean } | null;
     if (!Array.isArray(body?.items)) throw new Error("send-queue fetch failed: the answer has no items");
+    serverClears = body.clearance === true;
+    if (!serverClears && !warnedOldServer) {
+      warnedOldServer = true;
+      console.warn("outreach-sender: the server is older, so nothing stops a mail whose recipient refuses after the fetch");
+    }
     return body.items;
+  }
+
+  /**
+   * RK9-1437: the batch is minutes old when its last mail leaves. So the server
+   * says for each mail, right before it goes, that nothing has stopped it since.
+   * No clear yes means no: the lease ends, and the queue gives the mail out again.
+   */
+  async function isCleared(item: SendQueueItem): Promise<boolean> {
+    try {
+      const res = await doFetch(`${apiUrl}/api/outreach/messages/${item.id}/clearance`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ envelopeTo: item.envelopeTo }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(CLEARANCE_TIMEOUT_MS)]),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        console.error(`outreach-sender: did not send ${item.id}, because the clearance failed: ${res.status}`);
+        return false;
+      }
+      const body = (await res.json()) as { send?: boolean; reason?: string } | null;
+      if (body?.send === true) return true;
+      console.warn(`outreach-sender: did not send ${item.id}, the server stopped it (${body?.reason ?? "no reason"})`);
+    } catch (err) {
+      console.error(`outreach-sender: did not send ${item.id}, because the clearance failed`, err);
+    }
+    return false;
   }
 
   /** One try. `refused`: the server answered, and the same report again at once would not help. */
@@ -183,18 +222,22 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   }
 
   /**
-   * `known`: the mail was not sent, because its outcome is already known here.
-   * `stop`: send nothing more from this batch.
+   * `skipped`: the mail was not sent, because its outcome is already known here
+   * or the server stopped it. `stop`: send nothing more from this batch.
    */
-  async function handle(item: SendQueueItem): Promise<"sent" | "known" | "stop"> {
-    const known = unreported.get(item.id)?.report ?? handedOver.get(item.id);
+  async function handle(item: SendQueueItem, leaseEndsAt: number): Promise<"sent" | "skipped" | "stop"> {
+    const known = unreported.get(item.id)?.report ?? finished.get(item.id);
     if (known) {
       console.warn(
         `outreach-sender: ${item.id} is in the queue again, reporting "${describeReport(known)}" instead of sending`,
       );
       await deliverReport(item.id, known);
-      return "known";
+      return "skipped";
     }
+    // Skips only this mail: one that always fails must not keep the rest of its batch waiting for ever.
+    if (serverClears && !(await isCleared(item))) return "skipped";
+    // The clearance took time too.
+    if (signal.aborted || Date.now() >= leaseEndsAt) return "stop";
     let result: SmtpResult;
     try {
       result = await sendMail({
@@ -208,10 +251,12 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     } catch (err) {
       // `sendMail` throws only before the handover, so the queue can give this mail out again after its lease.
       console.error(`outreach-sender: did not send ${item.id}, because the journal cannot be written`, err);
+      // RK9-1437: this process could never send again. A new one reads the right file.
+      if (err instanceof JournalReplacedError) fatal = err;
       return "stop";
     }
     const report = toSendReport(result, item.attempt);
-    if (report.outcome === "sent") handedOver.set(item.id, report);
+    if (isFinal(report)) finished.set(item.id, report);
     journal?.outcome(item.id, report);
     const to = `${item.id} to ${domainOf(item.envelopeTo)}`;
     if (result.ok) console.log(`outreach-sender: sent ${to} (${describeResult(result)})`);
@@ -224,7 +269,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     return "stop";
   }
 
-  while (!signal.aborted) {
+  while (!signal.aborted && !fatal) {
     await deliverOpenReports();
     if (!maySend()) {
       console.error(`outreach-sender: sending is on hold until the server takes the ${unreported.size} open report(s)`);
@@ -243,7 +288,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     for (const [index, item] of items.entries()) {
       // After the lease the server can hand the item out again, so this copy is no longer ours to send.
       if (signal.aborted || Date.now() >= leaseEndsAt) break;
-      const outcome = await handle(item);
+      const outcome = await handle(item, leaseEndsAt);
       if (outcome === "stop" || !maySend()) {
         // The lease covers the rest of the batch.
         waitForPoll = true;
@@ -254,7 +299,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
       // Jitter BETWEEN sends, not after the last one in a batch.
       if (sent && index < items.length - 1) await sleep(jitterMs());
     }
-    if (waitForPoll) await sleep(opts.pollMs);
+    if (waitForPoll && !fatal) await sleep(opts.pollMs);
   }
 
   if (unreported.size > 0) {
@@ -269,4 +314,6 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
       console.error(`outreach-sender: stopped with undelivered reports, ${next}: ${list()}`);
     }
   }
+  // The script then exits with an error, and systemd starts a new process.
+  if (fatal) throw fatal;
 }
