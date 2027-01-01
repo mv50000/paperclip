@@ -1,8 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
   RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError,
@@ -10,7 +12,7 @@ import {
 
 function shellExit(script: string, args: string[]) {
   try {
-    execFileSync("sh", ["-c", script, "recovery-test", ...args], { stdio: "pipe", timeout: 2_000 });
+    execFileSync("sh", ["-c", script, "recovery-test", ...args], { stdio: "pipe", timeout: 5_000 });
     return 0;
   } catch (error) {
     return (error as { status: number }).status;
@@ -43,6 +45,61 @@ describe("remote recovery diagnostic shell receipts", () => {
       await writeFile(marker, `other-nonce\n${process.pid}\n2026-10-14T00:00:00.000Z\nrunner\n`);
       expect(shellExit(REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, args)).toBe(44);
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("reports a live process whose command line stays empty as not running", async () => {
+    const root = await mkdtemp(join(tmpdir(), "remote-recovery-empty-"));
+    const marker = join(root, "marker");
+    const cmdline = join(root, "cmdline");
+    try {
+      await writeFile(marker, `nonce\n${process.pid}\n2026-10-14T00:00:00.000Z\nrunner\n`);
+      await writeFile(cmdline, "");
+      const script = REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT.replaceAll('"/proc/$pid/cmdline"', JSON.stringify(cmdline));
+      expect(shellExit(script, [marker, "nonce", "runner", String(process.pid)])).toBe(45);
+      // A failed read of a live process proves nothing about an exit.
+      await rm(cmdline);
+      await mkdir(cmdline);
+      expect(shellExit(script, [marker, "nonce", "runner", String(process.pid)])).toBe(1);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.runIf(process.platform === "linux")("tells a live Runner apart from a process with another runner id", async () => {
+    const root = await mkdtemp(join(tmpdir(), "remote-recovery-live-"));
+    const marker = join(root, "marker");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", "--runner-id", "runner"], { stdio: "ignore" });
+    try {
+      await once(child, "spawn");
+      const check = async (runnerId: string) => {
+        await writeFile(marker, `nonce\n${child.pid}\n2026-10-14T00:00:00.000Z\n${runnerId}\n`);
+        return shellExit(REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, [marker, "nonce", runnerId, String(child.pid)]);
+      };
+      expect(await check("runner")).toBe(0);
+      expect(await check("other-runner")).toBe(44);
+    } finally {
+      child.kill("SIGKILL");
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform === "linux")("reports an unreaped zombie Runner as not running", async () => {
+    const root = await mkdtemp(join(tmpdir(), "remote-recovery-zombie-"));
+    const marker = join(root, "marker");
+    // The parent execs `sleep`, which never waits for its children, so the killed child stays a zombie.
+    const parent = spawn("sh", ["-c", 'sleep 60 >/dev/null & echo $!; exec sleep 60'], { stdio: ["ignore", "pipe", "ignore"] });
+    let pid = 0;
+    try {
+      const [chunk] = await once(parent.stdout!, "data");
+      pid = Number(String(chunk).trim());
+      await vi.waitFor(() => expect(readFileSync(`/proc/${parent.pid}/cmdline`, "utf8")).toBe("sleep\x0060\x00"), { timeout: 5_000 });
+      process.kill(pid, "SIGKILL");
+      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toContain(") Z "), { timeout: 5_000 });
+      await writeFile(marker, `nonce\n${pid}\n2026-10-14T00:00:00.000Z\nrunner\n`);
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      expect(shellExit(REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, [marker, "nonce", "runner", String(pid)])).toBe(45);
+    } finally {
+      parent.kill("SIGKILL");
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("reads only closed labels through bounded causes and contains hostile getters", () => {
