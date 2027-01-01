@@ -2,19 +2,26 @@
 // decisions (window, cap, ramp, retry, SMTP classification) live in
 // `scheduler-logic.ts` and are unit-tested there without a database.
 
-import { and, asc, eq, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
 import type { OutreachProspectStatus } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
-import { isProspectContactable } from "./logic.js";
+import { isProspectContactable, normalizeEmail } from "./logic.js";
 import { getProspect } from "./prospects.js";
 import { findOutreachSuppressed } from "./suppressions.js";
 import { recordEvent } from "./events.js";
-import { listActivePauses } from "./sender-pauses.js";
+import { isSenderPaused, listActivePauses } from "./sender-pauses.js";
 import { listReplyQueue } from "./reply-send.js";
 import { logActivity } from "../activity-log.js";
-import { inReportTransaction, plausibleSentAt, reportUnconfirmedSend } from "./send-report.js";
+import {
+  correctSharedIssue,
+  errorFields,
+  inReportTransaction,
+  plausibleSentAt,
+  reportUnconfirmedSend,
+  type SendClearance,
+} from "./send-report.js";
 import { verifyApprovedContent } from "./approved-content.js";
 import {
   checkRecipientDomain,
@@ -101,6 +108,8 @@ async function rejectQueuedMessage(
     | "prospect_no_longer_contactable"
     | "recipient_domain_unresolvable"
     | "approved_content_changed" = "prospect_no_longer_contactable",
+  /** RK9-1437: a condition that must still hold, for example that no other poll has taken the message. */
+  condition?: SQL,
 ): Promise<boolean> {
   const now = new Date();
   const updated = await db
@@ -112,7 +121,7 @@ async function rejectQueuedMessage(
       rejectReason: reason,
       updatedAt: now,
     })
-    .where(and(eq(outreachMessages.id, id), eq(outreachMessages.status, fromStatus)))
+    .where(and(eq(outreachMessages.id, id), eq(outreachMessages.status, fromStatus), condition))
     .returning({ id: outreachMessages.id });
   return updated.length > 0;
 }
@@ -288,9 +297,9 @@ export interface SendQueueItem {
 /**
  * What the rk9-prod sender daemon fetches to actually dial Postfix. Composes
  * the full raw RFC 5322 message here (the daemon has no DB access), and does
- * the send-time suppression/contactability re-check the spec requires
- * ("tarkistus lähetyshetkellä, ei vain importissa") — this is the last gate
- * before a message leaves the building.
+ * the suppression/contactability re-check of the whole batch. The daemon pauses
+ * between the messages of a batch, so the last gate before one message leaves
+ * the building is `clearMessage` (RK9-1437). A daemon older than that has only this one.
  *
  * RK9-1399: not a plain read. Each returned item is reserved for
  * `handoutLeaseMs`, so a later poll does not get it again before that.
@@ -358,24 +367,35 @@ export async function listSendQueue(
         { messageId: row.message.id, companyId: row.message.companyId },
         "outreach send-queue: approved content changed after approval, refusing to send",
       );
-      if (await rejectQueuedMessage(db, row.message.id, "queued", "approved_content_changed")) {
-        await logActivity(db, {
-          companyId: row.message.companyId,
-          actorType: "system",
-          actorId: "outreach-scheduler",
-          action: "outreach.message.send_blocked",
-          entityType: "outreach_message",
-          entityId: row.message.id,
-          details: {
-            reason: "approved_content_changed",
-            fromStatus: "queued",
-            toStatus: "rejected",
-            approvedBy: row.message.approvedBy,
-            approvedAt: row.message.approvedAt?.toISOString() ?? null,
-            expectedHash: contentVerdict.expected,
-            actualHash: contentVerdict.actual,
-          },
+      try {
+        // RK9-1437: together, so that no message is rejected without a trace.
+        await inReportTransaction(db, async (tx, publications) => {
+          if (!(await rejectQueuedMessage(tx, row.message.id, "queued", "approved_content_changed", isDue))) return;
+          await logActivity(
+            tx,
+            {
+              companyId: row.message.companyId,
+              actorType: "system",
+              actorId: "outreach-scheduler",
+              action: "outreach.message.send_blocked",
+              entityType: "outreach_message",
+              entityId: row.message.id,
+              details: {
+                reason: "approved_content_changed",
+                fromStatus: "queued",
+                toStatus: "rejected",
+                approvedBy: row.message.approvedBy,
+                approvedAt: row.message.approvedAt?.toISOString() ?? null,
+                expectedHash: contentVerdict.expected,
+                actualHash: contentVerdict.actual,
+              },
+            },
+            publications,
+          );
         });
+      } catch (err) {
+        // The next poll tries again. One message must not stop the others.
+        logger.error({ ...errorFields(err), messageId: row.message.id }, "outreach send-queue: could not reject the changed message");
       }
       continue;
     }
@@ -383,7 +403,7 @@ export async function listSendQueue(
     const suppressed =
       !!row.prospectEmail && (await findOutreachSuppressed(db, [row.prospectEmail])).size > 0;
     if (!row.prospectEmail || !isProspectContactable(row.prospectStatus as OutreachProspectStatus) || suppressed) {
-      await rejectQueuedMessage(db, row.message.id, "queued");
+      await rejectQueuedMessage(db, row.message.id, "queued", undefined, isDue);
       continue;
     }
 
@@ -431,6 +451,40 @@ export async function listSendQueue(
   return items;
 }
 
+/**
+ * RK9-1437: the daemon asks this right before it hands one message over. A
+ * refusal, a bounce, an answer or a pause after the fetch stops the mail here.
+ * Null: no cold message has this id.
+ *
+ * `envelopeTo` is the recipient of the copy that the daemon holds. When somebody
+ * has edited the address since, the copy is old, and the next handout decides again.
+ */
+export async function clearMessage(db: Db, id: string, envelopeTo: string): Promise<SendClearance | null> {
+  const [row] = await db
+    .select({
+      status: outreachMessages.status,
+      prospectEmail: outreachProspects.email,
+      prospectStatus: outreachProspects.status,
+      senderIdentity: outreachSequences.senderIdentity,
+    })
+    .from(outreachMessages)
+    .innerJoin(outreachProspects, eq(outreachMessages.prospectId, outreachProspects.id))
+    .leftJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
+    .where(eq(outreachMessages.id, id));
+  if (!row) return null;
+  if (row.status !== "queued" || !row.senderIdentity) return { send: false, reason: "not_queued" };
+  if (await isSenderPaused(db, row.senderIdentity)) return { send: false, reason: "sender_paused" };
+  if (!row.prospectEmail || normalizeEmail(row.prospectEmail) !== normalizeEmail(envelopeTo)) {
+    return { send: false, reason: "recipient_changed" };
+  }
+  const suppressed = (await findOutreachSuppressed(db, [envelopeTo])).size > 0;
+  if (suppressed || !isProspectContactable(row.prospectStatus as OutreachProspectStatus)) {
+    await rejectQueuedMessage(db, id, "queued");
+    return { send: false, reason: "not_contactable" };
+  }
+  return { send: true };
+}
+
 export type ReportSendResult =
   | { ok: true; message: typeof outreachMessages.$inferSelect }
   | { ok: false; reason: "not_found" | "invalid_transition" };
@@ -442,19 +496,43 @@ async function lockMessage(tx: Db, id: string) {
 }
 
 /**
- * RK9-1434: a report that the mail left is true whatever the queue did in the
- * meantime. When the reports do not get through, the lease ends, and a prospect
- * who is no longer contactable makes `listSendQueue` reject the message.
- * `messageId` is set at the first handout, so without it the daemon never had the mail.
+ * The queue rejected a message that the daemon had fetched. When the reports do
+ * not get through, the lease ends, and a prospect who is no longer contactable
+ * makes `listSendQueue` reject the message. `messageId` is set at the first
+ * handout, so without it the daemon never had the mail.
  */
-function mayHaveLeft(message: typeof outreachMessages.$inferSelect): boolean {
-  if (message.status === "queued" || message.status === "unknown") return true;
+function rejectedAfterHandout(message: typeof outreachMessages.$inferSelect): boolean {
   return message.status === "rejected" && message.rejectedBy === SCHEDULER_ACTOR && message.messageId !== null;
+}
+
+/** RK9-1434: a report that the mail left is true whatever the queue did in the meantime. */
+function mayHaveLeft(message: typeof outreachMessages.$inferSelect): boolean {
+  return message.status === "queued" || message.status === "unknown" || rejectedAfterHandout(message);
+}
+
+/**
+ * RK9-1437: suppression entries are permanent, and the report does not name the
+ * address. So a bounce counts only while the message is as it was approved:
+ * an edited recipient would put the new, working address on the list.
+ *
+ * A message from before RK9-475 has no hash, so nobody can tell. Its bounce
+ * counts while it is in the queue, as before, but not after a rejection.
+ */
+async function hasApprovedRecipient(tx: Db, message: typeof outreachMessages.$inferSelect): Promise<boolean> {
+  const [prospect] = await tx
+    .select({ email: outreachProspects.email })
+    .from(outreachProspects)
+    .where(eq(outreachProspects.id, message.prospectId));
+  const verdict = verifyApprovedContent(message.approvedContentHash, {
+    ...message,
+    recipientEmail: prospect?.email ?? null,
+  });
+  return verdict.ok && (!verdict.legacy || message.status === "queued");
 }
 
 /** `reportedAt`: when the mail server took the mail. The report itself can come much later. */
 export async function markMessageSent(db: Db, id: string, reportedAt?: Date): Promise<ReportSendResult> {
-  return inReportTransaction(db, async (tx) => {
+  return inReportTransaction(db, async (tx, publications) => {
     const message = await lockMessage(tx, id);
     if (!message) return { ok: false, reason: "not_found" };
     if (!mayHaveLeft(message)) return { ok: false, reason: "invalid_transition" };
@@ -469,6 +547,9 @@ export async function markMessageSent(db: Db, id: string, reportedAt?: Date): Pr
       .set({ status: "sent", sentAt, lastError: null, nextRetryAt: null, updatedAt: now })
       .where(eq(outreachMessages.id, id))
       .returning();
+    if (message.status === "unknown") {
+      await correctSharedIssue(tx, publications, { companyId: message.companyId, messageId: id });
+    }
     return { ok: true, message: updated };
   });
 }
@@ -509,7 +590,10 @@ export async function markMessageUnconfirmed(db: Db, id: string, reportedAt?: Da
  * SMTP 4xx → bump `attempts`/`nextRetryAt` and stay `queued` (a transient
  * failure is not a status change); after `MAX_SEND_ATTEMPTS` it gives up
  * (`failed`, no auto-suppression). SMTP 5xx → `failed` + a `bounce_hard`
- * event, which suppresses the prospect globally (see `logic.ts`).
+ * event, which suppresses the prospect globally (see `logic.ts`). RK9-1437: a
+ * 5xx counts also when the queue has rejected the message in the meantime, because
+ * the address is dead all the same. The state then becomes `failed`, so the same
+ * report cannot count twice.
  *
  * `attempt` is the number that the queue gave to this try. The daemon repeats a
  * report until it gets an answer, so the same try can be reported many times.
@@ -524,15 +608,23 @@ export async function markMessageFailed(
   return inReportTransaction(db, async (tx) => {
     const message = await lockMessage(tx, id);
     if (!message) return { ok: false, reason: "not_found" };
-    if (message.status !== "queued") return { ok: false, reason: "invalid_transition" };
+    const isHardBounce = classifySmtpCode(smtpCode) === "bounce_hard";
+    const isQueued = message.status === "queued";
+    if (!isQueued && !(isHardBounce && rejectedAfterHandout(message))) return { ok: false, reason: "invalid_transition" };
+    const isSuppressible = isHardBounce && (await hasApprovedRecipient(tx, message));
+    if (isHardBounce && !isSuppressible) {
+      logger.warn({ messageId: id, smtpCode }, "outreach report: a bounce of a message whose recipient may have changed");
+      if (!isQueued) return { ok: false, reason: "invalid_transition" };
+    }
     const now = new Date();
 
-    if (classifySmtpCode(smtpCode) === "bounce_hard") {
+    if (isHardBounce) {
       const [updated] = await tx
         .update(outreachMessages)
         .set({ status: "failed", lastError: response, updatedAt: now })
         .where(eq(outreachMessages.id, id))
         .returning();
+      if (!isSuppressible) return { ok: true, message: updated };
       const event = await recordEvent(tx, message.companyId, {
         prospectId: message.prospectId,
         messageId: message.id,

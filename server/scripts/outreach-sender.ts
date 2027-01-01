@@ -24,8 +24,9 @@
 //                             (send-journal.ts). Without it a crash can send a
 //                             mail twice, and the daemon says so at the start.
 //
-// Exits 1 on missing required config, or when the state directory cannot be
-// written. Runs until killed (SIGINT/SIGTERM).
+// Exits 1 on missing required config, when the state directory cannot be
+// written, or when somebody has replaced the journal: systemd then starts a new
+// process, which reads it. Otherwise runs until killed (SIGINT/SIGTERM).
 
 import { openSendJournal } from "../src/services/outreach/send-journal.js";
 import { runOutreachSender } from "../src/services/outreach/sender-daemon.js";

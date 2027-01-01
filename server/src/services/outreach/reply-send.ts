@@ -8,7 +8,7 @@
 // `in_reply_to_id` ties the answer to the issue's thread. See
 // docs/implementation-notes/outreach-inbound.md, "Answering a reply".
 
-import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, min, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companyEmailConfig,
@@ -34,7 +34,17 @@ import { normalizeEmail } from "./logic.js";
 import { buildUnsubscribeHeaders, generateMessageId } from "./message-format.js";
 import { getMessagesByRfc822Ids } from "./messages.js";
 import { MAX_SEND_ATTEMPTS, classifySmtpCode, isCountedAttempt, retryDelayMs } from "./scheduler-logic.js";
-import { inReportTransaction, plausibleSentAt, reportUnconfirmedSend, type ReportTx } from "./send-report.js";
+import {
+  correctSharedIssue,
+  errorFields,
+  inReportTransaction,
+  plausibleSentAt,
+  reportUnconfirmedSend,
+  reportUndeliveredReply,
+  type ReportTx,
+  type SendClearance,
+} from "./send-report.js";
+import { isSenderPaused } from "./sender-pauses.js";
 
 type MailRow = typeof rk9EmailMessages.$inferSelect;
 type OutreachMessageRow = typeof outreachMessages.$inferSelect;
@@ -336,6 +346,16 @@ export async function countQueuedReplies(db: Db): Promise<number> {
   return Number(row?.count ?? 0);
 }
 
+/** When the answer that has waited longest was queued. Answers of paused senders do not count. */
+export async function oldestQueuedReplyAt(db: Db, pausedIdentities: string[]): Promise<Date | null> {
+  const paused = pausedIdentities.map(normalizeEmail);
+  const [row] = await db
+    .select({ at: min(rk9EmailMessages.createdAt) })
+    .from(rk9EmailMessages)
+    .where(and(queuedReply(), paused.length > 0 ? notInArray(rk9EmailMessages.fromAddress, paused) : undefined));
+  return row?.at ?? null;
+}
+
 /** Same shape as `SendQueueItem` in scheduler.ts: the sender daemon does not see a difference. */
 export interface ReplyQueueItem {
   id: string;
@@ -345,7 +365,61 @@ export interface ReplyQueueItem {
   raw: string;
 }
 
-/** The queued answers, ready for the daemon. The last check before a mail leaves the building. */
+/** May this queued answer leave? Otherwise `stop` has the arguments of `stopReply`. */
+async function checkReply(
+  db: Db,
+  row: MailRow,
+): Promise<{ thread: OutreachMessageRow } | { stop: [why: string, auditStatus: string] }> {
+  const [parent] = row.inReplyToId
+    ? await db.select().from(rk9EmailMessages).where(eq(rk9EmailMessages.id, row.inReplyToId))
+    : [];
+  const thread = parent ? await findOutreachThread(db, row.companyId, parent.headers) : null;
+  if (!thread) return { stop: ["alkuperäistä viestiä ei enää ole", "failed_thread_missing"] };
+  if ((await findBlocks(db, thread, row.toAddresses, parent.fromAddress)).length > 0) {
+    return { stop: ["vastaanottaja on estolistalla", "blocked_suppression"] };
+  }
+  return { thread };
+}
+
+/** As `clearMessage` in scheduler.ts, for one of our answers. Null: no answer has this id. */
+export async function clearReply(db: Db, id: string): Promise<SendClearance | null> {
+  const [row] = await db
+    .select()
+    .from(rk9EmailMessages)
+    .where(
+      and(
+        eq(rk9EmailMessages.id, id),
+        eq(rk9EmailMessages.direction, "outbound"),
+        eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
+      ),
+    );
+  if (!row) return null;
+  if (row.status !== "queued") return { send: false, reason: "not_queued" };
+  if (await isSenderPaused(db, row.fromAddress)) {
+    // The daemon gives this copy up, so the next handout must not take it for a mail that may have left: it
+    // would keep the quota. Without `QUOTA_DAY_KEY` an earlier copy may have left, and its report can still come.
+    await db
+      .update(rk9EmailMessages)
+      .set({ headers: sql`${rk9EmailMessages.headers} - ${UNREPORTED_KEY}::text` })
+      .where(
+        and(
+          eq(rk9EmailMessages.id, id),
+          queuedReply(),
+          sql`${rk9EmailMessages.headers}->>${sql.raw(`'${QUOTA_DAY_KEY}'`)} is not null`,
+        ),
+      );
+    return { send: false, reason: "sender_paused" };
+  }
+  const checked = await checkReply(db, row);
+  if ("thread" in checked) return { send: true };
+  await stopReply(db, row, ...checked.stop);
+  return { send: false, reason: "not_contactable" };
+}
+
+/**
+ * The queued answers, ready for the daemon. The last check before one of them
+ * leaves the building is `clearReply` (RK9-1437).
+ */
 export async function listReplyQueue(
   db: Db,
   opts: { limit: number; now: Date; leaseUntil: Date; pausedIdentities: string[]; unsubscribeBaseUrl: string },
@@ -372,18 +446,13 @@ export async function listReplyQueue(
     const stored = row.headers as Record<string, string>;
     // RK9-1433: the daemon stopped before its report, so the mail may have left.
     if (stored[UNREPORTED_KEY]) delete stored[QUOTA_DAY_KEY];
-    const [parent] = row.inReplyToId
-      ? await db.select().from(rk9EmailMessages).where(eq(rk9EmailMessages.id, row.inReplyToId))
-      : [];
-    const thread = parent ? await findOutreachThread(db, row.companyId, parent.headers) : null;
-    if (!thread) {
-      await stopReply(db, row, "alkuperäistä viestiä ei enää ole", "failed_thread_missing");
+    const checked = await checkReply(db, row);
+    if ("stop" in checked) {
+      const [why, auditStatus] = checked.stop;
+      await stopReply(db, row, why, auditStatus, isDue);
       continue;
     }
-    if ((await findBlocks(db, thread, row.toAddresses, parent.fromAddress)).length > 0) {
-      await stopReply(db, row, "vastaanottaja on estolistalla", "blocked_suppression");
-      continue;
-    }
+    const { thread } = checked;
     // RK9-1399: reserved like a cold message, see `listSendQueue`.
     const [reserved] = await db
       .update(rk9EmailMessages)
@@ -466,7 +535,7 @@ export async function reportReplySend(
       return { id, status: "queued" };
     }
     const why = `postipalvelin ei ottanut viestiä vastaan (SMTP ${report.smtpCode})`;
-    return (await failReply(tx, publications, row, why, "failed_smtp", error)) ? { id, status: "failed" } : null;
+    return (await failReply(tx, publications, row, why, "failed_smtp", { error })) ? { id, status: "failed" } : null;
   });
 }
 
@@ -491,7 +560,10 @@ async function settleHandedOver(
   await auditReply(tx, row, status);
   if (status === "sent") {
     // The issue already says that the answer did not arrive, or that nobody knows.
-    if (row.status !== "queued") await commentOnIssue(tx, publications, row, "✅ Korjaus: vastaus lähti sittenkin.");
+    if (row.status !== "queued") {
+      await commentOnIssue(tx, publications, row, "✅ Korjaus: vastaus lähti sittenkin.");
+      await correctSharedIssue(tx, publications, { companyId: row.companyId, messageId: row.id });
+    }
   } else if (await hasOpenIssue(tx, row)) {
     await commentOnIssue(
       tx,
@@ -508,6 +580,29 @@ async function settleHandedOver(
     });
   }
   return { id: row.id, status };
+}
+
+/** RK9-1437: the answer did not arrive. On its own issue when that is open, otherwise on the shared one. */
+async function reportNotDelivered(
+  tx: ReportTx,
+  publications: ActivityPublication[],
+  row: MailRow,
+  why: string,
+): Promise<void> {
+  if (await hasOpenIssue(tx, row)) {
+    await commentOnIssue(tx, publications, row, `⚠️ Vastaus ei mennyt perille: ${why}.`);
+    return;
+  }
+  const [replyIssue] = row.issueId
+    ? await tx.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, row.issueId))
+    : [];
+  await reportUndeliveredReply(tx, publications, {
+    companyId: row.companyId,
+    messageId: row.id,
+    rfc822Id: row.providerMessageId,
+    why,
+    replyIssue: replyIssue?.identifier ?? null,
+  });
 }
 
 /** Nobody reads a comment on a closed or hidden issue, and the digest does not name it. */
@@ -538,11 +633,11 @@ export async function markReplyBounced(db: Db, rfc822Id: string): Promise<boolea
   if (!row) return false;
   try {
     await inReportTransaction(db, (tx, publications) =>
-      commentOnIssue(tx, publications, row, "⚠️ Vastaus ei mennyt perille: viesti palautui vastaanottajan palvelimelta."),
+      reportNotDelivered(tx, publications, row, "viesti palautui vastaanottajan palvelimelta"),
     );
   } catch (err) {
     // The relay does not try again, so the stored bounce must stay.
-    logger.warn({ err, issueId: row.issueId }, "outreach reply: could not comment the bounce on the issue");
+    logger.warn({ ...errorFields(err), issueId: row.issueId }, "outreach reply: could not tell about the bounce on an issue");
   }
   return true;
 }
@@ -552,23 +647,24 @@ export async function markReplyBounced(db: Db, rfc822Id: string): Promise<boolea
  * all (RK9-1434): a caller that gets an error can do the whole step again.
  */
 async function failReply(
-  tx: Db,
+  tx: ReportTx,
   publications: ActivityPublication[],
   row: MailRow,
   why: string,
   auditStatus: string,
-  error = why,
+  /** `condition` must still hold (RK9-1437), for example that no other poll has taken the answer. */
+  { error = why, condition }: { error?: string; condition?: SQL } = {},
 ): Promise<boolean> {
   const { [QUOTA_DAY_KEY]: quotaDay, ...headers } = row.headers as Record<string, unknown>;
   const [failed] = await tx
     .update(rk9EmailMessages)
     .set({ status: "failed", errorMessage: error, headers })
-    .where(and(eq(rk9EmailMessages.id, row.id), queuedReply()))
+    .where(and(eq(rk9EmailMessages.id, row.id), queuedReply(), condition))
     .returning({ id: rk9EmailMessages.id });
   if (!failed) return false;
   logger.warn({ companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply was not sent");
   await auditReply(tx, row, auditStatus);
-  await commentOnIssue(tx, publications, row, `⚠️ Vastaus ei mennyt perille: ${why}.`);
+  await reportNotDelivered(tx, publications, row, why);
   const windowStart = typeof quotaDay === "string" ? new Date(quotaDay) : null;
   if (windowStart && !Number.isNaN(windowStart.getTime())) {
     await releaseRateLimit(tx, { companyId: row.companyId, agentId: row.assignedAgentId, windowStart });
@@ -577,11 +673,13 @@ async function failReply(
 }
 
 /** For the queue: an answer that could not be stopped now waits for the next poll and does not block the others. */
-async function stopReply(db: Db, row: MailRow, why: string, auditStatus: string): Promise<void> {
+async function stopReply(db: Db, row: MailRow, why: string, auditStatus: string, condition?: SQL): Promise<void> {
   try {
-    await inReportTransaction(db, (tx, publications) => failReply(tx, publications, row, why, auditStatus));
+    await inReportTransaction(db, (tx, publications) =>
+      failReply(tx, publications, row, why, auditStatus, { condition }),
+    );
   } catch (err) {
-    logger.error({ err, companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply: could not stop the answer");
+    logger.error({ ...errorFields(err), companyId: row.companyId, messageId: row.id, auditStatus }, "outreach reply: could not stop the answer");
   }
 }
 

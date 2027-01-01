@@ -28,11 +28,12 @@ Gauges/counters exposed:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `outreach_sent_total` | counter | `company`, `sender` | Messages with `status='sent'`. |
+| `outreach_sent_total` | counter | `company`, `sender` | Messages with `status='sent'`. An `unknown` message does not count, here or in the auto-pause (RK9-1437): nobody knows that it left, and without it the bounce rate is a little too high, so a pause comes too early and not too late. |
 | `outreach_bounce_total` | counter | `type` (`bounce_hard`/`bounce_soft`) | Bounce events recorded. |
 | `outreach_reply_total` | counter | — | Reply events recorded. |
 | `outreach_unsubscribe_total` | counter | — | Unsubscribe events recorded. |
 | `outreach_queue_depth` | gauge | — | Outreach messages with `status='queued'`, plus queued answers to prospects (RK9-1396). |
+| `outreach_queue_oldest_age_seconds` | gauge | — | RK9-1437: how long the oldest queued mail of a sender that is not paused has waited. 0 when the queue is empty. The daemon stops all sending while the server does not take one report, and it has no other way to tell. The digest warns from 3 hours on ("Lähetysjono seisoo"). |
 | `outreach_sender_paused` | gauge | `sender` | 1 if that identity is currently auto/manually paused. |
 | `outreach_sender_pause_bounce` | gauge | `sender`, `org`, `reason`, `answered` (`yes`/`no`) | RK9-1368: the hard bounces behind an active `hard_bounce_rate` pause, for the alert text. Value = bounces with equal labels. No series when no bounce pause is active. |
 | `outreach_approved_without_sequence` | gauge | `company` | RK9-224: `approved` messages with `sequence_id IS NULL`, or (RK9-230) whose sequence was activated and then deactivated (`active = false AND activated_at IS NOT NULL`) — the scheduler (`outreach-sender.md`) can never promote these. RK9-370: a sequence that was never activated (`activated_at IS NULL`) does not count, because creating, drafting and approving before the first activation is the normal setup order. Outside setup it should read 0; a nonzero value means a direct `POST .../messages` call bypassed sequence resolution, a sequence was deleted, or a campaign was paused on purpose — a deliberate pause raises the gauge and the digest warning until the sequence is reactivated or the messages are rejected. |
@@ -63,6 +64,9 @@ outreach_dnsbl_list_ok == 0
 
 # Queue backing up (nothing is draining it — sender daemon down, or everything paused)
 outreach_queue_depth > 50
+
+# The queue stands still (RK9-1437). Use `for: 1h`: right after a resume the old queue time still shows.
+outreach_queue_oldest_age_seconds > 3 * 3600
 
 # An approved draft the scheduler can never send (RK9-224 — should never fire)
 outreach_approved_without_sequence > 0

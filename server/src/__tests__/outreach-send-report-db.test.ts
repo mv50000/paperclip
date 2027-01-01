@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  activityLog,
   companies,
   createDb,
   issueComments,
@@ -11,17 +12,21 @@ import {
   outreachEvents,
   outreachMessages,
   outreachProspects,
+  outreachSenderPauses,
   outreachSequences,
   outreachSuppressions,
 } from "@paperclipai/db";
-import { buildOutreachDigest } from "../services/outreach/metrics.js";
+import { computeApprovedContentHash } from "../services/outreach/approved-content.js";
+import { buildOutreachDigest, collectOutreachPrometheusMetrics } from "../services/outreach/metrics.js";
 import {
+  clearMessage,
   listSendQueue,
   markMessageFailed,
   markMessageSent,
   markMessageUnconfirmed,
   queueDueMessages,
 } from "../services/outreach/scheduler.js";
+import { waitForBlockedQuery } from "./helpers/blocked-query.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { okResolver } from "./helpers/recipient-domain-resolver.js";
 
@@ -44,7 +49,7 @@ describe("reports of the sender daemon", () => {
   }, 120_000);
 
   beforeEach(async () => {
-    for (const table of [issueComments, issues, outreachEvents, outreachMessages, outreachSequences, outreachProspects, outreachSuppressions]) {
+    for (const table of [activityLog, outreachSenderPauses, issueComments, issues, outreachEvents, outreachMessages, outreachSequences, outreachProspects, outreachSuppressions]) {
       await db.delete(table);
     }
     const [sequence] = await db
@@ -79,6 +84,13 @@ describe("reports of the sender daemon", () => {
         sequenceId,
         subject: "s",
         bodyText: "b",
+        approvedContentHash: computeApprovedContentHash({
+          subject: "s",
+          bodyText: "b",
+          bodyHtml: null,
+          inReplyTo: null,
+          recipientEmail: email,
+        }),
         status,
         queuedAt: status === "queued" ? new Date(Date.now() - 60 * MINUTE) : null,
       })
@@ -140,6 +152,124 @@ describe("reports of the sender daemon", () => {
     });
   });
 
+  // RK9-1437: the report does not name the address, and a suppression is permanent.
+  it("does not suppress the new address of a prospect who was edited before the report of a 5xx", async () => {
+    const { id, prospectId } = await seed("queued");
+    await poll();
+    await db.update(outreachProspects).set({ email: "uusi@putki.example" }).where(eq(outreachProspects.id, prospectId));
+    expect((await markMessageFailed(db, id, 550, "no such user", 1)).ok).toBe(true);
+    expect(await suppressed()).toEqual([]);
+    expect(await db.select().from(outreachEvents)).toEqual([]);
+    expect(await stored(id)).toMatchObject({ status: "failed", lastError: "no such user" });
+    await endLease(id);
+    expect(await poll()).toEqual([]);
+  });
+
+  it("suppresses the address of a message from before the approved content had a hash", async () => {
+    const { id } = await seed("queued");
+    await db.update(outreachMessages).set({ approvedContentHash: null }).where(eq(outreachMessages.id, id));
+    expect((await markMessageFailed(db, id, 550, "no such user", 1)).ok).toBe(true);
+    expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
+  });
+
+  // RK9-1437
+  describe("the clearance right before a mail leaves", () => {
+    const setProspect = (id: string, values: Partial<typeof outreachProspects.$inferInsert>) =>
+      db.update(outreachProspects).set(values).where(eq(outreachProspects.id, id));
+
+    it("lets a fetched message go", async () => {
+      const { id } = await seed("queued");
+      const [item] = await poll();
+      const before = await stored(id);
+      expect(await clearMessage(db, id, item.envelopeTo)).toEqual({ send: true });
+      expect(await clearMessage(db, id, item.envelopeTo.toUpperCase())).toEqual({ send: true });
+      expect(await stored(id)).toEqual(before);
+    });
+
+    it.each<[string, (prospectId: string) => Promise<unknown>]>([
+      ["refused", () => db.insert(outreachSuppressions).values({ email: EMAIL, reason: "unsubscribe" })],
+      ["bounced", () => db.insert(outreachSuppressions).values({ email: EMAIL, reason: "bounce_hard" })],
+      ["answered", (id) => setProspect(id, { status: "replied" })],
+    ])("stops it when the recipient has %s since the fetch", async (_name, change) => {
+      const { id, prospectId } = await seed("queued");
+      await poll();
+      await change(prospectId);
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: false, reason: "not_contactable" });
+      expect(await stored(id)).toMatchObject({ status: "rejected", rejectReason: "prospect_no_longer_contactable" });
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: false, reason: "not_queued" });
+    });
+
+    it("holds it while the sender is paused, and keeps it in the queue", async () => {
+      const { id } = await seed("queued");
+      await poll();
+      await db.insert(outreachSenderPauses).values({ senderIdentity: "rk9@outreach.example", reason: "manual" });
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: false, reason: "sender_paused" });
+      expect((await stored(id)).status).toBe("queued");
+      await db.update(outreachSenderPauses).set({ resumedAt: new Date() });
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: true });
+    });
+
+    it("holds a copy whose recipient has been edited, also when the old address refused", async () => {
+      const { id, prospectId } = await seed("queued");
+      await poll();
+      await db.insert(outreachSuppressions).values({ email: EMAIL, reason: "unsubscribe" });
+      await setProspect(prospectId, { email: "uusi@putki.example" });
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: false, reason: "recipient_changed" });
+      await setProspect(prospectId, { email: null });
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: false, reason: "recipient_changed" });
+      expect((await stored(id)).status).toBe("queued");
+    });
+
+    it("still decides when another poll is handing the message out at the time of the refusal", async () => {
+      const { id } = await seed("queued");
+      await db.insert(outreachSuppressions).values({ email: EMAIL, reason: "unsubscribe" });
+      let second: Promise<unknown> = Promise.resolve();
+      await db.transaction(async (first) => {
+        const nextRetryAt = new Date(Date.now() + MINUTE);
+        await first.update(outreachMessages).set({ nextRetryAt }).where(eq(outreachMessages.id, id));
+        second = poll();
+        await waitForBlockedQuery(db);
+      });
+      expect(await second).toEqual([]);
+      // The poll leaves a message that is no longer its own, and the clearance stops it.
+      expect((await stored(id)).status).toBe("queued");
+      expect(await clearMessage(db, id, EMAIL)).toEqual({ send: false, reason: "not_contactable" });
+    });
+
+    it("does not know a strange id", async () => {
+      expect(await clearMessage(db, randomUUID(), EMAIL)).toBeNull();
+    });
+  });
+
+  describe("how long the queue has waited", () => {
+    const age = async () => (await collectOutreachPrometheusMetrics(db)).queueOldestAgeSeconds;
+
+    it("is the age of the oldest message, and the digest warns after three hours", async () => {
+      expect(await age()).toBe(0);
+      const { id } = await seed("queued");
+      await seed("queued", "b@putki.example");
+      expect(await age()).toBeGreaterThanOrEqual(3600);
+      expect((await buildOutreachDigest(db)).text).not.toContain("Lähetysjono seisoo");
+      await db.update(outreachMessages).set({ queuedAt: new Date(Date.now() - 5 * 60 * MINUTE) }).where(eq(outreachMessages.id, id));
+      expect(await age()).toBeGreaterThanOrEqual(5 * 3600);
+      expect((await buildOutreachDigest(db)).text).toContain("Lähetysjono seisoo: vanhin viesti on odottanut 5 h");
+      // A paused sender waits on purpose.
+      await db.insert(outreachSenderPauses).values({ senderIdentity: "rk9@outreach.example", reason: "manual" });
+      expect(await age()).toBe(0);
+    });
+  });
+
+  it("rejects a changed message together with its activity row, and one failure does not stop the poll", async () => {
+    const { id } = await seed("queued");
+    await seed("queued", "b@putki.example");
+    await db.update(outreachMessages).set({ approvedContentHash: `sha256-v1:${"0".repeat(64)}` }).where(eq(outreachMessages.id, id));
+    await whileRefused("activity_log", async () => expect(await poll()).toHaveLength(1));
+    expect((await stored(id)).status).toBe("queued");
+    expect(await poll()).toEqual([]);
+    expect((await stored(id)).status).toBe("rejected");
+    expect(await db.select().from(activityLog)).toMatchObject([{ action: "outreach.message.send_blocked", entityId: id }]);
+  });
+
   it.each(["outreach_events", "outreach_suppressions"])(
     "keeps the message in the queue when the write to %s fails, and the next report suppresses the address",
     async (table) => {
@@ -191,6 +321,53 @@ describe("reports of the sender daemon", () => {
       return id;
     }
 
+    // RK9-1437, the second acceptance criterion. The prospect has answered, so the address is not on the list yet.
+    async function rejectedAfterAnswer() {
+      const { id, prospectId } = await seed("queued");
+      expect(await poll()).toHaveLength(1);
+      await endLease(id);
+      await db.update(outreachProspects).set({ status: "replied" });
+      expect(await poll()).toEqual([]);
+      expect((await stored(id)).status).toBe("rejected");
+      expect(await suppressed()).toEqual([]);
+      return { id, prospectId };
+    }
+
+    it("puts the address of a late 5xx on the suppression list, once", async () => {
+      const { id } = await rejectedAfterAnswer();
+      expect((await markMessageFailed(db, id, 550, "no such user", 1)).ok).toBe(true);
+      expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
+      expect(await stored(id)).toMatchObject({ status: "failed", lastError: "no such user" });
+      expect(await markMessageFailed(db, id, 550, "no such user", 1)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect(await db.select().from(outreachEvents)).toMatchObject([{ type: "bounce_hard", messageId: id }]);
+    });
+
+    it("does not weaken a refusal with a late 5xx", async () => {
+      const id = await rejectedAfterHandout();
+      expect((await markMessageFailed(db, id, 550, "no such user", 1)).ok).toBe(true);
+      expect(await suppressed()).toEqual([[EMAIL, "unsubscribe"]]);
+    });
+
+    it("does not count a late 4xx", async () => {
+      const { id } = await rejectedAfterAnswer();
+      expect(await markMessageFailed(db, id, 450, "busy", 1)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect((await stored(id)).status).toBe("rejected");
+    });
+
+    it("does not suppress the new address of a prospect whose address was edited", async () => {
+      const { id, prospectId } = await rejectedAfterAnswer();
+      await db.update(outreachProspects).set({ email: "uusi@putki.example" }).where(eq(outreachProspects.id, prospectId));
+      expect(await markMessageFailed(db, id, 550, "no such user", 1)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect(await suppressed()).toEqual([]);
+    });
+
+    it("does not suppress an address that nobody can check", async () => {
+      const { id } = await rejectedAfterAnswer();
+      await db.update(outreachMessages).set({ approvedContentHash: null }).where(eq(outreachMessages.id, id));
+      expect(await markMessageFailed(db, id, 550, "no such user", 1)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect(await suppressed()).toEqual([]);
+    });
+
     it("stores that the mail left, and keeps the reason of the rejection", async () => {
       const id = await rejectedAfterHandout();
       expect((await markMessageSent(db, id)).ok).toBe(true);
@@ -209,9 +386,12 @@ describe("reports of the sender daemon", () => {
       await db.insert(outreachSuppressions).values({ email: EMAIL, reason: "unsubscribe" });
       await poll();
       expect(await markMessageSent(db, id)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect(await markMessageFailed(db, id, 550, "no")).toEqual({ ok: false, reason: "invalid_transition" });
       await db.update(outreachMessages).set({ messageId: "<a@b>", rejectedBy: "board" }).where(eq(outreachMessages.id, id));
       expect(await markMessageSent(db, id)).toEqual({ ok: false, reason: "invalid_transition" });
+      expect(await markMessageFailed(db, id, 550, "no")).toEqual({ ok: false, reason: "invalid_transition" });
       expect((await stored(id)).status).toBe("rejected");
+      expect(await db.select().from(outreachEvents)).toEqual([]);
     });
   });
 
@@ -241,6 +421,25 @@ describe("reports of the sender daemon", () => {
       const third = await seed("queued", "c@putki.example");
       await markMessageUnconfirmed(db, third.id);
       expect(await db.select().from(issues)).toHaveLength(2);
+    });
+
+    // RK9-1437
+    it("is corrected on the shared issue when it had left after all", async () => {
+      const [first, second] = [await seed("queued"), await seed("queued", "b@putki.example")];
+      for (const { id } of [first, second]) await markMessageUnconfirmed(db, id);
+      const corrections = async () =>
+        (await db.select().from(issueComments)).map((c) => c.body).filter((body) => body.includes("lähti sittenkin"));
+      // One is in the description, the other in a comment.
+      for (const [index, { id }] of [first, second].entries()) {
+        expect((await markMessageSent(db, id)).ok).toBe(true);
+        expect(await corrections()).toHaveLength(index + 1);
+        expect((await corrections()).join("\n")).toContain(id);
+      }
+      const third = await seed("queued", "c@putki.example");
+      await markMessageUnconfirmed(db, third.id);
+      await db.update(issues).set({ status: "done" });
+      await markMessageSent(db, third.id);
+      expect(await corrections()).toHaveLength(2);
     });
 
     it("stays in the queue when the issue cannot be opened", async () => {
