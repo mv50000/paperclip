@@ -2,7 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachEvents } from "@paperclipai/db";
 import type { CreateOutreachEvent, OutreachEventType, OutreachProspectStatus } from "@paperclipai/shared";
-import { applyEventToProspect } from "./logic.js";
+import { applyEventToProspect, normalizeEmail } from "./logic.js";
 import { getMessage } from "./messages.js";
 import { getProspect, setProspectStatus } from "./prospects.js";
 import { addOutreachSuppression } from "./suppressions.js";
@@ -35,11 +35,16 @@ export type RecordEventResult =
 /**
  * Record an event and apply its side effects: prospect status transition and,
  * for opt-outs / hard bounces, a permanent GLOBAL suppression entry.
+ *
+ * `address` (RK9-1439): whom the event is about, when that is not certainly the
+ * prospect's present address. The prospect keeps its status when somebody has
+ * given it another address since.
  */
 export async function recordEvent(
   db: Db,
   companyId: string,
   input: CreateOutreachEvent,
+  { address }: { address?: string } = {},
 ): Promise<RecordEventResult> {
   const prospect = await getProspect(db, companyId, input.prospectId);
   if (!prospect) return { ok: false, reason: "prospect_not_found" };
@@ -49,6 +54,8 @@ export async function recordEvent(
   }
 
   const effect = applyEventToProspect(prospect.status as OutreachProspectStatus, input.type);
+  const email = address ?? prospect.email;
+  const isPresentAddress = !address || (!!prospect.email && normalizeEmail(address) === normalizeEmail(prospect.email));
 
   // Order matters (no transaction across these autocommit statements): the
   // legally important write — the global suppression row — goes first, so a
@@ -56,9 +63,9 @@ export async function recordEvent(
   // RK9-196: a prospect with no e-mail yet was never sent anything, so there
   // is nothing to add to the suppression list — the status transition below
   // still applies.
-  if (effect.suppress && prospect.email) {
+  if (effect.suppress && email) {
     await addOutreachSuppression(db, {
-      email: prospect.email,
+      email,
       reason: effect.suppress,
       sourceCompanyId: companyId,
       note: `${input.type} event`,
@@ -67,7 +74,7 @@ export async function recordEvent(
     });
   }
   let prospectStatus = prospect.status as OutreachProspectStatus;
-  if (effect.prospectStatus) {
+  if (effect.prospectStatus && isPresentAddress) {
     // Guarded on the status we read: a concurrent event wins or loses cleanly.
     const updated = await setProspectStatus(
       db,

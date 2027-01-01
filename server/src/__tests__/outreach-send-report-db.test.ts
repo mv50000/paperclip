@@ -165,6 +165,73 @@ describe("reports of the sender daemon", () => {
     expect(await poll()).toEqual([]);
   });
 
+  // RK9-1439
+  describe("a 5xx whose report names the recipient", () => {
+    const NEW = "uusi@putki.example";
+    const edit = (prospectId: string) => db.update(outreachProspects).set({ email: NEW }).where(eq(outreachProspects.id, prospectId));
+    const report = (id: string, envelopeTo?: string) => markMessageFailed(db, id, 550, "no such user", 1, envelopeTo);
+    const prospect = async (id: string) => (await db.select().from(outreachProspects).where(eq(outreachProspects.id, id)))[0];
+
+    it("counts although somebody has changed the text of the queued message", async () => {
+      const { id, prospectId } = await seed("queued");
+      await poll();
+      await db.update(outreachMessages).set({ bodyText: "changed" }).where(eq(outreachMessages.id, id));
+      expect((await report(id, " Info@putki.example")).ok).toBe(true);
+      expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
+      expect(await db.select().from(outreachEvents)).toMatchObject([{ type: "bounce_hard", messageId: id }]);
+      expect(await prospect(prospectId)).toMatchObject({ status: "bounced" });
+    });
+
+    it.each(["queued", "rejected"])("suppresses the old address of an edited prospect, and keeps the prospect (%s)", async (status) => {
+      const { id, prospectId } = await seed("queued");
+      await poll();
+      await edit(prospectId);
+      if (status === "rejected") {
+        await endLease(id);
+        expect(await poll()).toEqual([]);
+      }
+      expect(await stored(id)).toMatchObject({ status });
+      expect((await report(id, EMAIL)).ok).toBe(true);
+      expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
+      // The bounce counts for the auto-pause, but the new address may work.
+      expect(await db.select().from(outreachEvents)).toMatchObject([{ type: "bounce_hard", messageId: id, prospectId }]);
+      expect(await prospect(prospectId)).toMatchObject({ status: "in_sequence", email: NEW });
+      expect(await stored(id)).toMatchObject({ status: "failed" });
+    });
+
+    it("suppresses no address that the message was never for", async () => {
+      const { id } = await seed("queued");
+      await poll();
+      expect((await report(id, "stranger@putki.example")).ok).toBe(true);
+      expect(await suppressed()).toEqual([]);
+      expect(await db.select().from(outreachEvents)).toEqual([]);
+      expect(await stored(id)).toMatchObject({ status: "failed" });
+    });
+
+    it.each([["named", EMAIL], ["not named", undefined]])("does not take an address that is edited while the report is stored (%s)", async (_name, envelopeTo) => {
+      const { id, prospectId } = await seed("queued");
+      await poll();
+      await db.execute(sql`CREATE FUNCTION wait_for_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1439); RETURN NEW; END $$`);
+      // After the check of the address, and before the event.
+      await db.execute(sql`CREATE TRIGGER wait BEFORE UPDATE ON outreach_messages FOR EACH ROW EXECUTE FUNCTION wait_for_test()`);
+      try {
+        let reporting!: ReturnType<typeof report>;
+        await db.transaction(async (tx) => {
+          await tx.execute(sql`select pg_advisory_xact_lock(1439)`);
+          reporting = report(id, envelopeTo);
+          await waitForBlockedQuery(db);
+          await edit(prospectId);
+        });
+        expect((await reporting).ok).toBe(true);
+      } finally {
+        await db.execute(sql`DROP TRIGGER wait ON outreach_messages`);
+        await db.execute(sql`DROP FUNCTION wait_for_test()`);
+      }
+      expect(await suppressed()).toEqual([[EMAIL, "bounce_hard"]]);
+      expect(await prospect(prospectId)).toMatchObject({ status: "in_sequence", email: NEW });
+    });
+  });
+
   it("suppresses the address of a message from before the approved content had a hash", async () => {
     const { id } = await seed("queued");
     await db.update(outreachMessages).set({ approvedContentHash: null }).where(eq(outreachMessages.id, id));

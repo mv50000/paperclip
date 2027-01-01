@@ -115,7 +115,7 @@ export function outreachSenderRoutes(
       const report = req.body as ReportOutreachSendResult;
       const result =
         report.outcome === "failed"
-          ? await markMessageFailed(db, messageId, report.smtpCode, report.response, report.attempt)
+          ? await markMessageFailed(db, messageId, report.smtpCode, report.response, report.attempt, report.envelopeTo)
           : report.confirmed === false
             ? await markMessageUnconfirmed(db, messageId, report.sentAt)
             : await markMessageSent(db, messageId, report.sentAt);

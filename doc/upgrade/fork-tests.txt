@@ -140,3 +140,5 @@ server/src/__tests__/workspace-reaper-cooldown-config.test.ts
 server/src/__tests__/outreach-send-report-db.test.ts
 server/src/__tests__/outreach-reply-send.test.ts
 server/src/__tests__/outreach-window-report-script.test.ts
+# RK9-1439: lähettimen loki kertoo virheen paikan mutta ei osoitetta.
+server/src/__tests__/outreach-error-fields.test.ts

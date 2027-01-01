@@ -17,6 +17,8 @@ export interface SmtpResult {
    * nobody knows whether the server took it. Never send the same mail again.
    */
   unconfirmed?: true;
+  /** RK9-1439: the server refused this recipient for good, and not us, the sender or the content. */
+  recipientRefused?: true;
   /** What went wrong without a reply from the server. Our own text, so it holds no address of a person. */
   localError?: string;
 }
@@ -35,10 +37,19 @@ export interface SmtpSendOptions {
   timeoutMs?: number;
   /**
    * Runs right before the mail itself is written. From here on the server can
-   * have the mail. An error stops the dialog, and `sendMail` throws it.
+   * have the mail. An error stops the dialog, and `sendMail` throws it: the server
+   * drops a mail whose end it has not seen.
    */
-  beforeHandover?: () => void;
+  beforeHandover?: () => void | Promise<void>;
 }
+
+/**
+ * RK9-1439: the codes of RFC 3463 (and 5.1.10 of RFC 7505) for a bad address or a
+ * disabled mailbox. The step alone does not tell: Postfix waits until RCPT TO before
+ * it refuses the client, the sender or the relay (`smtpd_delay_reject`), and those
+ * answers name the recipient too ("554 5.7.1 <a@b.fi>: Relay access denied").
+ */
+const BAD_RECIPIENT = /^5\d\d[ -]5\.(?:1\.(?:1|2|3|6|10)|2\.1)(?=\s|$)/;
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 /**
@@ -150,7 +161,8 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     write(socket, `RCPT TO:<${opts.envelopeTo}>`);
     const rcptTo = await readResponse(socket, timeoutMs);
     if (rcptTo.code !== 250 && rcptTo.code !== 251) {
-      return finish(socket, { ok: false, code: rcptTo.code, response: rcptTo.text });
+      const refused = BAD_RECIPIENT.test(rcptTo.text);
+      return finish(socket, { ok: false, code: rcptTo.code, response: rcptTo.text, ...(refused ? { recipientRefused: true } : {}) });
     }
 
     write(socket, "DATA");
@@ -158,7 +170,12 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     if (dataStart.code !== 354) return finish(socket, { ok: false, code: dataStart.code, response: dataStart.text });
 
     phase = "before_handover";
-    opts.beforeHandover?.();
+    await opts.beforeHandover?.();
+    // RK9-1439: nothing read the socket in the meantime, and a mail written to a closed one would look unconfirmed.
+    if (socket.readyState !== "open") {
+      phase = "dialog";
+      throw new Error("smtp connection closed before the mail");
+    }
     phase = "handed_over";
     socket.write(`${dotStuff(opts.data)}\r\n.\r\n`);
     const { code, text } = await readResponse(socket, opts.timeoutMs ?? DEFAULT_FINAL_REPLY_TIMEOUT_MS);

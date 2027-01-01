@@ -278,6 +278,8 @@ export const reportOutreachSendResultSchema = z.discriminatedUnion("outcome", [
     attempt: z.number().int().min(1).max(1_000_000).optional(),
     smtpCode: z.number().int().min(400).max(599),
     response: z.string().trim().min(1).max(2000),
+    /** RK9-1439: the recipient whom a 5xx is about, as in `outreachSendClearanceSchema`. */
+    envelopeTo: z.string().trim().min(1).max(320).optional(),
   }),
 ]);
 export type ReportOutreachSendResult = z.infer<typeof reportOutreachSendResultSchema>;

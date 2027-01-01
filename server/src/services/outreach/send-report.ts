@@ -18,14 +18,28 @@ export type SendClearance =
   | { send: true }
   | { send: false; reason: "not_queued" | "sender_paused" | "recipient_changed" | "not_contactable" };
 
+/** The frames of a stack. It starts with the message, which can have many lines and look like a frame. */
+function stackFrames({ stack, message }: Partial<Error>): string[] | undefined {
+  if (typeof stack !== "string" || typeof message !== "string") return undefined;
+  const start = stack.indexOf(message);
+  // Somebody changed the message afterwards, so nobody knows where the old one ends.
+  if (start === -1) return undefined;
+  return stack
+    .slice(start + message.length)
+    .split("\n")
+    .filter((line) => /^ {4}at .*:\d+:\d+\)?$/.test(line))
+    .map((line) => line.trim());
+}
+
 /**
  * RK9-1437: what the log may keep of a failed query. Its message repeats the
- * values, and here they name the recipient.
+ * values, and here they name the recipient. RK9-1439: the frames tell where an
+ * error that is not from the database happened.
  */
 export function errorFields(err: unknown) {
-  const { name: errorName, cause } = (err ?? {}) as Error & { cause?: Record<string, unknown> };
-  const { code, table_name: table, constraint_name: constraint } = cause ?? {};
-  return { errorName, code, table, constraint };
+  const error = (err ?? {}) as Partial<Error> & { cause?: Record<string, unknown> };
+  const { code, table_name: table, constraint_name: constraint } = error.cause ?? {};
+  return { errorName: error.name, code, table, constraint, frames: stackFrames(error) };
 }
 
 /** A transaction that the services written for a `Db` take too. */
