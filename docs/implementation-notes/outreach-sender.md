@@ -315,8 +315,13 @@ script only reads the environment.
 - **A known message is not sent.** The daemon remembers every mail that Postfix
   accepted and every outcome that the server does not know yet. When such a
   message is in the queue again, the daemon repeats the report instead.
-- **An undelivered report ends the batch.** The daemon sends nothing more on an
-  old answer of the server. The next poll decides what is still due.
+- **An undelivered report stops the sending.** The daemon sends nothing and
+  does not fetch the queue while a report is open after a network error or a 5xx.
+  Otherwise each new mail would be one more that a restart sends again. A refused
+  report (another 4xx) stops the sending only when 3 are open, so that one bad
+  message does not block the queue. The log says `sending is on hold`. The
+  daemon tries the open reports before each poll and continues by itself.
+- **An item is not sent after its lease.** The server can hand it out again then.
 - **The final SMTP reply has 60 seconds**, not 15. Postfix may have accepted the
   mail while it still signs it, and a timeout is reported as a retry.
 
@@ -325,6 +330,8 @@ Known limits:
 - The memory ends with the process. On SIGTERM the daemon interrupts its pause,
   logs `stopping with undelivered reports` with the ids and tries those reports
   once more. After a crash or a SIGKILL each open report can cause one repeat.
+- A single message whose report always gets a 5xx blocks the whole queue. This is
+  on purpose: the queue waits for a person, and nobody gets the same mail twice.
 - If the connection breaks after the whole message was sent and before the final
   reply, nobody knows whether Postfix has the mail. The daemon reports a retry,
   so the mail can go out twice.

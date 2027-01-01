@@ -18,11 +18,13 @@ import { reportOutreachSendResultSchema } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { outreachSenderRoutes } from "../routes/outreach-sender.js";
 import {
+  MAX_REFUSED_REPORTS,
   MAX_REPORT_RESPONSE_CHARS,
   UNEXPECTED_SMTP_CODE,
   runOutreachSender,
   toSendReport,
 } from "../services/outreach/sender-daemon.js";
+import { handoutLeaseMs } from "../services/outreach/scheduler-logic.js";
 import type { SmtpResult } from "../services/outreach/smtp-client.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -63,7 +65,7 @@ describe("toSendReport", () => {
 
 describe("runOutreachSender", () => {
   /**
-   * `polls`: the ids in each answer of the queue; the daemon stops after the last one.
+   * `polls`: the ids in each answer of the queue; the daemon stops after the last one, or after 12 poll intervals.
    * `reports`: the status of each report answer, "down" for a network error; 200 after the last one.
    */
   async function run(polls: string[][], reports: Array<number | "down">, smtp: SmtpResult[] = []) {
@@ -93,9 +95,12 @@ describe("runOutreachSender", () => {
       signal: stop.signal,
       fetch: fetchStub as unknown as typeof fetch,
       sendMail,
-      sleep: async (ms) => void sleeps.push(ms),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        if (sleeps.filter((s) => s === 7).length === 12) stop.abort();
+      },
     });
-    return { posted, sleeps, sends: sendMail.mock.calls.length };
+    return { posted, sleeps, sends: sendMail.mock.calls.length, pollsLeft: polls.length };
   }
   const sent = (id: string) => ({ id, body: { outcome: "sent" } });
 
@@ -141,11 +146,54 @@ describe("runOutreachSender", () => {
     expect(posted).toEqual([sent("m1")]);
   });
 
-  it("sends nothing more from the batch when a report does not get through, and continues after the next poll", async () => {
-    const { posted, sends, sleeps } = await run([["m1", "m2"], ["m1", "m3"], []], [400, 400, 400, 200]);
+  const newMails = () => Array.from({ length: 12 }, (_, i) => [`m${i}a`, `m${i}b`]);
+
+  it.each<[string, number | "down", number, number]>([
+    ["503", 503, 1, 1],
+    ["a network error", "down", 1, 1],
+    ["400", 400, MAX_REFUSED_REPORTS, 2],
+  ])("stops sending new mails when every report gets %s", async (_name, answer, expectedSends, expectedPolls) => {
+    const { sends, pollsLeft } = await run(newMails(), Array(200).fill(answer));
+    expect(sends).toBe(expectedSends);
+    expect(pollsLeft).toBe(12 - expectedPolls);
+  });
+
+  it("continues by itself when the server takes reports again", async () => {
+    const { sends, posted } = await run([["m1"], ["m2"], []], Array(6).fill(503));
     expect(sends).toBe(2);
-    expect(posted).toEqual([sent("m1"), sent("m1"), sent("m1"), sent("m3"), sent("m1")]);
-    expect(sleeps).toEqual([7, 7]);
+    expect(posted.at(-1)).toEqual(sent("m2"));
+  });
+
+  it("does not send the rest of a batch after its lease has ended", async () => {
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const { sends } = await run([["m1", "m2", "m3"], []], [], [
+        // The first send lasts until the lease of the batch (5 items) is over.
+        new Proxy(OK, { get: (target, key) => ((now = handoutLeaseMs(5)), Reflect.get(target, key)) }),
+      ]);
+      expect(sends).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("sends nothing more from the batch while the server takes no reports", async () => {
+    const { posted, sends } = await run([["m1", "m2"], ["m3"], []], [503, 503, 503, 503]);
+    expect(sends).toBe(2);
+    expect(posted).toEqual([...Array(5).fill(sent("m1")), sent("m3")]);
+  });
+
+  it("does the same when the report of an earlier mail in the batch fails", async () => {
+    const { posted, sends } = await run([["m1"], ["m1", "m2"], ["m3"], []], [200, 503]);
+    expect(sends).toBe(2);
+    expect(posted).toEqual([sent("m1"), sent("m1"), sent("m1"), sent("m3")]);
+  });
+
+  it("continues with the batch after one refused report", async () => {
+    const { posted, sends } = await run([["m1", "m2"], []], [400]);
+    expect(sends).toBe(2);
+    expect(posted).toEqual([sent("m1"), sent("m2"), sent("m1")]);
   });
 
   it("waits for the poll interval when it sent nothing, so a repeated handout is no busy loop", async () => {
@@ -154,7 +202,7 @@ describe("runOutreachSender", () => {
   });
 
   it("names the undelivered reports when it stops", async () => {
-    await run([["m1"], []], Array(10).fill(500));
+    await run([["m1"], []], Array(100).fill(500));
     const log = vi.mocked(console.error).mock.calls.flat().join("\n");
     expect(log).toContain("stopping with undelivered reports, trying once more: m1 (sent)");
     expect(log).toContain("stopped with undelivered reports, a restart can send these again: m1 (sent)");
@@ -252,7 +300,7 @@ describe("the daemon against the real routes", () => {
         if (ms !== 7) return;
         await db.update(outreachMessages).set({ nextRetryAt: null });
         idle += 1;
-        if (idle === 3) stop.abort();
+        if (idle === 5) stop.abort();
       },
     });
     return sendMail.mock.calls.length;

@@ -6,7 +6,7 @@
 // this process, whatever happens to its report.
 
 import { setTimeout as delay } from "node:timers/promises";
-import { jitterMs } from "./scheduler-logic.js";
+import { handoutLeaseMs, jitterMs } from "./scheduler-logic.js";
 import { sendMail as smtpSendMail, type SmtpResult } from "./smtp-client.js";
 
 interface SendQueueItem {
@@ -26,6 +26,8 @@ export const UNEXPECTED_SMTP_CODE = 451;
 /** Pauses before the 2nd, 3rd and 4th try of one report. After them, every poll tries again. */
 const REPORT_RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 const REPORT_TIMEOUT_MS = 30_000;
+/** So many reports may stay refused before the daemon stops sending: one bad message must not block the queue. */
+export const MAX_REFUSED_REPORTS = 3;
 
 /** What the report route accepts, for any outcome of the SMTP dialog. */
 export function toSendReport(result: SmtpResult): SendReport {
@@ -75,7 +77,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   /** Mails that the SMTP server accepted. Kept for the life of the process: some tens of ids a day. */
   const accepted = new Set<string>();
   /** Outcomes that the server does not know yet. */
-  const unreported = new Map<string, SendReport>();
+  const unreported = new Map<string, { report: SendReport; refused: boolean }>();
 
   async function fetchQueue(): Promise<SendQueueItem[]> {
     const res = await doFetch(`${apiUrl}/api/outreach/send-queue?limit=${opts.batchSize}`, {
@@ -112,26 +114,39 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   }
 
   async function deliverReport(id: string, report: SendReport, retryDelaysMs: number[] = []): Promise<void> {
-    unreported.set(id, report);
     for (let attempt = 0; ; attempt += 1) {
+      unreported.set(id, { report, refused: false });
       const result = await postReport(id, report);
       if (result === "settled") {
         unreported.delete(id);
         return;
       }
-      if (result === "refused" || attempt >= retryDelaysMs.length || signal.aborted) return;
+      if (result === "refused") {
+        unreported.set(id, { report, refused: true });
+        return;
+      }
+      if (attempt >= retryDelaysMs.length || signal.aborted) return;
       await sleep(retryDelaysMs[attempt]);
     }
   }
 
   async function deliverOpenReports(): Promise<void> {
-    for (const [id, report] of [...unreported]) await deliverReport(id, report);
+    for (const [id, { report }] of [...unreported]) await deliverReport(id, report);
+  }
+
+  /**
+   * Each mail sent while its report cannot be delivered is one more that a restart sends again.
+   * So a server that takes no reports gets no new mail sent either.
+   */
+  function maySend(): boolean {
+    const open = [...unreported.values()];
+    return open.every((entry) => entry.refused) && open.length < MAX_REFUSED_REPORTS;
   }
 
   /** False: the mail was not sent, because this process has already sent it or still owes its report. */
   async function handle(item: SendQueueItem): Promise<boolean> {
     const known: SendReport | undefined =
-      unreported.get(item.id) ?? (accepted.has(item.id) ? { outcome: "sent" } : undefined);
+      unreported.get(item.id)?.report ?? (accepted.has(item.id) ? { outcome: "sent" } : undefined);
     if (known) {
       console.warn(`outreach-sender: ${item.id} is in the queue again, reporting "${known.outcome}" instead of sending`);
       await deliverReport(item.id, known);
@@ -156,6 +171,13 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
 
   while (!signal.aborted) {
     await deliverOpenReports();
+    if (!maySend()) {
+      console.error(`outreach-sender: sending is on hold until the server takes the ${unreported.size} open report(s)`);
+      await sleep(opts.pollMs);
+      continue;
+    }
+    // The server reserves the batch for this long (`listSendQueue`, at most 50 items).
+    const leaseEndsAt = Date.now() + handoutLeaseMs(Math.min(50, Math.max(1, opts.batchSize)));
     let items: SendQueueItem[] = [];
     try {
       items = await fetchQueue();
@@ -164,10 +186,11 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
     }
     let waitForPoll = true;
     for (const [index, item] of items.entries()) {
-      if (signal.aborted) break;
+      // After the lease the server can hand the item out again, so this copy is no longer ours to send.
+      if (signal.aborted || Date.now() >= leaseEndsAt) break;
       const sent = await handle(item);
-      if (sent && unreported.has(item.id)) {
-        // The server takes no reports now. Send nothing more on its old answer; the lease covers the rest.
+      if (!maySend()) {
+        // The lease covers the rest of the batch.
         waitForPoll = true;
         break;
       }
@@ -181,7 +204,7 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   if (unreported.size > 0) {
     // The next process does not know these, and the server still has them in the queue. Name them
     // before the last try, because systemd can kill the process while it waits for an answer.
-    const list = () => [...unreported].map(([id, report]) => `${id} (${report.outcome})`).join(", ");
+    const list = () => [...unreported].map(([id, { report }]) => `${id} (${report.outcome})`).join(", ");
     console.error(`outreach-sender: stopping with undelivered reports, trying once more: ${list()}`);
     await deliverOpenReports();
     if (unreported.size === 0) console.log("outreach-sender: all reports delivered");
