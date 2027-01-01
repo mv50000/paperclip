@@ -29,6 +29,13 @@ export interface SmtpSendOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+/**
+ * RK9-1411: the wait for the reply to the whole message. The server may already
+ * have accepted the mail while it still scans or signs it, and a timeout here is
+ * reported as a retry, so the same mail would go out twice. RFC 5321 asks for a
+ * long wait in this step (10 minutes).
+ */
+const DEFAULT_FINAL_REPLY_TIMEOUT_MS = 60_000;
 
 interface SmtpResponse {
   code: number;
@@ -137,7 +144,7 @@ export async function sendMail(opts: SmtpSendOptions): Promise<SmtpResult> {
     if (dataStart.code !== 354) return finish(socket, { ok: false, code: dataStart.code, response: dataStart.text });
 
     socket.write(`${dotStuff(opts.data)}\r\n.\r\n`);
-    const dataEnd = await readResponse(socket, timeoutMs);
+    const dataEnd = await readResponse(socket, opts.timeoutMs ?? DEFAULT_FINAL_REPLY_TIMEOUT_MS);
     return finish(socket, { ok: dataEnd.code >= 200 && dataEnd.code < 300, code: dataEnd.code, response: dataEnd.text });
   } catch (err) {
     socket.destroy();
