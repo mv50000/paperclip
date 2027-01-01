@@ -48,8 +48,13 @@ async function main(): Promise<void> {
 
     console.log(
       JSON.stringify({
-        nativeRunnerRequired:
-          experimental.enableNativeRunner === true || experimental.enableOpenAiDot === true || persistedNativeRun,
+        // --- RK9 Custom (RK9-705) ---
+        // Upstream v2026.1106.0 also requires the binary on every platform that supports the Runner. Production
+        // starts with `pnpm dev:once` and has no cargo, so that rule makes the service exit on each start.
+        // The fork builds the binary only when a flag or a stored native run needs it.
+        nativeRunnerRequired: experimental.enableNativeRunner === true
+          || experimental.enableOpenAiDot === true
+          || persistedNativeRun,
         rolloutEnabled: experimental.enableNativeRunner === true,
         dotRolloutEnabled: experimental.enableOpenAiDot === true,
         persistedNativeRun,

@@ -72,7 +72,7 @@ describe("claude tool containment args", () => {
         sessionDisplayId: null,
         taskKey: null,
       },
-      config: { command: "claude", ...config },
+      config: { model: "claude-opus-5", command: "claude", ...config },
       context: {
         paperclipWorkspace: {
           cwd: workspaceDir,

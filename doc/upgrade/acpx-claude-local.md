@@ -86,6 +86,11 @@ Todentamatta: CLI:n oma oletusmalli ennen v2026.916.0:aa.
 `legacy` / `direct_adapter` jokaiselle adapterille paitsi `paperclip_runner`.
 `claude_local` ei siis kulje native runnerin kautta.
 
+v2026.1106.0 (RK9-705): upstream teki Runnerista uusien Claude-agenttien oletuksen ja vapautti
+`claude`n `enableNativeRunner`-portista. Fork palautti portin (`runtime-mode.ts`,
+`agent-runner-selection.ts`), joten arvolla `false` uusi agentti saa yhä adapterin `claude_local`.
+CLI-moottorin pinnaus ei muuttunut. Oletusmalli on nyt `claude-opus-5-5`.
+
 ## Mitä forkin pitää säilyttää merge-portaissa
 
 Kaikki kohdat on merkitty koodiin kommentilla `// --- RK9 Custom (RK9-228) ...`.

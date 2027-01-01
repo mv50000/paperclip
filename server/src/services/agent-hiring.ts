@@ -12,10 +12,19 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
+import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 // --- RK9 Custom: human-proxy agents never run or spend budget ---
 import { HUMAN_PROXY_ADAPTER_TYPE } from "./human-proxy.js";
 
-export async function prepareAgentHire(db: Db, companyId: string, data: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
+export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
+  const { runner, ...data } = input;
+  const selection = options?.runnerResolved
+    ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
+    : await resolveNewAgentRunnerForCompany(db, companyId, {
+        ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
+      });
+  data.adapterType = selection.adapterType;
+  data.adapterConfig = selection.adapterConfig;
   const { ensureManager, assertBuiltInAgentMetadataMutationAllowed } = agentRecordQueries(db);
   if (data.appearance?.customAvatarAssetId) throw unprocessable("Create the agent before uploading its avatar");
   assertBuiltInAgentMetadataMutationAllowed(null, data.metadata, options);
@@ -27,7 +36,7 @@ export async function prepareAgentHire(db: Db, companyId: string, data: CreateAg
     .select({ id: agents.id, name: agents.name, status: agents.status })
     .from(agents)
     .where(eq(agents.companyId, companyId));
-  const uniqueName = deduplicateAgentName(data.name, existingAgents);
+  const uniqueName = deduplicateAgentName(data.name, existingAgents.filter(agent => agent.id !== options?.setupAgentId));
 
   const role = data.role ?? "general";
   // RK9 Custom (RK9-317): role feeds the fork hire pin in lib/agent-permissions.ts.
@@ -60,7 +69,7 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
   // Low-trust and bundled agents keep their explicit, narrower grants.
   // RK9 Custom (RK9-700): the fork list is empty (lib/agent-permissions.ts), and an empty insert throws.
   if (NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.length > 0 &&
-      created.status !== "pending_approval" && !permissionsImplyLowTrust(created.permissions) &&
+      !options?.setupOnly && created.status !== "pending_approval" && !permissionsImplyLowTrust(created.permissions) &&
       !readBuiltInAgentMarker(created.metadata)) {
     await tx.insert(principalPermissionGrants).values(
       NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
@@ -82,7 +91,7 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
     }))).onConflictDoNothing();
   }
   await agentCredentialService(txDb).syncAgentSecretBindings(created, txDb);
-  if (options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
+  if (!options?.setupOnly && options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
     await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id);
   }
 }

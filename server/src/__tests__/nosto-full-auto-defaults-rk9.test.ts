@@ -64,7 +64,7 @@ describe("full-auto defaults keep the fork pins (RK9-693, RK9-707)", () => {
         adapterConfig: {},
       },
       runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
-      config: { command: "claude", ...config },
+      config: { model: "claude-opus-5", command: "claude", ...config },
       context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
       onLog: async () => {},
     });

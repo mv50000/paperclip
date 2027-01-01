@@ -19,7 +19,7 @@ import {
   costEvents,
   createDb,
 } from "@paperclipai/db";
-import { budgetService } from "../services/budgets.ts";
+import { budgetService, deliverBudgetEnforcement } from "../services/budgets.ts";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -144,6 +144,8 @@ describeEmbeddedPostgres("budget hard stop at the exact 100 % boundary (fork, RK
     expect(incident).toMatchObject({ amountLimit: 100, amountObserved: 100, status: "open" });
     const [approval] = await db.select().from(approvals);
     expect(approval).toMatchObject({ type: "budget_override_required", status: "pending" });
+    // Since v2026.1106.0 the request path only commits the stop; the delivery worker cancels the work.
+    await deliverBudgetEnforcement(db, { cancelWorkForScope }, companyId);
     expect(cancelWorkForScope).toHaveBeenCalledWith(
       expect.objectContaining({ companyId, scopeType: "agent", scopeId: agentId }),
     );

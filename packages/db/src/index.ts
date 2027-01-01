@@ -7,6 +7,8 @@ export { and, asc, desc, eq, gt, gte, inArray, lt, lte, ne, not, or, sql } from 
 export {
   createDb,
   withDedicatedDbConnection,
+  livenessDb,
+  closeLivenessDb,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,

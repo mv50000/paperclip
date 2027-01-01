@@ -99,7 +99,7 @@ describe("claude additionalMcpConfigPaths (RK9-454)", () => {
         sessionDisplayId: null,
         taskKey: null,
       },
-      config: { command: "claude", engine: "cli", ...input.config },
+      config: { model: "claude-opus-5", command: "claude", engine: "cli", ...input.config },
       context: {
         paperclipWorkspace: {
           cwd: workspaceDir,

@@ -1,7 +1,7 @@
 import { type BudgetServiceHooks } from "./budgets.js";
 
 import { and, desc, eq, inArray, ne } from "drizzle-orm";
-import { notRk9HeldPausedAgentCondition } from "./rk9-agent-pause.js";
+import { rk9ListedAgentCondition } from "./rk9-agent-pause.js";
 import type { Db } from "@paperclipai/db";
 import { agents, agentConfigRevisions, agentApiKeys, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, normalizeAgentApiKeyScope, normalizeAgentUrlKey, type AgentApiKeyScope } from "@paperclipai/shared";
@@ -41,8 +41,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       }
       // RK9 Custom (52b995085): paused agents are hidden unless the caller asks for them.
       // RK9-701: only held pauses; an agent the 1023 lifecycle is still preparing stays visible.
+      // RK9-705: an agent with an unfinished setup stays visible too.
       if (!options?.includePaused) {
-        conditions.push(notRk9HeldPausedAgentCondition());
+        conditions.push(rk9ListedAgentCondition());
       }
       const [rows, allCompanyRows] = await Promise.all([
         db.select().from(agents).where(and(...conditions)),
@@ -126,6 +127,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     ) => {
       const existing = await getById(id);
       if (!existing) throw notFound("Agent not found");
+      if (existing.lifecycleHolds?.includes("setup")) {
+        throw conflict("Finish agent setup before creating keys");
+      }
       if (existing.status === "pending_approval") {
         throw conflict("Cannot create keys for pending approval agents");
       }
