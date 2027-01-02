@@ -57,6 +57,7 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
+import { DEADLOCK_DETECTED_CODE, postgresErrorCode } from "../transient-lock-contention.js";
 import { budgetCancellationScopePredicate, pendingBudgetRunCancellationPredicate } from "./budget-cancellation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
 import { captureException } from "../../sentry.js";
@@ -1091,8 +1092,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let cancellationClaimed = false;
     let caseHandoffRetryClaimed = false;
     if (handoffIssueId && supersedesCaseHandoff && options.resultJson?.caseHandoffYieldStop !== true) {
-      const publications: ActivityPublication[] = [];
-      const supersessionApplied = await db.transaction(async tx => {
+      let publications: ActivityPublication[] = [];
+      const applySupersession = () => db.transaction(async tx => {
         const [issue] = await tx.select({ id: issues.id, executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
           assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId }).from(issues)
           .where(and(eq(issues.companyId, run!.companyId), eq(issues.id, handoffIssueId))).for("update");
@@ -1147,7 +1148,28 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: run!.companyId, issueId: handoffIssueId,
           sourceRunId: runId, includeUnboundTerminalIntent: Boolean(fenced && ownsTask), reason, publications });
         return true;
-      }).catch(rethrowNativeCancellationLockConflict);
+      });
+      let supersessionApplied = false;
+      for (let attempt = 1; ; attempt++) {
+        const previousRun = run;
+        try {
+          supersessionApplied = await applySupersession();
+          break;
+        } catch (error) {
+          if (postgresErrorCode(error) !== DEADLOCK_DETECTED_CODE || attempt >= 3) rethrowNativeCancellationLockConflict(error);
+          // Foreign-key checks make some run writers lock the run before the
+          // task, such as the process identity write at adapter start. That
+          // closed a lock cycle, and PostgreSQL rolled this whole transaction
+          // back. Discard what the attempt kept in memory,
+          // then read current authority again under fresh locks. Provider Stop
+          // and publication happen only after this boundary.
+          run = previousRun;
+          cancellationClaimed = false;
+          caseHandoffRetryClaimed = false;
+          publications = [];
+          await new Promise(resolve => setTimeout(resolve, 25 * attempt));
+        }
+      }
       publications.forEach(publishActivity);
       if (!supersessionApplied) return null;
     }
