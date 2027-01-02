@@ -94,5 +94,5 @@ export function setupRunControlDatabase(name: string, ready: (db: Db) => void) {
     runningProcesses.set(run.id, { child: { pid: 424242 } as never, graceSec: 4, processGroupId: 424242 });
     return run;
   }
-  return { fixture, liveRun };
+  return { fixture, liveRun, connectionString: () => database.connectionString };
 }

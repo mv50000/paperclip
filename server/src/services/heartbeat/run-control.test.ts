@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, environmentLeases, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, createDb, environmentLeases, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -14,6 +14,7 @@ import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
 import { HttpError } from "../../errors.js";
 import { captureException } from "../../sentry.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
+import { persistHeartbeatRunProcessMetadata } from "./run-lifecycle.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { preserveCancelledNativeWorkspaces } from "../native-runtime/native-failed-workspace-recovery.js";
@@ -22,6 +23,7 @@ import { caseHandoffService } from "../case-handoffs.js";
 import { withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { issueService } from "../issues.js";
+import { workspaceOperationService } from "../workspace-operations.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
@@ -128,7 +130,8 @@ describe("heartbeat run-control module boundary", () => {
 
 describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control database wiring", () => {
   let db: Db;
-  const { fixture, liveRun } = setupRunControlDatabase("paperclip-heartbeat-run-control-module", value => { db = value; });
+  const deadlockCount = sql`select deadlocks::int as deadlocks from pg_stat_database where datname = current_database()`;
+  const { fixture, liveRun, connectionString } = setupRunControlDatabase("paperclip-heartbeat-run-control-module", value => { db = value; });
 
   it.each(["queued", "running", "cancelled", "succeeded"] as const)("does not supersede a retry that becomes %s between lookup and the cancellation fence", async status => {
     const { company, agent } = await fixture();
@@ -171,6 +174,108 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await createHeartbeatRunControl(db, deps).cancelRunInternal(
       run.id, undefined, { expectedStatus: "scheduled_retry" },
     )).toMatchObject({ status: "cancelled" });
+  });
+
+  // RK9-1445: Stop locks the task first and the run second. Both writers below
+  // run during setup of an ordinary heartbeat and lock in the other order
+  // without naming the task: PostgreSQL checks the foreign keys of the
+  // operation row run first, and it checks a run row's own foreign keys again
+  // when one transaction updates that row twice.
+  it.each([
+    { writer: "process identity", waits: 'with "allocated_run_event"%',
+      write: (writerDb: Db, ids: { companyId: string; runId: string; issueId: string }) =>
+        persistHeartbeatRunProcessMetadata(writerDb, ids.runId, { pid: 424242, processGroupId: 424242, startedAt: new Date().toISOString() }) },
+    { writer: "workspace operation", waits: 'insert into "workspace_operations"%',
+      write: (writerDb: Db, ids: { companyId: string; runId: string; issueId: string }) =>
+        workspaceOperationService(writerDb).createRecorder({ companyId: ids.companyId, heartbeatRunId: ids.runId, issueId: ids.issueId })
+          .recordOperation({ phase: "worktree_prepare", run: async () => ({ status: "succeeded" }) }) },
+  ])("finishes operator Stop after the $writer write closes a lock cycle", async ({ waits, write }) => {
+    const { company, agent } = await fixture();
+    const run = await liveRun(company.id, agent.id);
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Stop during setup", status: "in_progress",
+      assigneeAgentId: agent.id, executionRunId: run.id, checkoutRunId: run.id }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, run.id));
+    const [{ deadlocks: before }] = await db.execute<{ deadlocks: number }>(deadlockCount);
+    // The writer's sessions detect deadlocks late, so Stop is always the
+    // victim, as in CI.
+    const writerUrl = new URL(connectionString());
+    writerUrl.searchParams.set("deadlock_timeout", "20s");
+    const writerDb = createDb(writerUrl.toString());
+    const waitingOnTaskRow = async (query: string) => vi.waitFor(async () => {
+      const rows = await db.execute(sql`select pid from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock' and query like ${query}`);
+      expect(rows.length).toBe(1);
+    }, { timeout: 5000 });
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const gate = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issue.id)).for("update");
+      enter(); await released;
+    });
+    await entered;
+    const deps = callbacks(db);
+    let stopping: Promise<{ value?: unknown; error?: unknown }> | undefined;
+    let writing: Promise<{ value?: unknown; error?: unknown }> | undefined;
+    try {
+      // Queue Stop for the task row, then the writer behind it. The writer
+      // already holds its lock on the run row when it starts to wait.
+      stopping = createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
+      }).then(value => ({ value }), error => ({ error }));
+      await waitingOnTaskRow('select%from "issues"%for update%');
+      writing = write(writerDb, { companyId: company.id, runId: run.id, issueId: issue.id })
+        .then(value => ({ value }), error => ({ error }));
+      await waitingOnTaskRow(waits);
+    } finally {
+      release();
+      await gate;
+      await Promise.all([stopping, writing]);
+      await writerDb.$client.end();
+    }
+    expect((await stopping)!.error).toBeUndefined();
+    expect((await stopping)!.value).toMatchObject({ id: run.id, status: "cancelled" });
+    expect((await writing)!.error).toBeUndefined();
+    // Without this the test could pass because no cycle formed.
+    await vi.waitFor(async () => {
+      const [{ deadlocks: after }] = await db.execute<{ deadlocks: number }>(deadlockCount);
+      expect(after).toBeGreaterThan(before);
+    }, { timeout: 5000 });
+    expect(await deps.getRun(run.id)).toMatchObject({ status: "cancelled", resultJson: { cancelledByUserId: "operator" } });
+  }, 30_000);
+
+  it.each([["40P01", 3], ["XX000", 1]] as const)("bounds Stop transaction attempts for PostgreSQL %s and leaves the run untouched", async (code, attempts) => {
+    const { company, agent } = await fixture();
+    const run = await liveRun(company.id, agent.id);
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Stop failure", status: "in_progress",
+      assigneeAgentId: agent.id, executionRunId: run.id }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, run.id));
+    await db.execute(sql`create sequence run_control_cancel_attempts`);
+    await db.execute(sql.raw(`create function run_control_cancel_fault() returns trigger language plpgsql as $$
+      begin
+        if new.result_json->'executionCancellation'->>'state' = 'requested' then
+          perform nextval('run_control_cancel_attempts');
+          raise exception using errcode = '${code}', message = 'Synthetic Stop transaction failure';
+        end if;
+        return new;
+      end $$`));
+    await db.execute(sql`create trigger run_control_cancel_fault before update on heartbeat_runs
+      for each row execute function run_control_cancel_fault()`);
+    const deps = callbacks(db);
+    try {
+      await expect(createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
+      })).rejects.toMatchObject({ cause: { code } });
+      const [counter] = await db.execute<{ count: number }>(sql`select last_value::int as count from run_control_cancel_attempts`);
+      expect(counter.count).toBe(attempts);
+      expect(await deps.getRun(run.id)).toMatchObject({ status: "running", resultJson: null });
+      expect(terminateLocalService).not.toHaveBeenCalled();
+      expect(deps.appendRunEvent).not.toHaveBeenCalled();
+    } finally {
+      await db.execute(sql`drop trigger run_control_cancel_fault on heartbeat_runs`);
+      await db.execute(sql`drop function run_control_cancel_fault()`);
+      await db.execute(sql`drop sequence run_control_cancel_attempts`);
+    }
   });
 
   it.each(["queued", "running"] as const)("preserves case intent when a guarded Stop loses to %s promotion", async status => {
