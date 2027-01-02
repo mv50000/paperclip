@@ -155,7 +155,7 @@ needs to `outreach_opt_out_keys` (migration `9020`), in the same transaction.
 | `id`, `company_id` | The log line, and the review issue for a human |
 | `unsubscribe_token` | Finds the row from the link |
 | `message_id` | Finds the row from a mail to `unsub@` in the thread |
-| `addresses` | What goes on the suppression list. The same addresses as for a live prospect: where the mails went, the present one, and those that we answered. Each row has all of them |
+| `addresses` | What goes on the suppression list. Where the mails went, the present one, and those that we answered. Each row has all of them |
 | `recipient_proven`, `sent_at` | When nothing proved where the mail went, a human looks for it in the mail log |
 | `expires_at` | The end of the retention time |
 
@@ -163,14 +163,19 @@ No name, company name, subject or text is kept. Nothing at all is kept when no m
 or when every address has refused already: then the permanent list has them. An address with the
 reason `bounce_hard` has not refused, so it is kept.
 
+One exception: a mail from before migration `9019` whose address nothing proves. Its row stays
+without addresses, because its recipient can be somebody who is not on the list.
+
 **Retention: 180 days from the last mail to the prospect** (`OPT_OUT_KEY_RETENTION_DAYS`), not
-from the delete. The privacy notice (`rk9.fi/tietosuoja#outreach`) promises that a contact is
+from the delete. An answer of ours in the thread is a mail too, because it has the same link. The privacy notice (`rk9.fi/tietosuoja#outreach`) promises that a contact is
 deleted within 6 months of the contact and that an opt-out is kept for ever. 180 days is never more
 than 6 months. A prospect whose last mail is older leaves no row. The server deletes each row at
 its deadline (`registerOptOutKeyExpiry`), and the lookups ignore an expired row.
 
 **When the person asks for the delete,** first put the addresses on the suppression list (`POST
-…/suppressions`), then delete the prospect. The opt-out holds for ever, and no row is kept.
+…/suppressions`), then delete the prospect. The opt-out holds for ever, and no address stays in
+`outreach_opt_out_keys`. To delete the exception above too:
+`DELETE FROM outreach_opt_out_keys WHERE id = '<message id>'`.
 
 **What happens at an opt-out.** The addresses go on the list with the note `unsubscribe event
 (deleted prospect)`. There is no `outreach_events` row, because its prospect is gone, so the
@@ -184,6 +189,11 @@ Known limits:
 
 - A prospect that was deleted before this change left nothing, so its links record nothing.
 - After 180 days a link of a deleted prospect records nothing. Only the log line shows it.
+- A mail from before migration `9019` whose prospect was edited: for a live prospect, the sender of
+  an `unsub@` mail can prove the old address. After a delete it cannot, because the approval is gone.
+  Then a human gets an issue.
+- The delete forgets that the prospect had refused. An address that somebody gave it after the
+  refusal is not on the list, so it can be imported again.
 - Only an opt-out uses the rows. A written refusal ("ei kiitos") to a mail of a deleted prospect
   still ends as `reply_unmatched`, and a late bounce as `dsn_unmatched`.
 - The rows do not exist when a whole company is deleted: its prospects go by cascade, without

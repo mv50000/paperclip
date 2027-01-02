@@ -99,7 +99,11 @@ describe("an opt-out of a deleted prospect", () => {
     expect(await db.select().from(outreachMessages)).toEqual([]);
     return message;
   }
-  const seedAnswer = async (thread: string, to: string) => {
+  const seedAnswer = async (
+    thread: string,
+    to: string,
+    values: Partial<typeof rk9EmailMessages.$inferInsert> = {},
+  ) => {
     const providerMessageId = `<${randomUUID()}@${DOMAIN}>`;
     await db.insert(rk9EmailMessages).values({
       companyId,
@@ -111,6 +115,8 @@ describe("an opt-out of a deleted prospect", () => {
       subject: "Re: s",
       status: "sent",
       headers: { references: `${thread} <their-reply@putki.example>` },
+      sentAt: daysAgo(8),
+      ...values,
     });
     return providerMessageId;
   };
@@ -189,6 +195,37 @@ describe("an opt-out of a deleted prospect", () => {
     expect(await reviews()).toEqual([]);
   });
 
+  // Our answer has the same link, so the person can use it as long after the answer.
+  it("counts the retention from our last answer", async () => {
+    const answeredAt = daysAgo(3);
+    const cases = [
+      { values: { sentAt: answeredAt }, contact: answeredAt },
+      { values: { sentAt: null, createdAt: answeredAt, status: "unknown" }, contact: answeredAt },
+      // It can leave now.
+      { values: { sentAt: null, createdAt: daysAgo(4), status: "queued" }, contact: new Date() },
+    ];
+    for (const { values, contact } of cases) {
+      const prospectId = await seedProspect();
+      const message = await seedMessage(prospectId, { sentAt: daysAgo(OPT_OUT_KEY_RETENTION_DAYS + 1) });
+      await seedAnswer(message.messageId!, "liisa@putki.example", values);
+      await deleteProspect(db, companyId, prospectId);
+      const [key] = await keys();
+      const expected = contact.getTime() + OPT_OUT_KEY_RETENTION_DAYS * DAY_MS;
+      expect(Math.abs(key.expiresAt.getTime() - expected)).toBeLessThan(60_000);
+      await click(message.unsubscribeToken);
+      expect(await listed()).toEqual(["liisa@putki.example", MATTI]);
+      for (const table of [outreachSuppressions, outreachOptOutKeys, rk9EmailMessages]) await db.delete(table);
+    }
+  });
+
+  it("does not count an answer that never arrived", async () => {
+    const prospectId = await seedProspect();
+    const message = await seedMessage(prospectId, { sentAt: daysAgo(OPT_OUT_KEY_RETENTION_DAYS + 1) });
+    await seedAnswer(message.messageId!, MATTI, { status: "failed", sentAt: null });
+    await deleteProspect(db, companyId, prospectId);
+    expect(await keys()).toEqual([]);
+  });
+
   describe("in a mail to unsub@ in the thread", () => {
     it("needs no human when the address of the mail refuses", async () => {
       const message = await seedDeleted();
@@ -242,6 +279,28 @@ describe("an opt-out of a deleted prospect", () => {
     expect(issue.description).toContain("Prospekti: poistettu ennen kieltoa");
     expect(issue.description).toContain(`\`${INFO}\``);
     expect(issue.description).toContain(`\`${message.messageId}\``);
+  });
+
+  it("tells the human which address did not go on the list", async () => {
+    const prospectId = await seedProspect(INFO);
+    const message = await seedMessage(prospectId, { recipientEmail: null });
+    await deleteProspect(db, companyId, prospectId);
+    const suppressions = await import("../services/outreach/suppressions.js");
+    const spy = vi.spyOn(suppressions, "addOutreachSuppression").mockRejectedValueOnce(new Error(`params: ${INFO}`));
+    const error = vi.spyOn(logger, "error");
+    try {
+      await click(message.unsubscribeToken);
+      expect(error).toHaveBeenCalledTimes(1);
+      // The message of a failed query repeats its values.
+      expect(JSON.stringify(error.mock.calls[0])).not.toContain(INFO);
+    } finally {
+      spy.mockRestore();
+      error.mockRestore();
+    }
+    expect(await listed()).toEqual([]);
+    const [issue] = await reviews();
+    expect(issue.description).not.toContain("Kielto lisäsi");
+    expect(issue.description).toContain(`Lisää nämä osoitteet estolistalle käsin: \`${INFO}\``);
   });
 
   it("is recorded in full although one write fails", async () => {
@@ -321,6 +380,15 @@ describe("an opt-out of a deleted prospect", () => {
       expect(await db.select().from(outreachSuppressions)).toMatchObject([{ email: MATTI, reason: "unsubscribe" }]);
     });
 
+    // A human still has to find the address in the mail log.
+    it("but the ids when nothing proves where the mail went", async () => {
+      await db.insert(outreachSuppressions).values({ email: MATTI, reason: "manual" });
+      const message = await seedDeleted({ recipientEmail: null });
+      expect(await keys()).toMatchObject([{ id: message.id, addresses: [], recipientProven: false }]);
+      await click(message.unsubscribeToken);
+      expect((await reviews())[0].description).toContain("Kielto EI lisännyt estolistalle mitään");
+    });
+
     it("when the last contact is older than the privacy notice allows", async () => {
       await seedDeleted({ sentAt: daysAgo(OPT_OUT_KEY_RETENTION_DAYS + 1) });
       expect(await keys()).toEqual([]);
@@ -368,6 +436,46 @@ describe("an opt-out of a deleted prospect", () => {
         await seedDeleted();
         const [{ expiresAt }] = await keys();
         await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBe(expiresAt.getTime()));
+
+        // The timer itself deletes the row, and then there is no timer.
+        await db.delete(outreachOptOutKeys);
+        await seedDeleted({ sentAt: new Date(Date.now() - OPT_OUT_KEY_RETENTION_DAYS * DAY_MS + 1_500) });
+        expect(await keys()).toHaveLength(1);
+        await vi.waitFor(async () => expect(await keys()).toEqual([]), { timeout: 10_000 });
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull());
+      } finally {
+        await coordinator.stop();
+      }
+    });
+
+    it("sets the deadline after a drain that the server started in, or in which the delete came", async () => {
+      let open = false;
+      const coordinator = createDeliveryWorkCoordinator({
+        owner: db,
+        canRun: () => open,
+        canReconcile: () => true,
+        onError: (err) => { throw err; },
+      });
+      try {
+        await seedDeleted();
+        await db.update(outreachOptOutKeys).set({ expiresAt: daysAgo(1) });
+        const worker = registerOptOutKeyExpiry(coordinator, db);
+        await worker.ready;
+        // The row is still there, so the worker must come back by itself.
+        expect(await keys()).toHaveLength(1);
+        expect(coordinator.nextWakeAt()).not.toBeNull();
+        open = true;
+        worker.wake();
+        await vi.waitFor(async () => expect(await keys()).toEqual([]));
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull());
+
+        open = false;
+        await seedDeleted();
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeGreaterThan(Date.now() + 60_000));
+        const [{ expiresAt }] = await keys();
+        open = true;
+        worker.wake();
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBe(expiresAt.getTime()));
       } finally {
         await coordinator.stop();
       }
@@ -382,7 +490,7 @@ describe("an opt-out of a deleted prospect", () => {
       expect(warn).not.toHaveBeenCalled();
       expect(await click("no-such-token")).toBe(known);
       expect(warn).toHaveBeenCalledTimes(1);
-      // The token itself is not in the log.
+      // The token itself is not in this line. The HTTP log has the path of each request.
       expect(JSON.stringify(warn.mock.calls[0])).not.toContain("no-such-token");
       expect(warn.mock.calls[0][1]).toContain("nothing was recorded");
     } finally {

@@ -230,6 +230,20 @@ describe("the address of an opt-out", () => {
       expect(await listed()).toEqual(both("unsubscribe"));
     });
 
+    it("tells the human what is missing, when nothing proves the address either", async () => {
+      const { prospectId, message } = await seed();
+      await edit(prospectId);
+      const spy = vi.spyOn(suppressions, "addOutreachSuppression").mockRejectedValue(fail);
+      try {
+        await click(message.unsubscribeToken);
+      } finally {
+        spy.mockRestore();
+      }
+      const [issue] = await reviews();
+      expect(issue.description).not.toContain("Estolistalla on nyt");
+      expect(issue.description).toContain(`Lisää nämä osoitteet estolistalle käsin: \`${NEW}\``);
+    });
+
     it("stores the event also when the status does not change", async () => {
       const { prospectId, message } = await seed({ recipientEmail: OLD });
       const spy = vi.spyOn(prospects, "setProspectStatus").mockRejectedValueOnce(fail);

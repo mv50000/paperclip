@@ -13,6 +13,7 @@ import { addressDomain, isSharedMailboxDomain } from "./inbound-classify.js";
 import type { ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
 import { isProspectEmail } from "./prospects.js";
+import { errorFields } from "./send-report.js";
 import { findOutreachRefused } from "./suppressions.js";
 
 export const OPT_OUT_REVIEW_ORIGIN_KIND = "outreach_opt_out_review";
@@ -330,16 +331,27 @@ type RefusedMessage = Pick<typeof outreachMessages.$inferSelect, "id" | "message
   prospectId?: string;
 };
 
-function describeAddressReview(
-  message: RefusedMessage,
-  orgName: string | null,
-  listed: string[],
-  sender: string | undefined,
-): string {
+interface AddressReview {
+  message: RefusedMessage;
+  /** What went on the suppression list instead. */
+  listed: string[];
+  /** Null when every write succeeded. Otherwise the addresses that are possibly not on the list, if we know them. */
+  failed: string[] | null;
+  sender?: string;
+}
+
+function describeAddressReview({ message, listed, failed, sender }: AddressReview, orgName: string | null): string {
   const rfc822Id = message.messageId ?? "(puuttuu)";
   const addresses = listed.map(cell).join(", ");
-  const listedLine =
-    orgName === null
+  const missing = failed?.map(cell).join(", ");
+  const failedLine =
+    "- ⚠️ Osa kiellon kirjauksista epäonnistui, ja virhe on palvelimen lokissa. " +
+    (missing ? `Lisää nämä osoitteet estolistalle käsin: ${missing}.` : "Tarkista, että prospektin osoitteet ovat estolistalla.") +
+    (orgName === null ? "" : " Tarkista myös, että prospektin tila on `unsubscribed`.");
+  const nothingListed = failed && !addresses;
+  const listedLine = nothingListed
+    ? "- Ei ole varmaa, että kielto lisäsi estolistalle mitään."
+    : orgName === null
       ? addresses
         ? `- Kielto lisäsi estolistalle prospektin tiedossa olleet osoitteet: ${addresses}`
         : "- Kielto EI lisännyt estolistalle mitään. Prospektilla ei ollut muita osoitteita, tai ne olivat listalla jo."
@@ -353,6 +365,7 @@ function describeAddressReview(
     "",
     orgName === null ? "- Prospekti: poistettu ennen kieltoa" : `- Prospekti: ${cell(orgName)}`,
     listedLine,
+    ...(failed ? [failedLine] : []),
     ...(sender ? [`- Kieltoviestin lähettäjä (lähettäjän kirjoittama, epäluotettava): ${cell(sender)}`] : []),
     `- Viesti: ${cell(message.id)}`,
     `- Message-ID: ${cell(rfc822Id)}`,
@@ -370,18 +383,19 @@ function describeAddressReview(
 
 /**
  * RK9-1444: an opt-out whose message we know, but not the address that it went to.
- * `listed`: what went on the suppression list instead. One issue per message, also after
- * a human has closed it: a link can be opened many times. Never throws, because the
- * opt-out is stored already. Returns null when the issue could not be opened.
+ * One issue per message, also after a human has closed it: a link can be opened many
+ * times. Never throws, because the other writes of the opt-out are done already. Returns
+ * null when the issue could not be opened.
  */
-export async function openOptOutAddressReview(
-  db: Db,
-  input: { message: RefusedMessage; listed: string[]; sender?: string },
-): Promise<string | null> {
-  const { message, listed, sender } = input;
+export async function openOptOutAddressReview(db: Db, input: AddressReview): Promise<string | null> {
+  const { message } = input;
   const { companyId, prospectId } = message;
+  const notOpened = "outreach opt-out: nothing proves the address of the mail, and the review issue could not be opened";
+  if (!companyId) {
+    logger.error({ messageId: message.id }, `${notOpened}, because the company is deleted`);
+    return null;
+  }
   try {
-    if (!companyId) throw new Error("the company of the message is deleted");
     const result = await db.transaction(async (tx) => {
       // As in `openInCompany`: two clicks at the same time cannot open two issues.
       await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
@@ -412,7 +426,7 @@ export async function openOptOutAddressReview(
           issueNumber,
           identifier,
           title: "🛑 Opt-out käsin: tarkista, mihin osoitteeseen viesti lähti",
-          description: describeAddressReview(message, prospect?.orgName ?? null, listed, sender),
+          description: describeAddressReview(input, prospect?.orgName ?? null),
           status: "todo",
           priority: "high",
           originKind: OPT_OUT_REVIEW_ORIGIN_KIND,
@@ -425,10 +439,8 @@ export async function openOptOutAddressReview(
     if (result.created) await logReviewCreated(db, companyId, result.issueId, "address_not_proven");
     return result.issueId;
   } catch (err) {
-    logger.error(
-      { err, companyId, messageId: message.id },
-      "outreach opt-out: nothing proves the address of the mail, and the review issue could not be opened",
-    );
+    // The message of a failed query repeats the text of the issue, with its addresses.
+    logger.error({ ...errorFields(err), companyId, messageId: message.id }, notOpened);
     return null;
   }
 }

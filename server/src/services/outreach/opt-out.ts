@@ -45,9 +45,11 @@ export async function recordOptOut(
   // RK9-1449: one failed write must not keep the prospect in its sequence, so each step runs.
   const writes = separateWrites();
   const listed = new Set<string>();
+  const tried = new Set<string>();
   const suppressAll = async (find: () => Promise<Array<string | null>>) => {
     for (const email of (await writes.attempt(find)) ?? []) {
       if (!email || listed.has(email)) continue;
+      tried.add(email);
       await writes.attempt(async () => {
         await addOutreachSuppression(db, {
           email,
@@ -74,7 +76,12 @@ export async function recordOptOut(
   // Also after a failure: the address can be on the permanent list already. Not when the
   // prospect is gone: then the caller goes on with the key that the delete has left.
   if (!proven && result?.ok !== false) {
-    await openOptOutAddressReview(db, { message, listed: address ? [address] : [], sender });
+    await openOptOutAddressReview(db, {
+      message,
+      listed: address && listed.has(address) ? [address] : [],
+      failed: writes.anyFailed() ? [...tried].filter((email) => !listed.has(email)) : null,
+      sender,
+    });
   }
   writes.throwIfAnyFailed();
   return result!;
@@ -83,16 +90,21 @@ export async function recordOptOut(
 /** RK9-1450: the same after somebody has deleted the prospect. There is no status and no event any more. */
 export async function recordOptOutOfDeleted(db: Db, key: OptOutKey, { sender }: { sender?: string } = {}): Promise<void> {
   const writes = separateWrites();
+  const listed: string[] = [];
   for (const email of key.addresses) {
-    await writes.attempt(() =>
-      addOutreachSuppression(db, {
+    await writes.attempt(async () => {
+      await addOutreachSuppression(db, {
         email,
         reason: "unsubscribe",
         sourceCompanyId: key.companyId,
         note: "unsubscribe event (deleted prospect)",
-      }),
-    );
+      });
+      listed.push(email);
+    });
   }
-  if (!key.recipientProven) await openOptOutAddressReview(db, { message: key, listed: key.addresses, sender });
+  if (!key.recipientProven) {
+    const failed = writes.anyFailed() ? key.addresses.filter((email) => !listed.includes(email)) : null;
+    await openOptOutAddressReview(db, { message: key, listed, failed, sender });
+  }
   writes.throwIfAnyFailed();
 }

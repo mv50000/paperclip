@@ -15,6 +15,7 @@ export function separateWrites() {
         return undefined;
       }
     },
+    anyFailed: () => failures.length > 0,
     throwIfAnyFailed(): void {
       if (failures.length === 1) throw failures[0];
       if (failures.length > 1) throw new AggregateError(failures, `${failures.length} writes of an opt-out failed`);

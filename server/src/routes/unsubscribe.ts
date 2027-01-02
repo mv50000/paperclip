@@ -8,6 +8,7 @@ import {
   recordOptOut,
   recordOptOutOfDeleted,
 } from "../services/outreach/index.js";
+import { errorFields } from "../services/outreach/send-report.js";
 
 // RK9-194: public one-click unsubscribe (RFC 8058). No auth, no company
 // scoping — a prospect who never signed in must be able to opt out with one
@@ -37,7 +38,7 @@ async function handleUnsubscribe(db: Db, token: string): Promise<void> {
       if (result.ok) return;
     } catch (err) {
       // RK9-1444: with the id, a human can record the opt-out by hand.
-      logger.error({ err, companyId: message.companyId, messageId: message.id }, NOT_RECORDED_IN_FULL);
+      logger.error({ ...errorFields(err), companyId: message.companyId, messageId: message.id }, NOT_RECORDED_IN_FULL);
     }
   }
 
@@ -48,7 +49,7 @@ async function handleUnsubscribe(db: Db, token: string): Promise<void> {
       await recordOptOutOfDeleted(db, key);
       logger.info({ companyId: key.companyId, messageId: key.id }, "unsubscribe: recorded the opt-out of a deleted prospect");
     } catch (err) {
-      logger.error({ err, companyId: key.companyId, messageId: key.id }, NOT_RECORDED_IN_FULL);
+      logger.error({ ...errorFields(err), companyId: key.companyId, messageId: key.id }, NOT_RECORDED_IN_FULL);
     }
     return;
   }
@@ -73,7 +74,7 @@ export function unsubscribeRoutes(db: Db) {
       // Never surface an error to the prospect for a suppression request —
       // log it and still show the confirmation; a stuck token is triage, not
       // something to retry-loop a mail client over.
-      logger.error({ err }, "unsubscribe handler failed");
+      logger.error(errorFields(err), "unsubscribe handler failed");
     }
     res.status(200).type("html").send(CONFIRMATION_HTML);
   }

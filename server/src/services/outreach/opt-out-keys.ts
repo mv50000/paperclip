@@ -9,16 +9,16 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { optOutAddress } from "./bounced-address.js";
 import { normalizeEmail } from "./logic.js";
-import { listAnsweredAddresses, listThreadsOfAnswers } from "./reply-send.js";
+import { listAnswers, listThreadsOfAnswers } from "./reply-send.js";
 import { findOutreachRefused } from "./suppressions.js";
 
 type OutreachMessage = typeof outreachMessages.$inferSelect;
 export type OptOutKey = typeof outreachOptOutKeys.$inferSelect;
 
 /**
- * Counted from the last mail to the prospect, not from the delete. The privacy notice
- * (rk9.fi/tietosuoja#outreach) promises that a contact is deleted within 6 months of the
- * contact, and 180 days is never more than that.
+ * Counted from the last mail to the prospect, which can be an answer of ours, and not from
+ * the delete. The privacy notice (rk9.fi/tietosuoja#outreach) promises that a contact is
+ * deleted within 6 months of the contact, and 180 days is never more than that.
  */
 export const OPT_OUT_KEY_RETENTION_DAYS = 180;
 const DAY_MS = 24 * 3600 * 1000;
@@ -28,8 +28,8 @@ const EXPIRY_RETRY_MS = 10 * 60 * 1000;
 const mayHaveArrived = (message: OutreachMessage) => message.messageId !== null || message.sentAt !== null;
 
 /** When the mail left. One that is still in the queue can be with the daemon and leave now. */
-const lastContact = (message: OutreachMessage, now: Date) =>
-  message.sentAt ?? (message.status === "queued" ? now : message.updatedAt);
+const contactAt = (mail: { sentAt: Date | null; status: string }, otherwise: Date, now: Date) =>
+  (mail.sentAt ?? (mail.status === "queued" ? now : otherwise)).getTime();
 
 /** Deletes the prospect with its messages and events, and keeps what an opt-out needs. */
 export async function deleteProspect(db: Db, companyId: string, id: string, now: Date = new Date()): Promise<boolean> {
@@ -59,10 +59,8 @@ async function keepOptOutKeys(tx: Db, prospect: { id: string; email: string | nu
     await tx.select().from(outreachMessages).where(eq(outreachMessages.prospectId, prospect.id)).for("update")
   ).filter(mayHaveArrived);
   if (messages.length === 0) return;
-  const last = Math.max(...messages.map((message) => lastContact(message, now).getTime()));
-  const expiresAt = new Date(last + OPT_OUT_KEY_RETENTION_DAYS * DAY_MS);
-  if (expiresAt <= now) return;
 
+  let last = 0;
   const all = new Set<string>();
   const unproven = new Set<string>();
   if (prospect.email) all.add(normalizeEmail(prospect.email));
@@ -70,8 +68,14 @@ async function keepOptOutKeys(tx: Db, prospect: { id: string; email: string | nu
     const { address, proven } = await optOutAddress(tx, message, []);
     if (address) all.add(normalizeEmail(address));
     if (!proven) unproven.add(message.id);
-    for (const email of await listAnsweredAddresses(tx, message)) all.add(email);
+    last = Math.max(last, contactAt(message, message.updatedAt, now));
+    for (const answer of await listAnswers(tx, message)) {
+      for (const email of answer.to) all.add(normalizeEmail(email));
+      last = Math.max(last, contactAt(answer, answer.createdAt, now));
+    }
   }
+  const expiresAt = new Date(last + OPT_OUT_KEY_RETENTION_DAYS * DAY_MS);
+  if (expiresAt <= now) return;
   const refused = await findOutreachRefused(tx, [...all]);
   const addresses = [...all].filter((email) => !refused.has(email));
   const kept = messages.filter((message) => addresses.length > 0 || unproven.has(message.id));
@@ -127,15 +131,26 @@ export async function deleteExpiredOptOutKeys(db: Db, now: Date = new Date()): P
 /** Deletes each key at its deadline. Without keys there is no timer and no query. */
 export function registerOptOutKeyExpiry(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, db: Db) {
   let next: number | null = null;
+  // A drain skips `run`. Without this, the first delete during it would get no timer.
+  let unread = true;
   return coordinator.register(DELIVERY_QUEUES.outreachOptOutKeys, {
     retryMs: EXPIRY_RETRY_MS,
+    onSettled: () => {
+      unread = true;
+    },
     run: async () => {
       next = null;
-      await deleteExpiredOptOutKeys(db);
-      const [row] = await db.select({ at: min(outreachOptOutKeys.expiresAt) }).from(outreachOptOutKeys);
-      next = row?.at?.getTime() ?? null;
+      unread = false;
+      try {
+        await deleteExpiredOptOutKeys(db);
+        const [row] = await db.select({ at: min(outreachOptOutKeys.expiresAt) }).from(outreachOptOutKeys);
+        next = row?.at?.getTime() ?? null;
+      } catch (err) {
+        unread = true;
+        throw err;
+      }
     },
-    hasPending: async () => false,
+    hasPending: async () => unread,
     nextRunAt: () => next,
     pausePassiveMaintenance: true,
   });

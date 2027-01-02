@@ -158,14 +158,16 @@ export async function findOutreachThreadByAnswer(
   return null;
 }
 
-/**
- * RK9-1444: the addresses that our answers in the thread of this message went to. They
- * can differ from the address of the message, and they have the same opt-out link.
- */
-export async function listAnsweredAddresses(db: Db, message: OutreachMessageRow): Promise<string[]> {
+/** Our answers in the thread of this message. They have the same opt-out link. */
+export async function listAnswers(db: Db, message: OutreachMessageRow) {
   if (!message.messageId) return [];
-  const rows = await db
-    .select({ to: rk9EmailMessages.toAddresses })
+  return db
+    .select({
+      to: rk9EmailMessages.toAddresses,
+      status: rk9EmailMessages.status,
+      sentAt: rk9EmailMessages.sentAt,
+      createdAt: rk9EmailMessages.createdAt,
+    })
     .from(rk9EmailMessages)
     .where(
       and(
@@ -178,7 +180,14 @@ export async function listAnsweredAddresses(db: Db, message: OutreachMessageRow)
         sql`split_part(${rk9EmailMessages.headers}->>'references', ' ', 1) = ${message.messageId}`,
       ),
     );
-  return [...new Set(rows.flatMap((row) => row.to).map(normalizeEmail))];
+}
+
+/**
+ * RK9-1444: the addresses that our answers in the thread of this message went to. They
+ * can differ from the address of the message.
+ */
+export async function listAnsweredAddresses(db: Db, message: OutreachMessageRow): Promise<string[]> {
+  return [...new Set((await listAnswers(db, message)).flatMap((answer) => answer.to).map(normalizeEmail))];
 }
 
 /**

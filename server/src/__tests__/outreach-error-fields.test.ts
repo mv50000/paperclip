@@ -18,6 +18,13 @@ describe("errorFields", () => {
     expect(JSON.stringify(fields)).not.toContain("matti");
   });
 
+  it("keeps the fields of each error of an AggregateError", () => {
+    const query = new Error("params: matti@y.fi", { cause: { code: "08006" } });
+    const fields = errorFields(new AggregateError([query, new TypeError("matti")], "2 writes failed"));
+    expect(fields).toMatchObject({ errorName: "AggregateError", errors: [{ code: "08006" }, { errorName: "TypeError" }] });
+    expect(JSON.stringify(fields)).not.toContain("matti");
+  });
+
   it("keeps no frames when it cannot tell them from the message", () => {
     const changed = new Error("first\n    at matti@y.fi:1:2");
     // V8 writes the stack at the first read.
