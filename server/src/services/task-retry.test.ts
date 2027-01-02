@@ -64,7 +64,8 @@ describe("durable task Retry admission", () => {
       const { input, source, refused, hold } = await seedRefusedRetry();
       if (gate === "provider_event_with_hold") await db.insert(issueRecoveryActions).values({ companyId: input.companyId,
         sourceIssueId: input.issueId, kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation",
-        fingerprint: refused.id, status: "resolved", outcome: "blocked", nextAction: "Continue after recovery.", evidence: { runId: refused.id } });
+        fingerprint: refused.id, status: "resolved", outcome: "blocked", nextAction: "Continue after recovery.",
+        evidence: { runId: refused.id, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } });
       if (gate === "provider_event" || gate === "provider_event_with_hold") await db.insert(heartbeatRunEvents).values({
         companyId: input.companyId, agentId: source.agentId, runId: refused.id, seq: 100, eventType: "tool.execution.started" });
       if (gate === "retained_lease") await db.insert(environmentLeases).values({ companyId: input.companyId,
