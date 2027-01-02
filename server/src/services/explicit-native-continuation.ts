@@ -1,6 +1,7 @@
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -174,12 +175,26 @@ export async function admitExplicitNativeContinuation(input: {
     inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
   if (pendingInteraction || pendingApproval) return blocked("decision_pending", "A pending approval or question must be resolved before this message can start.");
 
+  // --- RK9 Custom (RK9-1420): port of upstream 06c0566a0 (#19466, v2026.1117.0). Take upstream's version in the next sync. ---
+  // The latest attempt can be one the hold itself refused before dispatch. Retry
+  // is bound to that exact attempt, but no hold names it. Verify its refusal
+  // receipt and check it beside every hold; it never replaces their stop proofs.
+  const sourceChecks: Array<{ cause: string; evidence: Record<string, unknown> }> = [...actions];
+  if (taskRetry && !actions.some(action => (action.evidence.runId ?? action.evidence.sourceRunId) === taskRetry.sourceRunId)) {
+    const [source] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, taskRetry.sourceRunId), eq(heartbeatRuns.agentId, agentId),
+    ));
+    if (!source || !await isPreDispatchExecutionWaitVerified(db, source)) return null;
+    sourceChecks.push({ cause: "legacy_execution_requires_reconciliation", evidence: { runId: source.id } });
+  }
+  // --- /RK9 Custom ---
+
   const sources: Run[] = [];
   let readiness: ContinuationReadiness | undefined;
   const freshSources = new Map<string, string>();
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
-  for (const action of actions) {
+  for (const action of sourceChecks) {
     const runId = action.evidence.runId ?? action.evidence.sourceRunId;
     if (typeof runId !== "string") return blocked("source_missing", "The stopped run could not be identified. Your message is saved.");
     // Text comparison keeps malformed historical evidence a hold, not a UUID cast error.
@@ -193,7 +208,8 @@ export async function admitExplicitNativeContinuation(input: {
     if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     const unusedAdmission = run.status === "cancelled" && !run.startedAt &&
       run.errorCode === "execution_reconciliation_required" &&
-      !run.processPid && !run.processGroupId && !run.nativeSessionId;
+      !run.processPid && !run.processGroupId && !run.nativeSessionId &&
+      (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run)); // RK9 Custom (RK9-1420)
     const freshIntent = await canSelectFreshWorkspace({ db, companyId, issueId, agentId, actorId,
       sourceRunId: run.id, evidence: action.evidence, taskRetryRequestId: input.taskRetryRequestId,
       queuedRequestId: input.queuedCommentRequestId });
@@ -334,7 +350,9 @@ export async function admitExplicitNativeContinuation(input: {
     ne(heartbeatRuns.id, input.successorRunId),
   )).limit(1);
   if (active) return blocked("execution_active", "Waiting for the current run. Your message is saved.");
-  const previous = executedSources.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+  // RK9 Custom (RK9-1420): dispatch requires the Retry receipt's exact source as the predecessor.
+  const previous = taskRetry ? sources.find(run => run.id === taskRetry.sourceRunId)!
+    : executedSources.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
   // Prove required task history is available before retiring any hold.
   await buildExecutionContinuation({ db, companyId, issueId, agentId,
     context: { previousRunId: previous.id, wakeCommentId: commentId },

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issues, issueRecoveryActions, toolApplications, toolConnections, toolInvocations, applyPendingMigrations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, type Db, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, toolApplications, toolConnections, toolInvocations, applyPendingMigrations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { priorRecoveryApiReceipt, unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { requestTaskRetry } from "./task-retry.js";
@@ -10,6 +10,9 @@ import { settleUnrecoverableExecutions } from "./execution-recovery-resolution.j
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { heartbeatService } from "./heartbeat.js";
+import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
+import { buildExecutionContinuation } from "./execution-continuation.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 
 describe("durable task Retry admission", () => {
   let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -34,6 +37,82 @@ describe("durable task Retry admission", () => {
       contextSnapshot: { issueId }, finishedAt: new Date() });
     return { db, companyId, issueId, actorId: "board", observedRunId: runId, idempotencyKey: randomUUID() };
   }
+  // --- RK9 Custom (RK9-1420): a hold stops the run, then refuses the queued run behind it. The refused run is the latest. ---
+  async function seedRefusedRetry() {
+    const input = await seed();
+    const now = Date.now();
+    const [source] = await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", errorCode: "process_lost", processPid: 999999999,
+      startedAt: new Date(now - 3000), createdAt: new Date(now - 3000), finishedAt: new Date(now - 2000),
+    }).where(eq(heartbeatRuns.id, input.observedRunId)).returning();
+    await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, source.agentId));
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: input.companyId, sourceIssueId: input.issueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: source.id,
+      status: "resolved", outcome: "blocked", nextAction: "Automatic recovery stopped.",
+      evidence: { runId: source.id, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } }).returning();
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId: input.companyId, agentId: source.agentId,
+      issueId: input.issueId, status: "queued", createdAt: new Date(now - 1000), contextSnapshot: { issueId: input.issueId } }).returning();
+    // The real queue gate refuses the run, so the receipt is the one production stores.
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: input.companyId, runId: queued.id,
+      expectedStatus: "queued", now: new Date(now - 500) })).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    const [refused] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id));
+    return { input: { ...input, actorId: "local-board", actorSource: "local_implicit", observedRunId: refused.id }, source, refused, hold };
+  }
+
+  it.each(["ready", "provider_event", "provider_event_with_hold", "retained_lease", "started", "missing_receipt", "foreign_receipt", "live_ancestor"] as const)(
+    "admits Retry of a run refused before dispatch only with no provider work: %s", async gate => {
+      const { input, source, refused, hold } = await seedRefusedRetry();
+      if (gate === "provider_event_with_hold") await db.insert(issueRecoveryActions).values({ companyId: input.companyId,
+        sourceIssueId: input.issueId, kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation",
+        fingerprint: refused.id, status: "resolved", outcome: "blocked", nextAction: "Continue after recovery.", evidence: { runId: refused.id } });
+      if (gate === "provider_event" || gate === "provider_event_with_hold") await db.insert(heartbeatRunEvents).values({
+        companyId: input.companyId, agentId: source.agentId, runId: refused.id, seq: 100, eventType: "tool.execution.started" });
+      if (gate === "retained_lease") await db.insert(environmentLeases).values({ companyId: input.companyId,
+        issueId: input.issueId, heartbeatRunId: refused.id, provider: "local", status: "released", leasePolicy: "ephemeral",
+        releasedAt: new Date(), cleanupStatus: "success" });
+      if (gate === "started") await db.update(heartbeatRuns).set({ startedAt: refused.createdAt }).where(eq(heartbeatRuns.id, refused.id));
+      if (gate === "missing_receipt") await db.update(heartbeatRuns).set({ resultJson: null }).where(eq(heartbeatRuns.id, refused.id));
+      if (gate === "foreign_receipt") await db.update(heartbeatRuns).set({ resultJson: { ...refused.resultJson,
+        executionWait: { issueId: randomUUID(), recoveryActionId: hold.id } } }).where(eq(heartbeatRuns.id, refused.id));
+      if (gate === "live_ancestor") await db.update(heartbeatRuns).set({ processPid: process.pid }).where(eq(heartbeatRuns.id, source.id));
+      const receipt = await requestTaskRetry(input);
+      expect(receipt).toMatchObject({ accepted: true, observedRunId: refused.id });
+      const continuation = await db.transaction(tx => admitExplicitNativeContinuation({ db: tx as unknown as Db,
+        companyId: input.companyId, issueId: input.issueId, agentId: source.agentId, actorId: input.actorId, actorType: "user",
+        reason: "task_retry", commentId: null, successorRunId: randomUUID(), taskRetryRequestId: receipt.requestId! }));
+      const [{ evidence }] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+      if (gate === "ready") {
+        expect(continuation).toMatchObject({ previousRunId: refused.id, taskRetryRequestId: receipt.requestId });
+        expect(evidence.automaticRecovery).toMatchObject({ actionOutcome: "unknown", replay: "explicit_user_continuation" });
+      } else {
+        expect(continuation).toBeNull();
+        expect(evidence.explicitUserContinuation).toBeUndefined();
+      }
+    });
+
+  it("starts exactly one run when the latest run was refused before dispatch", async () => {
+    const { input, source, refused } = await seedRefusedRetry();
+    // Keep the admitted run queued: this test asserts admission, not provider behavior.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, source.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: input.companyId, agentId: source.agentId, status: "running" });
+    const receipt = await requestTaskRetry(input);
+    expect((await requestTaskRetry({ ...input, idempotencyKey: randomUUID() })).requestId).toBe(receipt.requestId);
+    const heartbeat = heartbeatService(db);
+    await Promise.all([heartbeat.resumeTaskRetry(input.companyId, receipt.requestId!),
+      heartbeat.resumeTaskRetry(input.companyId, receipt.requestId!)]);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "queued")));
+    expect(queued, JSON.stringify(wake.payload)).toHaveLength(1);
+    expect(wake).toMatchObject({ status: "coalesced", runId: queued[0].id });
+    expect(queued[0].contextSnapshot).toMatchObject({ previousRunId: refused.id,
+      explicitUserContinuation: { previousRunId: refused.id, taskRetryRequestId: receipt.requestId } });
+    // Dispatch proves the same receipt again before the provider starts.
+    await expect(buildExecutionContinuation({ db, companyId: input.companyId, issueId: input.issueId, agentId: source.agentId,
+      runId: queued[0].id, context: queued[0].contextSnapshot!, summary: null, exposeLowTrustRaw: false }))
+      .resolves.toMatchObject({ interruptedRunId: refused.id });
+  });
+  // --- /RK9 Custom ---
+
   it("serializes concurrent clicks and remembers each key after completion", async () => {
     const input = await seed();
     const second = { ...input, idempotencyKey: randomUUID() };
