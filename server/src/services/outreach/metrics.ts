@@ -10,6 +10,7 @@
 import { and, eq, gte, inArray, isNotNull, isNull, lt, max, min, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, issues, rk9EmailMessages, outreachEvents, outreachMessages, outreachProspects, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
+import { isValidTimeZone } from "@paperclipai/shared";
 import { AUTO_REPLY_TEMPLATE_PREFIX } from "../email/auto-reply.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { countUsedCapacity } from "./scheduler.js";
@@ -108,8 +109,7 @@ async function countEventsByType(db: Db, types: string[]) {
  * this shows it: the daemon has no other way to tell. Paused senders wait on purpose.
  *
  * RK9-1444: so do messages outside the send window and over the daily cap. A cold
- * message counts only the time in the latest opening of its window, after the last
- * resume, and only when the identity had some of that day's cap left.
+ * message counts only the time when it could leave (`sendableWait`).
  */
 async function oldestQueueAgeSeconds(db: Db, pausedIdentities: string[], now: Date): Promise<number> {
   const waiting = await db
@@ -123,31 +123,49 @@ async function oldestQueueAgeSeconds(db: Db, pausedIdentities: string[], now: Da
       ),
     )
     .groupBy(outreachSequences.id);
-  const ages = await Promise.all(waiting.map((row) => waitInLatestOpening(db, row, now)));
+  const ages = await Promise.all(waiting.map((row) => sendableWait(db, row, now)));
   const reply = await oldestQueuedReplyAt(db, pausedIdentities);
   if (reply) ages.push(now.getTime() - reply.getTime());
   return Math.max(0, Math.round(Math.max(0, ...ages) / 1000));
 }
 
-async function waitInLatestOpening(
+/** More openings than this cannot matter: the warning comes after three hours. */
+const MAX_OPENINGS = 7;
+
+/**
+ * The time in the latest openings of the send window since the message was queued and
+ * since the last resume. An opening counts only when the identity had some of that day's
+ * cap left at its end.
+ */
+async function sendableWait(
   db: Db,
   { sequence, queuedAt }: { sequence: typeof outreachSequences.$inferSelect; queuedAt: Date | null },
   now: Date,
 ): Promise<number> {
+  if (!queuedAt) return 0;
   const window = sequence.sendWindow as OutreachSendWindow;
-  const opening = latestSendPeriod(window, now);
-  if (!opening || !queuedAt) return 0;
-  // The last moment when a message could leave.
-  const until = new Date(Math.min(now.getTime(), opening.end.getTime() - 1));
-  const sent = await countUsedCapacity(db, sequence.senderIdentity, zonedDayRange(window.tz, until));
-  const capacity = { ...sequence, rampSchedule: sequence.rampSchedule as OutreachRampStep[] };
-  if (remainingDailyCapacity(capacity, until, sent) <= 0) return 0;
+  // The queue never gives these out, and somebody must correct the sequence.
+  if (!isValidTimeZone(window.tz)) return now.getTime() - queuedAt.getTime();
   const [pause] = await db
     .select({ resumedAt: max(outreachSenderPauses.resumedAt) })
     .from(outreachSenderPauses)
     .where(eq(outreachSenderPauses.senderIdentity, sequence.senderIdentity));
-  const since = Math.max(queuedAt.getTime(), opening.start.getTime(), pause?.resumedAt?.getTime() ?? 0);
-  return until.getTime() - since;
+  const since = Math.max(queuedAt.getTime(), pause?.resumedAt?.getTime() ?? 0);
+  const capacity = { ...sequence, rampSchedule: sequence.rampSchedule as OutreachRampStep[] };
+  let waited = 0;
+  let before = now;
+  for (let i = 0; i < MAX_OPENINGS; i += 1) {
+    const opening = latestSendPeriod(window, before);
+    if (!opening || opening.end.getTime() <= since) break;
+    // The last moment of this opening when a message could leave.
+    const until = new Date(Math.min(before.getTime(), opening.end.getTime() - 1));
+    const sent = await countUsedCapacity(db, sequence.senderIdentity, zonedDayRange(window.tz, until));
+    if (remainingDailyCapacity(capacity, until, sent) > 0) {
+      waited += Math.max(0, until.getTime() - Math.max(since, opening.start.getTime()));
+    }
+    before = new Date(opening.start.getTime() - 1);
+  }
+  return waited;
 }
 
 export async function collectOutreachPrometheusMetrics(db: Db): Promise<OutreachPrometheusMetrics> {

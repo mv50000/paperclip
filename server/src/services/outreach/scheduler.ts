@@ -5,7 +5,7 @@
 import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
-import type { OutreachProspectStatus } from "@paperclipai/shared";
+import { isValidTimeZone, type OutreachProspectStatus } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { isProspectContactable, normalizeEmail } from "./logic.js";
 import { getProspect } from "./prospects.js";
@@ -62,6 +62,26 @@ function sendWindowOf(seq: SequenceRow): OutreachSendWindow {
 function rampScheduleOf(seq: SequenceRow): OutreachRampStep[] {
   return seq.rampSchedule as unknown as OutreachRampStep[];
 }
+/**
+ * RK9-1444: the send window, or null when its stored time zone is invalid. `Intl` throws
+ * on such a zone, and one sequence would then stop the queue of every company.
+ */
+function validSendWindowOf(seq: SequenceRow): OutreachSendWindow | null {
+  const window = sendWindowOf(seq);
+  if (isValidTimeZone(window.tz)) return window;
+  logger.error(
+    { sequenceId: seq.id, companyId: seq.companyId },
+    "outreach queue: the time zone of the send window is invalid, so this sequence sends nothing",
+  );
+  return null;
+}
+function remainingCapacityOf(seq: SequenceRow, now: Date, used: number): number {
+  return remainingDailyCapacity(
+    { dailyCap: seq.dailyCap, rampSchedule: rampScheduleOf(seq), activatedAt: seq.activatedAt },
+    now,
+    used,
+  );
+}
 
 /**
  * How much of the daily cap the sender identity has used: the mails that left in
@@ -92,6 +112,40 @@ export async function countUsedCapacity(
       ),
     );
   return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * RK9-1444: how much of the cap that is left after `sent` the queue still needs today. A
+ * message can wait there since an earlier day (a pause, a retry), so a new one must not
+ * take its place.
+ *
+ * A sequence needs only what can still leave today under its own window and cap. Otherwise
+ * a sequence that is stopped (cap 0) or closed today would keep the other sequences of the
+ * identity from sending, for good.
+ */
+async function countReservedCapacity(db: Db, senderIdentity: string, now: Date, sent: number): Promise<number> {
+  const isHeld = gt(outreachMessages.nextRetryAt, now);
+  const rows = await db
+    .select({
+      sequence: outreachSequences,
+      // With the daemon, or between two tries: a place in any case, as in `findSendableMessages`.
+      held: sql<number>`count(*) filter (where ${isHeld})`,
+      queued: sql<number>`count(*)`,
+    })
+    .from(outreachMessages)
+    .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
+    .where(and(eq(outreachSequences.senderIdentity, senderIdentity), eq(outreachMessages.status, "queued")))
+    .groupBy(outreachSequences.id);
+  const held = rows.reduce((sum, row) => sum + Number(row.held), 0);
+  let reserved = held;
+  for (const row of rows) {
+    const window = validSendWindowOf(row.sequence);
+    const opensToday = !!window && isWithinSendWindow({ ...window, startHour: 0 }, now);
+    if (!opensToday) continue;
+    const due = Number(row.queued) - Number(row.held);
+    reserved += Math.min(due, remainingCapacityOf(row.sequence, now, sent + held));
+  }
+  return reserved;
 }
 
 /** `rejected_by` of a message that left the queue without a human decision. */
@@ -198,9 +252,6 @@ async function runQueueDueMessages(
   const sequences = await db.select().from(outreachSequences).where(eq(outreachSequences.active, true));
   let queued = 0;
   let rejected = 0;
-  // Multiple active sequences can share one sender identity; track what this
-  // tick has already reserved for it so they don't jointly overshoot the cap.
-  const reservedThisTick = new Map<string, number>();
   // RK9-197: auto-pause gate. Fetched once per tick rather than per sequence
   // — a handful of active sequences, one extra query either way, but this
   // keeps the common (nothing paused) case to a single round trip.
@@ -211,19 +262,12 @@ async function runQueueDueMessages(
 
   for (const seq of sequences) {
     if (pausedIdentities.has(seq.senderIdentity)) continue;
-    const window = sendWindowOf(seq);
-    if (!isWithinSendWindow(window, now)) continue;
+    const window = validSendWindowOf(seq);
+    if (!window || !isWithinSendWindow(window, now)) continue;
 
-    const range = zonedDayRange(window.tz, now);
-    // RK9-1444: a message that has waited in the queue since an earlier day (a pause, a
-    // retry) leaves today, so it takes the place of a new one.
-    const alreadyCounted = await countUsedCapacity(db, seq.senderIdentity, range, sql`true`);
-    const reserved = reservedThisTick.get(seq.senderIdentity) ?? 0;
-    const remaining = remainingDailyCapacity(
-      { dailyCap: seq.dailyCap, rampSchedule: rampScheduleOf(seq), activatedAt: seq.activatedAt },
-      now,
-      alreadyCounted + reserved,
-    );
+    const sent = await countUsedCapacity(db, seq.senderIdentity, zonedDayRange(window.tz, now));
+    const reserved = await countReservedCapacity(db, seq.senderIdentity, now, sent);
+    const remaining = remainingCapacityOf(seq, now, sent + reserved);
     if (remaining <= 0) continue;
 
     const candidates = await db
@@ -280,10 +324,7 @@ async function runQueueDueMessages(
         })
         .where(and(eq(outreachMessages.id, message.id), eq(outreachMessages.status, "approved")))
         .returning();
-      if (updated) {
-        queued += 1;
-        reservedThisTick.set(seq.senderIdentity, (reservedThisTick.get(seq.senderIdentity) ?? 0) + 1);
-      }
+      if (updated) queued += 1;
     }
   }
   return { queued, rejected };
@@ -345,19 +386,15 @@ async function findSendableMessages(
         );
       const candidates: Array<DueMessage & { senderIdentity: string; remaining: number }> = [];
       for (const seq of sequences) {
-        const window = sendWindowOf(seq);
-        if (!isWithinSendWindow(window, now)) continue;
+        const window = validSendWindowOf(seq);
+        if (!window || !isWithinSendWindow(window, now)) continue;
         const used = await countUsedCapacity(
           tx as unknown as Db,
           seq.senderIdentity,
           zonedDayRange(window.tz, now),
           gt(outreachMessages.nextRetryAt, now),
         );
-        const remaining = remainingDailyCapacity(
-          { dailyCap: seq.dailyCap, rampSchedule: rampScheduleOf(seq), activatedAt: seq.activatedAt },
-          now,
-          used,
-        );
+        const remaining = remainingCapacityOf(seq, now, used);
         if (remaining <= 0) continue;
         const rows = await selectDueMessages(tx as unknown as Db, seq.id, isDue, Math.min(remaining, limit));
         candidates.push(...rows.map((row) => ({ ...row, senderIdentity: seq.senderIdentity, remaining })));
@@ -559,7 +596,8 @@ export async function clearMessage(
     await rejectQueuedMessage(db, id, "queued");
     return { send: false, reason: "not_contactable" };
   }
-  if (!isWithinSendWindow(sendWindowOf(row.sequence), now)) return { send: false, reason: "outside_window" };
+  const window = validSendWindowOf(row.sequence);
+  if (!window || !isWithinSendWindow(window, now)) return { send: false, reason: "outside_window" };
   return { send: true };
 }
 

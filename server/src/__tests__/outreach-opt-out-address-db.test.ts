@@ -222,6 +222,27 @@ describe("the address of an opt-out", () => {
     });
   });
 
+  it("opens no issue for a draft, which went to nobody", async () => {
+    const { prospectId, message } = await seed({ status: "draft", sentAt: null, approvedContentHash: null });
+    const event = { prospectId, messageId: message.id, type: "unsubscribe" as const, payload: {} };
+    expect(await recordOptOut(db, companyId, event)).toMatchObject({ ok: true, prospectStatus: "unsubscribed" });
+    expect(await listed()).toEqual([[OLD, "unsubscribe"]]);
+    expect(await reviews()).toEqual([]);
+  });
+
+  it("asks a human also when the write of the event fails after the guess is on the list", async () => {
+    const { prospectId, message } = await seed();
+    await edit(prospectId);
+    const spy = vi.spyOn(prospects, "setProspectStatus").mockRejectedValueOnce(new Error("connection lost"));
+    try {
+      await click(message.unsubscribeToken);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await listed()).toEqual([[NEW, "unsubscribe"]]);
+    expect(await reviews()).toHaveLength(1);
+  });
+
   it("does not use a message of another prospect or company", async () => {
     const a = await seed({ recipientEmail: OLD });
     const [b] = await db

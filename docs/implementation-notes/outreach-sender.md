@@ -47,14 +47,14 @@ directly over `node:net`.
 
 `outreach_sequences.sender_identity` is free text (e.g. `outreach@saatavilla.fi`);
 nothing stops two sequences — same or different company — from sharing one.
-The scheduler counts the messages sent today and all `queued` ones **joined across
-all sequences with that identity** (`countUsedCapacity` in `scheduler.ts`; the
-queue checks the cap again, see the RK9-1444 addendum),
+The scheduler counts the messages sent today and the `queued` ones **joined across
+all sequences with that identity** (`countUsedCapacity` and `countReservedCapacity`
+in `scheduler.ts`; the queue checks the cap again, see the RK9-1444 addendum),
 so the cap is enforced against the identity, matching the AC ("päiväkatto per
 lähettäjäidentiteetti"), not against whichever sequence happens to ask first.
-A single scheduler tick also tracks what it has already reserved for an
-identity in `reservedThisTick`, so two active sequences sharing an identity
-can't jointly blow past the cap within one tick.
+A tick sees the messages that it has just queued for another sequence, because it
+is one transaction. So two active sequences sharing an identity can't jointly blow
+past the cap within one tick.
 
 "Today" is computed in the **sequence's own send-window timezone**
 (`zonedDayRange` in `scheduler-logic.ts`), not the server's local day —
@@ -604,6 +604,11 @@ on the permanent list, and the person who refused was not on it.
   the link is opened again after the issue was closed.
 - The prospect becomes `unsubscribed` in every case, also when the address on the list is
   an old one. A new address does not make a person who refused contactable again.
+- **Our answers have the same link.** We wrote to info@, a colleague answered, and we
+  answered the colleague. Nobody can tell which of the mails was clicked, so the address
+  of each answer in the thread goes on the list too (`listAnsweredAddresses`).
+- The issue opens also when the event could not be stored in full. The log of a failed
+  click has the id of the message.
 - The same holds for a threaded mail to `unsub@` and for an `unsubscribe` or `complaint`
   event that the board records for a message.
 
@@ -614,7 +619,13 @@ next day's cap, and at any hour.
 - `listSendQueue` gives out a message only inside the send window of its sequence, and only
   while the identity has cap left today. A message that the daemon holds or that waits
   for a retry keeps its place in the cap.
-- The promotion counts all `queued` messages, also those from earlier days.
+- The promotion counts the `queued` messages from earlier days too, but only those that can
+  still leave today under the window and the cap of their own sequence
+  (`countReservedCapacity`). So a sequence that is stopped with cap 0, or closed today,
+  does not keep the other sequences of the identity from sending.
+- A sequence with an invalid time zone sends nothing and gives a line on the error level.
+  The other sequences go on. The API refuses such a zone since this change, but an old row
+  can have one.
 - The clearance right before each mail has a new reason, `outside_window`. The message
   stays `queued` and leaves in the next opening.
 - Our answers to prospects have no cap and no window, as before.

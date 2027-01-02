@@ -136,6 +136,61 @@ describe("the cap and the window of the send queue", () => {
     expect(items.at(-1)?.id).toBe(last);
   });
 
+  describe("messages that cannot leave today keep no place of the shared cap", () => {
+    it.each([
+      ["a sequence that somebody stopped with cap 0", { dailyCap: 0 }],
+      ["a sequence that is closed today", { sendWindow: { ...WINDOW, days: [1] } }],
+      ["a sequence whose window has closed for today", { sendWindow: { ...WINDOW, startHour: 6, endHour: 8 } }],
+    ])("%s", async (_name, values) => {
+      const stopped = await sequence(values);
+      const running = await sequence();
+      const held = await messages(stopped, 5, { status: "queued", queuedAt: MONDAY });
+      await messages(running, 5, { status: "approved" });
+      expect(await queueDueMessages(db, TUESDAY, okResolver)).toEqual({ queued: 5, rejected: 0 });
+      const items = await poll(TUESDAY);
+      expect(items).toHaveLength(5);
+      expect(items.some((item) => held.includes(item.id))).toBe(false);
+    });
+
+    it("but a sequence that opens later today keeps its places", async () => {
+      const later = await sequence({ sendWindow: { ...WINDOW, startHour: 12 } });
+      const running = await sequence();
+      await messages(later, 3, { status: "queued", queuedAt: MONDAY });
+      await messages(running, 5, { status: "approved" });
+      expect(await queueDueMessages(db, TUESDAY, okResolver)).toEqual({ queued: 2, rejected: 0 });
+    });
+
+    it("and a smaller cap keeps only that many", async () => {
+      const small = await sequence({ dailyCap: 2 });
+      const large = await sequence({ dailyCap: 6 });
+      await messages(small, 5, { status: "queued", queuedAt: MONDAY });
+      await messages(large, 9, { status: "approved" });
+      expect(await queueDueMessages(db, TUESDAY, okResolver)).toEqual({ queued: 4, rejected: 0 });
+      expect(await poll(TUESDAY)).toHaveLength(6);
+    });
+  });
+
+  it("an invalid time zone stops only its own sequence", async () => {
+    const broken = await sequence({
+      senderIdentity: "saa@outreach.example",
+      sendWindow: { ...WINDOW, tz: "Europe/Helsinky" },
+    });
+    const [stuck] = await messages(broken, 1, { status: "queued", queuedAt: MONDAY });
+    await messages(broken, 1, { status: "approved" });
+    await messages(await sequence(), 2, { status: "approved" });
+
+    expect(await queueDueMessages(db, TUESDAY, okResolver)).toEqual({ queued: 2, rejected: 0 });
+    expect(await poll(TUESDAY)).toHaveLength(2);
+    const [row] = await db
+      .select({ email: outreachProspects.email })
+      .from(outreachMessages)
+      .innerJoin(outreachProspects, eq(outreachMessages.prospectId, outreachProspects.id))
+      .where(eq(outreachMessages.id, stuck));
+    expect(await clearMessage(db, stuck, row.email!, TUESDAY)).toEqual({ send: false, reason: "outside_window" });
+    // Somebody must hear about it.
+    expect((await buildOutreachDigest(db, TUESDAY)).text).toContain("Lähetysjono seisoo");
+  });
+
   it("gives nothing outside the send window, and stops the end of a batch there", async () => {
     const id = await sequence();
     const [first] = await messages(id, 2, { status: "queued", queuedAt: MONDAY });
@@ -160,15 +215,25 @@ describe("the cap and the window of the send queue", () => {
     const warns = async (now: Date) => (await buildOutreachDigest(db, now)).text.includes("Lähetysjono seisoo");
     it("comes when nothing leaves during the window, and stays after it", async () => {
       const id = await sequence();
-      await messages(id, 5, { status: "queued", queuedAt: MONDAY });
+      await messages(id, 5, { status: "queued", queuedAt: TUESDAY });
       expect(await warns(after(TUESDAY, 60))).toBe(false);
-      expect(await warns(after(TUESDAY, 180))).toBe(true);
+      expect(await warns(after(TUESDAY, 181))).toBe(true);
       expect(await warns(TUESDAY_EVENING)).toBe(true);
+      // The digest can come at the moment when the window opens.
+      expect(await warns(new Date("2026-01-14T06:00:02Z"))).toBe(true);
+    });
+
+    it("adds the openings together when the window is short", async () => {
+      const id = await sequence({ sendWindow: { ...WINDOW, startHour: 9, endHour: 11 } });
+      await messages(id, 5, { status: "queued", queuedAt: MONDAY });
+      expect(await warns(TUESDAY)).toBe(false);
+      expect(await warns(after(TUESDAY, 61))).toBe(true);
     });
 
     it("does not come for messages that wait for the next day", async () => {
       const id = await sequence();
       await messages(id, 5, { status: "queued", queuedAt: MONDAY });
+      await messages(id, 5, { status: "sent", sentAt: MONDAY });
       await messages(id, 5, { status: "sent", sentAt: TUESDAY });
       expect(await warns(after(TUESDAY, 300))).toBe(false);
       expect(await warns(TUESDAY_EVENING)).toBe(false);

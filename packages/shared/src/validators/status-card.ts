@@ -4,7 +4,7 @@ import { companySearchQuerySchema } from "./search.js";
 export const STATUS_CARD_AGENT_MAX_CARDS = 20;
 export const STATUS_CARD_AGENT_MAX_INTEREST_PROMPT_LENGTH = 4_000;
 
-function isValidTimeZone(timezone: string) {
+export function isValidTimeZone(timezone: string) {
   try {
     new Intl.DateTimeFormat("en", { timeZone: timezone }).format();
     return true;

@@ -8,7 +8,7 @@
 // `in_reply_to_id` ties the answer to the issue's thread. See
 // docs/implementation-notes/outreach-inbound.md, "Answering a reply".
 
-import { and, asc, eq, inArray, min, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, min, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companyEmailConfig,
@@ -146,6 +146,29 @@ export async function findOutreachThreadByAnswer(
     if (message) return message;
   }
   return null;
+}
+
+/**
+ * RK9-1444: the addresses that our answers in the thread of this message went to. They
+ * can differ from the address of the message, and they have the same opt-out link.
+ */
+export async function listAnsweredAddresses(db: Db, message: OutreachMessageRow): Promise<string[]> {
+  if (!message.messageId) return [];
+  const rows = await db
+    .select({ to: rk9EmailMessages.toAddresses })
+    .from(rk9EmailMessages)
+    .where(
+      and(
+        eq(rk9EmailMessages.companyId, message.companyId),
+        eq(rk9EmailMessages.direction, "outbound"),
+        eq(rk9EmailMessages.routeKey, OUTREACH_ROUTE_KEY),
+        // `failed` never arrived. The others have left or can have left.
+        ne(rk9EmailMessages.status, "failed"),
+        // `threadingHeaders` puts the message first.
+        sql`split_part(${rk9EmailMessages.headers}->>'references', ' ', 1) = ${message.messageId}`,
+      ),
+    );
+  return [...new Set(rows.flatMap((row) => row.to).map(normalizeEmail))];
 }
 
 /**

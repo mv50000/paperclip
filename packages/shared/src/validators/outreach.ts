@@ -8,6 +8,7 @@ import {
   OUTREACH_SUPPRESSION_REASONS,
   OUTREACH_TEMPLATE_COMPANIES,
 } from "../constants.js";
+import { isValidTimeZone } from "./status-card.js";
 
 // RK9-193: outreach module validators. Every write route in
 // server/src/routes/outreach.ts runs through one of these via validate().
@@ -81,7 +82,13 @@ export const outreachSequenceStepSchema = z.object({
 
 export const outreachSendWindowSchema = z
   .object({
-    tz: z.string().trim().min(1).max(64).default("Europe/Helsinki"),
+    tz: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .refine(isValidTimeZone, { message: "Invalid timezone identifier" })
+      .default("Europe/Helsinki"),
     /** ISO weekday numbers, 1 = Monday … 7 = Sunday. */
     days: z
       .array(z.number().int().min(1).max(7))
