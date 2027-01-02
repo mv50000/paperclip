@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
 import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { getMessageByUnsubscribeToken, recordOptOut } from "../services/outreach/index.js";
+import {
+  findOptOutKeyByToken,
+  getMessageByUnsubscribeToken,
+  recordOptOut,
+  recordOptOutOfDeleted,
+} from "../services/outreach/index.js";
 
 // RK9-194: public one-click unsubscribe (RFC 8058). No auth, no company
 // scoping — a prospect who never signed in must be able to opt out with one
@@ -16,26 +22,43 @@ const CONFIRMATION_HTML = `<!doctype html>
 <p>Et saa enää viestejä tästä osoitteesta. Muutos on voimassa heti.</p>
 </body></html>`;
 
+const NOT_RECORDED_IN_FULL = "unsubscribe: an opt-out was not recorded in full";
+
 async function handleUnsubscribe(db: Db, token: string): Promise<void> {
   const message = await getMessageByUnsubscribeToken(db, token);
-  // An unknown/expired token still returns the confirmation page — a token
-  // guesser learns nothing, and a double-click on an already-processed link
-  // is not an error.
-  if (!message) return;
+  if (message) {
+    try {
+      const result = await recordOptOut(db, message.companyId, {
+        prospectId: message.prospectId,
+        messageId: message.id,
+        type: "unsubscribe",
+        payload: { via: "one_click_link" },
+      });
+      if (result.ok) return;
+    } catch (err) {
+      // RK9-1444: with the id, a human can record the opt-out by hand.
+      logger.error({ err, companyId: message.companyId, messageId: message.id }, NOT_RECORDED_IN_FULL);
+    }
+  }
 
-  try {
-    await recordOptOut(db, message.companyId, {
-      prospectId: message.prospectId,
-      messageId: message.id,
-      type: "unsubscribe",
-      payload: { via: "one_click_link" },
-    });
-  } catch (err) {
-    // RK9-1444: with the id, a human can record the opt-out by hand.
-    logger.error(
-      { err, companyId: message.companyId, messageId: message.id },
-      "unsubscribe: an opt-out was not recorded in full",
-    );
+  // RK9-1450: somebody has deleted the prospect, before the click or during it.
+  const key = await findOptOutKeyByToken(db, token);
+  if (key) {
+    try {
+      await recordOptOutOfDeleted(db, key);
+      logger.info({ companyId: key.companyId, messageId: key.id }, "unsubscribe: recorded the opt-out of a deleted prospect");
+    } catch (err) {
+      logger.error({ err, companyId: key.companyId, messageId: key.id }, NOT_RECORDED_IN_FULL);
+    }
+    return;
+  }
+
+  // The page is the same, so a token guesser learns nothing. The log must show that a
+  // person can have refused in vain. The hash finds the message in a database backup:
+  // encode(sha256(unsubscribe_token::bytea), 'hex').
+  if (!message) {
+    const tokenSha256 = createHash("sha256").update(token).digest("hex");
+    logger.warn({ tokenSha256 }, "unsubscribe: no message has this link, so nothing was recorded");
   }
 }
 

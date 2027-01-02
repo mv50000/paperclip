@@ -116,16 +116,16 @@ export async function findOutreachThread(
 }
 
 /**
- * The outreach message behind one of our own answers. A mail client that sends
- * only `In-Reply-To` names our answer, not the outreach message. Our answer's
+ * The Message-IDs of the outreach messages behind our own answers. A mail client that
+ * sends only `In-Reply-To` names our answer, not the outreach message. Our answer's
  * own `References` starts with the outreach message (`threadingHeaders`).
  */
-export async function findOutreachThreadByAnswer(
+export async function listThreadsOfAnswers(
   db: Db,
   ids: string[],
   companyId?: string,
-): Promise<OutreachMessageRow | null> {
-  if (ids.length === 0) return null;
+): Promise<Array<{ companyId: string; messageId: string }>> {
+  if (ids.length === 0) return [];
   const answers = await db
     .select({ companyId: rk9EmailMessages.companyId, headers: rk9EmailMessages.headers })
     .from(rk9EmailMessages)
@@ -138,11 +138,21 @@ export async function findOutreachThreadByAnswer(
       ),
     )
     .limit(MAX_THREAD_IDS_PER_END);
-  for (const answer of answers) {
+  return answers.flatMap((answer) => {
     const [first] = messageIds((answer.headers as Record<string, unknown>).references);
-    const message = first
-      ? (await getMessagesByRfc822Ids(db, [first])).find((row) => row.companyId === answer.companyId)
-      : undefined;
+    return first ? [{ companyId: answer.companyId, messageId: first }] : [];
+  });
+}
+
+/** The outreach message behind one of our own answers. */
+export async function findOutreachThreadByAnswer(
+  db: Db,
+  ids: string[],
+  companyId?: string,
+): Promise<OutreachMessageRow | null> {
+  for (const thread of await listThreadsOfAnswers(db, ids, companyId)) {
+    const rows = await getMessagesByRfc822Ids(db, [thread.messageId]);
+    const message = rows.find((row) => row.companyId === thread.companyId);
     if (message) return message;
   }
   return null;

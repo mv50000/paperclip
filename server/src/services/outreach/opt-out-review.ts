@@ -40,7 +40,7 @@ const REASON_TEXT: Record<OptOutReviewReason, string> = {
   sender_not_a_prospect:
     "Lähettäjä todennettiin ja lisättiin estolistalle, mutta osoite ei ole kenenkään prospektin osoite. Olemme luultavasti kirjoittaneet toiseen osoitteeseen, joka EI ole estolistalla.",
   sender_not_in_thread:
-    "Pyyntö kuuluu viestiketjuumme, mutta lähettäjän osoite EI ole estolistalla. Se ei ole osoite, johon kirjoitimme, eikä prospektin nykyinen osoite. Lähettäjä voi olla väärennetty, joten osoitetta ei lisätty automaattisesti. (Sama tiketti syntyy, jos opt-outin kirjaus epäonnistui. Tarkista siksi, että prospektin tila on `unsubscribed`.)",
+    "Pyyntö kuuluu viestiketjuumme, mutta lähettäjän osoite EI ole estolistalla. Se ei ole osoite, johon kirjoitimme, eikä prospektin nykyinen osoite. Lähettäjä voi olla väärennetty, joten osoitetta ei lisätty automaattisesti. (Sama tiketti syntyy, jos opt-outin kirjaus epäonnistui. Tarkista siksi, että prospektin tila on `unsubscribed`, ellei prospektia ole poistettu.)",
 };
 
 type ProspectMatch = {
@@ -324,22 +324,35 @@ async function logReviewCreated(
   }
 }
 
+/** A message, or what is left of it after the delete of its prospect (RK9-1450). */
+type RefusedMessage = Pick<typeof outreachMessages.$inferSelect, "id" | "messageId" | "sentAt"> & {
+  companyId: string | null;
+  prospectId?: string;
+};
+
 function describeAddressReview(
-  message: typeof outreachMessages.$inferSelect,
-  orgName: string,
-  listed: string | null,
+  message: RefusedMessage,
+  orgName: string | null,
+  listed: string[],
   sender: string | undefined,
 ): string {
   const rfc822Id = message.messageId ?? "(puuttuu)";
+  const addresses = listed.map(cell).join(", ");
+  const listedLine =
+    orgName === null
+      ? addresses
+        ? `- Kielto lisäsi estolistalle prospektin tiedossa olleet osoitteet: ${addresses}`
+        : "- Kielto EI lisännyt estolistalle mitään. Prospektilla ei ollut muita osoitteita, tai ne olivat listalla jo."
+      : addresses
+        ? `- Estolistalla on nyt prospektin nykyinen osoite: ${addresses}`
+        : "- Prospektilla ei ole nyt osoitetta, joten estolistalle EI lisätty mitään.";
   return [
     "# Opt-out-pyyntö, jonka osoite pitää tarkistaa",
     "",
     "Vastaanottaja kielsi viestit, mutta mikään ei todista, mihin osoitteeseen viesti lähti. Joku on ehkä muokannut prospektin osoitetta lähetyksen jälkeen. Prospekti ei saa enää viestejä, mutta vanha osoite voi puuttua estolistalta.",
     "",
-    `- Prospekti: ${cell(orgName)}`,
-    listed
-      ? `- Estolistalla on nyt prospektin nykyinen osoite: ${cell(listed)}`
-      : "- Prospektilla ei ole nyt osoitetta, joten estolistalle EI lisätty mitään.",
+    orgName === null ? "- Prospekti: poistettu ennen kieltoa" : `- Prospekti: ${cell(orgName)}`,
+    listedLine,
     ...(sender ? [`- Kieltoviestin lähettäjä (lähettäjän kirjoittama, epäluotettava): ${cell(sender)}`] : []),
     `- Viesti: ${cell(message.id)}`,
     `- Message-ID: ${cell(rfc822Id)}`,
@@ -363,11 +376,12 @@ function describeAddressReview(
  */
 export async function openOptOutAddressReview(
   db: Db,
-  input: { message: typeof outreachMessages.$inferSelect; listed: string | null; sender?: string },
+  input: { message: RefusedMessage; listed: string[]; sender?: string },
 ): Promise<string | null> {
   const { message, listed, sender } = input;
-  const { companyId } = message;
+  const { companyId, prospectId } = message;
   try {
+    if (!companyId) throw new Error("the company of the message is deleted");
     const result = await db.transaction(async (tx) => {
       // As in `openInCompany`: two clicks at the same time cannot open two issues.
       await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
@@ -384,10 +398,12 @@ export async function openOptOutAddressReview(
         )
         .limit(1);
       if (existing) return { issueId: existing.id, created: false };
-      const [prospect] = await tx
-        .select({ orgName: outreachProspects.orgName })
-        .from(outreachProspects)
-        .where(eq(outreachProspects.id, message.prospectId));
+      const [prospect] = prospectId
+        ? await tx
+            .select({ orgName: outreachProspects.orgName })
+            .from(outreachProspects)
+            .where(eq(outreachProspects.id, prospectId))
+        : [];
       const { issueNumber, identifier } = await allocateIssueIdentifier(tx, companyId);
       const [issue] = await tx
         .insert(issues)
@@ -396,7 +412,7 @@ export async function openOptOutAddressReview(
           issueNumber,
           identifier,
           title: "🛑 Opt-out käsin: tarkista, mihin osoitteeseen viesti lähti",
-          description: describeAddressReview(message, prospect?.orgName ?? "", listed, sender),
+          description: describeAddressReview(message, prospect?.orgName ?? null, listed, sender),
           status: "todo",
           priority: "high",
           originKind: OPT_OUT_REVIEW_ORIGIN_KIND,
@@ -422,17 +438,21 @@ export async function openOptOutAddressReview(
  * none of the addresses that are now on the list, the person who refused can still get
  * mail, for example from another company. Anybody can write the sender, so a human decides.
  * One open issue per prospect; another sender becomes a comment. Never throws.
+ *
+ * RK9-1450: after a delete, `prospectId` is the id of the key. No prospect has it, so the
+ * issue names none, and there is one open issue per mail.
  */
 export async function reviewThreadSender(
   db: Db,
   parsed: ParsedInboundMail,
-  thread: { companyId: string; prospectId: string },
+  thread: { companyId: string | null; prospectId: string },
 ): Promise<void> {
   const { companyId, prospectId } = thread;
   const email = normalizeEmail(parsed.from);
   if (!email) return;
   const reason = "sender_not_in_thread";
   try {
+    if (!companyId) throw new Error("the company of the message is deleted");
     const [prospect] = await db
       .select({ orgName: outreachProspects.orgName, email: outreachProspects.email })
       .from(outreachProspects)

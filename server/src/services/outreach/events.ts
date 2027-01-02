@@ -6,6 +6,7 @@ import { applyEventToProspect, normalizeEmail, PROSPECT_TERMINAL_STATUSES } from
 import { getMessage } from "./messages.js";
 import { getProspect, setProspectStatus } from "./prospects.js";
 import { addOutreachSuppression } from "./suppressions.js";
+import { separateWrites } from "./write-attempts.js";
 
 export async function listEvents(
   db: Db,
@@ -69,39 +70,51 @@ export async function recordEvent(
   // RK9-196: a prospect with no e-mail yet was never sent anything, so there
   // is nothing to add to the suppression list — the status transition below
   // still applies.
-  if (effect.suppress && email) {
-    await addOutreachSuppression(db, {
-      email,
-      reason: effect.suppress,
-      sourceCompanyId: companyId,
-      note: `${input.type} event`,
-      // This prospect gets `bounced`/`unsubscribed` below, not the generic `suppressed`.
-      excludeProspectId: prospect.id,
-    });
+  // RK9-1449: for a refusal, a write that fails does not stop the next one. A bounce can be
+  // in the transaction of a report, where the first failure must end everything.
+  const writes = separateWrites();
+  const attempt: typeof writes.attempt = isRefusal ? writes.attempt : (write) => write();
+  const { suppress, prospectStatus: nextStatus } = effect;
+  if (suppress && email) {
+    await attempt(() =>
+      addOutreachSuppression(db, {
+        email,
+        reason: suppress,
+        sourceCompanyId: companyId,
+        note: `${input.type} event`,
+        // This prospect gets `bounced`/`unsubscribed` below, not the generic `suppressed`.
+        excludeProspectId: prospect.id,
+      }),
+    );
   }
   let prospectStatus = prospect.status as OutreachProspectStatus;
-  if (effect.prospectStatus && (isPresentAddress || isRefusal)) {
-    // A refusal must not lose to a concurrent event: with another address on the list,
-    // only the status stops the next mail. A terminal status needs no second try.
-    for (let triesLeft = isRefusal ? 5 : 1; triesLeft > 0; triesLeft -= 1) {
-      // Guarded on the status we read: a concurrent event wins or loses cleanly.
-      const updated = await setProspectStatus(db, companyId, prospect.id, effect.prospectStatus, prospectStatus);
-      const fresh = updated ?? (await getProspect(db, companyId, prospect.id));
-      prospectStatus = (fresh?.status ?? prospectStatus) as OutreachProspectStatus;
-      if (updated || !fresh || PROSPECT_TERMINAL_STATUSES.has(prospectStatus)) break;
-    }
+  if (nextStatus && (isPresentAddress || isRefusal)) {
+    await attempt(async () => {
+      // A refusal must not lose to a concurrent event: with another address on the list,
+      // only the status stops the next mail. A terminal status needs no second try.
+      for (let triesLeft = isRefusal ? 5 : 1; triesLeft > 0; triesLeft -= 1) {
+        // Guarded on the status we read: a concurrent event wins or loses cleanly.
+        const updated = await setProspectStatus(db, companyId, prospect.id, nextStatus, prospectStatus);
+        const fresh = updated ?? (await getProspect(db, companyId, prospect.id));
+        prospectStatus = (fresh?.status ?? prospectStatus) as OutreachProspectStatus;
+        if (updated || !fresh || PROSPECT_TERMINAL_STATUSES.has(prospectStatus)) break;
+      }
+    });
   }
 
-  const [event] = await db
-    .insert(outreachEvents)
-    .values({
-      companyId,
-      prospectId: prospect.id,
-      messageId: input.messageId ?? null,
-      type: input.type,
-      payload: input.payload,
-      occurredAt: input.occurredAt ?? new Date(),
-    })
-    .returning();
-  return { ok: true, event, prospectStatus, suppressed: effect.suppress !== null && address !== null };
+  const inserted = await attempt(() =>
+    db
+      .insert(outreachEvents)
+      .values({
+        companyId,
+        prospectId: prospect.id,
+        messageId: input.messageId ?? null,
+        type: input.type,
+        payload: input.payload,
+        occurredAt: input.occurredAt ?? new Date(),
+      })
+      .returning(),
+  );
+  writes.throwIfAnyFailed();
+  return { ok: true, event: inserted![0], prospectStatus, suppressed: suppress !== null && address !== null };
 }

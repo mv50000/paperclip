@@ -24,7 +24,8 @@ import { normalizeEmail } from "./logic.js";
 import { verifyApprovedContent } from "./approved-content.js";
 import { dsnAddress } from "./bounced-address.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
-import { recordOptOut } from "./opt-out.js";
+import { recordOptOut, recordOptOutOfDeleted } from "./opt-out.js";
+import { findOptOutKeyByThread } from "./opt-out-keys.js";
 import { openOptOutReview, reviewThreadSender } from "./opt-out-review.js";
 import { getProspect, isProspectEmail } from "./prospects.js";
 import { findOutreachThreadByAnswer, markReplyBounced } from "./reply-send.js";
@@ -62,9 +63,13 @@ interface ThreadMatch {
   message: Awaited<ReturnType<typeof getMessagesByRfc822Ids>>[number];
 }
 
-/** Tries each referenced Message-ID (most recent first) against `outreach_messages`, in one batched query. */
-async function resolveByThreading(db: Db, parsed: ParsedInboundMail): Promise<ThreadMatch | null> {
-  const candidates = extractReferencedMessageIds(parsed.headers).slice(0, MAX_THREADING_CANDIDATES);
+/** The Message-IDs that the mail refers to, most recent first. */
+function threadingCandidates(parsed: ParsedInboundMail): string[] {
+  return extractReferencedMessageIds(parsed.headers).slice(0, MAX_THREADING_CANDIDATES);
+}
+
+/** Tries each referenced Message-ID against `outreach_messages`, in one batched query. */
+async function resolveByThreading(db: Db, candidates: string[]): Promise<ThreadMatch | null> {
   if (candidates.length === 0) return null;
   const rows = await getMessagesByRfc822Ids(db, candidates);
   if (rows.length === 0) {
@@ -257,6 +262,65 @@ function logIfEventNotRecorded(result: { ok: boolean; reason?: string }, context
   }
 }
 
+/** A mail to `unsub@` that refers to one of our mails. False when we know none of them. */
+async function optOutByThread(db: Db, parsed: ParsedInboundMail): Promise<boolean> {
+  const candidates = threadingCandidates(parsed);
+  const thread = await resolveByThreading(db, candidates);
+  let failure: { err: unknown } | null = null;
+  if (thread) {
+    try {
+      const result = await recordOptOut(
+        db,
+        thread.companyId,
+        {
+          prospectId: thread.prospectId,
+          messageId: thread.messageId,
+          type: "unsubscribe",
+          payload: { via: "inbound_unsub_mailto" },
+        },
+        { sender: parsed.from },
+      );
+      logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "unsubscribe" });
+      if (result.ok) {
+        await reviewThreadSender(db, parsed, thread);
+        return true;
+      }
+    } catch (err) {
+      failure = { err };
+    }
+  }
+
+  // RK9-1450: somebody has deleted the prospect, before this mail or during the writes above.
+  const key = await findOptOutKeyByThread(db, candidates);
+  if (key) {
+    try {
+      await recordOptOutOfDeleted(db, key, { sender: parsed.from });
+      logger.info({ companyId: key.companyId, messageId: key.id }, "outreach inbound: recorded the opt-out of a deleted prospect");
+    } finally {
+      try {
+        // As below for a mail without a thread: the signature proves the sender.
+        if (parsed.from && isAuthenticatedSender(parsed)) {
+          await addOutreachSuppression(db, {
+            email: normalizeEmail(parsed.from),
+            reason: "unsubscribe",
+            sourceCompanyId: key.companyId,
+            note: "inbound unsub@ mailto (deleted prospect)",
+          });
+        }
+      } finally {
+        await reviewThreadSender(db, parsed, { companyId: key.companyId, prospectId: key.id });
+      }
+    }
+    return true;
+  }
+
+  if (thread && failure) {
+    await reviewThreadSender(db, parsed, thread);
+    throw failure.err;
+  }
+  return false;
+}
+
 export async function processOutreachInboundMail(
   db: Db,
   rawMime: Buffer,
@@ -283,26 +347,7 @@ export async function processOutreachInboundMail(
     }
 
     case "unsubscribe": {
-      const thread = await resolveByThreading(db, parsed);
-      if (thread) {
-        try {
-          const result = await recordOptOut(
-            db,
-            thread.companyId,
-            {
-              prospectId: thread.prospectId,
-              messageId: thread.messageId,
-              type: "unsubscribe",
-              payload: { via: "inbound_unsub_mailto" },
-            },
-            { sender: parsed.from },
-          );
-          logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "unsubscribe" });
-        } finally {
-          await reviewThreadSender(db, parsed, thread);
-        }
-        return { outcome: "unsubscribed_by_thread" };
-      }
+      if (await optOutByThread(db, parsed)) return { outcome: "unsubscribed_by_thread" };
       // No threading header (typical for a bare `mailto:unsub@` send) — the
       // suppression list is GLOBAL and keyed on the e-mail alone, so a
       // specific prospect/company match isn't required to honour the opt-out.
@@ -375,7 +420,7 @@ export async function processOutreachInboundMail(
     }
 
     case "reply": {
-      const thread = await resolveByThreading(db, parsed);
+      const thread = await resolveByThreading(db, threadingCandidates(parsed));
       if (!thread) {
         await recordUnmatchedReply(db, parsed);
         return { outcome: "reply_unmatched" };

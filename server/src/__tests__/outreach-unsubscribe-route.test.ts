@@ -5,6 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mockOutreach = vi.hoisted(() => ({
   getMessageByUnsubscribeToken: vi.fn(),
   recordOptOut: vi.fn(),
+  // RK9-1450: the case of a deleted prospect has DB tests (outreach-opt-out-deleted-db.test.ts).
+  findOptOutKeyByToken: vi.fn(async () => null),
+  recordOptOutOfDeleted: vi.fn(),
 }));
 
 vi.mock("../services/outreach/index.js", () => mockOutreach);
