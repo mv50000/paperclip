@@ -11,6 +11,7 @@ import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { createInboundRouter, extractReferencedMessageIds, type InboundEmailEvent } from "../email/inbound-router.js";
 import {
+  bouncedRecipients,
   classifyInboundOutreachMail,
   classifyDsnSeverity,
   extractOriginalMessageId,
@@ -21,6 +22,7 @@ import {
 import { parseInboundMime, type ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
 import { verifyApprovedContent } from "./approved-content.js";
+import { dsnAddress } from "./bounced-address.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
 import { openOptOutReview } from "./opt-out-review.js";
 import { getProspect, isProspectEmail } from "./prospects.js";
@@ -342,12 +344,22 @@ export async function processOutreachInboundMail(
         }
         return { outcome: "dsn_unmatched", detail: { reason: "message_not_found", originalMessageId } };
       }
-      const result = await recordEvent(db, message.companyId, {
-        prospectId: message.prospectId,
-        messageId: message.id,
-        type: severity,
-        payload: { action: fields.action, status: fields.status, diagnosticCode: fields.diagnosticCode },
-      });
+      // RK9-1440: somebody can have given the prospect a new address since the mail left.
+      const address = await dsnAddress(db, message, bouncedRecipients(parsed.text ?? "", parsed.rfc822AttachmentText));
+      if (!address && severity === "bounce_hard") {
+        logger.warn({ messageId: message.id }, "outreach inbound: a bounce of a message whose recipient may have changed");
+      }
+      const result = await recordEvent(
+        db,
+        message.companyId,
+        {
+          prospectId: message.prospectId,
+          messageId: message.id,
+          type: severity,
+          payload: { action: fields.action, status: fields.status, diagnosticCode: fields.diagnosticCode },
+        },
+        { address },
+      );
       logIfEventNotRecorded(result, { companyId: message.companyId, messageId: message.id, type: severity });
       return { outcome: "bounce_recorded", detail: { severity } };
     }

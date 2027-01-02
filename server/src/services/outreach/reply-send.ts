@@ -33,7 +33,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { normalizeEmail } from "./logic.js";
 import { buildUnsubscribeHeaders, generateMessageId } from "./message-format.js";
 import { getMessagesByRfc822Ids } from "./messages.js";
-import { MAX_SEND_ATTEMPTS, classifySmtpCode, isCountedAttempt, retryDelayMs } from "./scheduler-logic.js";
+import { MAX_SEND_ATTEMPTS, classifySmtpCode, isCountedAttempt, mailServerCode, retryDelayMs } from "./scheduler-logic.js";
 import {
   correctSharedIssue,
   errorFields,
@@ -534,7 +534,7 @@ export async function reportReplySend(
         .where(eq(rk9EmailMessages.id, id));
       return { id, status: "queued" };
     }
-    const why = `postipalvelin ei ottanut viestiä vastaan (SMTP ${report.smtpCode})`;
+    const why = `postipalvelin ei ottanut viestiä vastaan (SMTP ${mailServerCode(report.smtpCode, report.response)})`;
     return (await failReply(tx, publications, row, why, "failed_smtp", { error })) ? { id, status: "failed" } : null;
   });
 }

@@ -133,8 +133,18 @@ export async function runOutreachSender(opts: OutreachSenderOptions): Promise<vo
   /** RK9-1437: false for an older server, which does not have the clearance route. */
   let serverClears = false;
   let warnedOldServer = false;
-  /** The end of the pause after an unknown outcome. */
-  let pausedUntil = 0;
+  /**
+   * The end of the pause after an unknown outcome. RK9-1440: a new process keeps
+   * the pause. A time in the future is a wrong clock.
+   */
+  let pausedUntil = journal?.unconfirmedAt
+    ? Math.min(Date.parse(journal.unconfirmedAt), Date.now()) + UNCONFIRMED_PAUSE_MS
+    : 0;
+  if (Date.now() < pausedUntil) {
+    console.error(
+      `outreach-sender: pausing until ${new Date(pausedUntil).toISOString()}, because nobody knows whether the last mail left. Check the mail server`,
+    );
+  }
   /** Set when only a new process can go on. */
   let fatal: Error | undefined;
 

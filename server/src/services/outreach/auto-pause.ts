@@ -13,7 +13,7 @@
 // suppress via `applyEventToProspect`) — a future inbound ticket can record
 // `complaint` events itself once it adds the body heuristic; this job needs
 // no change when it does.
-import { and, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, max, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachEvents, outreachMessages, outreachSenderPauses, outreachSequences } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -105,6 +105,26 @@ async function countSent(db: Db, senderIdentity: string, since: Date): Promise<n
 }
 
 /**
+ * RK9-1440: where the count of delivery errors in a row starts: the last message that
+ * the relay took, or the last resume of a pause of any reason. The daemon goes on with
+ * the batch it holds when a pause starts, so messages fail during the pause too.
+ * Without the resume they would pause the identity again right after the repair. The
+ * rate rule still counts them, when the identity has its minimum sample.
+ */
+async function deliveryErrorRowStart(db: Db, senderIdentity: string, since: Date): Promise<Date> {
+  const [sent] = await db
+    .select({ at: max(outreachMessages.sentAt) })
+    .from(outreachMessages)
+    .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
+    .where(and(eq(outreachSequences.senderIdentity, senderIdentity), eq(outreachMessages.status, "sent")));
+  const [pause] = await db
+    .select({ at: max(outreachSenderPauses.resumedAt) })
+    .from(outreachSenderPauses)
+    .where(eq(outreachSenderPauses.senderIdentity, senderIdentity));
+  return new Date(Math.max(since.getTime(), sent?.at?.getTime() ?? 0, pause?.at?.getTime() ?? 0));
+}
+
+/**
  * SMTP 4xx failures aren't recorded as events (see `markMessageFailed` in
  * scheduler.ts — a transient reject just bumps `attempts`/`lastError`, it's
  * not a status change), so this counts `outreach_messages` rows directly:
@@ -172,7 +192,8 @@ async function countDeliveryErrors(
  *    The other count was not in that pause's `detail`, so the operator has
  *    not seen it. A resumed `delivery_error_rate` pause acknowledges the
  *    4xx rows last tried before it started (RK9-1124). `manual` (the deploy
- *    cutover) acknowledges nothing;
+ *    cutover) acknowledges nothing here; the count of errors in a row starts
+ *    again at any resume (`deliveryErrorRowStart`);
  *  - the bound is `pausedAt`, not `resumedAt`: an event recorded WHILE the
  *    identity was paused counts again after the resume (a bounce pauses
  *    only with a second one, RK9-1226 `OUTREACH_HARD_BOUNCE_MIN_COUNT`);
@@ -220,12 +241,14 @@ async function windowCounts(
     lastResumedAutoPauseStartedAt(db, senderIdentity, "delivery_error_rate"),
   ]);
 
-  const [sentCount, hardBounces, complaintCount, deliverySentCount, deliveryErrorCount] = await Promise.all([
+  const rowStart = await deliveryErrorRowStart(db, senderIdentity, deliverySince);
+  const [sentCount, hardBounces, complaintCount, deliverySentCount, deliveryErrorCount, deliveryErrorsInARow] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),
     tallyHardBounces(db, senderIdentity, rollingSince, bouncesAcknowledgedAt),
     countComplaints(db, senderIdentity, rollingSince, complaintsAcknowledgedAt),
     countSent(db, senderIdentity, deliverySince),
     countDeliveryErrors(db, senderIdentity, deliverySince, deliveryErrorsAcknowledgedAt),
+    countDeliveryErrors(db, senderIdentity, rowStart),
   ]);
 
   return {
@@ -235,6 +258,7 @@ async function windowCounts(
       complaintCount,
       deliveryErrorCount,
       deliveryAttemptCount: deliverySentCount + deliveryErrorCount,
+      deliveryErrorsInARow,
     },
     hardBounces,
   };

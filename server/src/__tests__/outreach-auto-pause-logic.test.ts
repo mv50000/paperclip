@@ -14,6 +14,7 @@ const CLEAN: OutreachAutoPauseWindowCounts = {
   complaintCount: 0,
   deliveryErrorCount: 0,
   deliveryAttemptCount: 0,
+  deliveryErrorsInARow: 0,
 };
 
 describe("evaluateAutoPause", () => {
@@ -94,6 +95,13 @@ describe("evaluateAutoPause", () => {
       deliveryErrorCount: OUTREACH_AUTO_PAUSE_MIN_SAMPLE - 1,
     });
     expect(decision.shouldPause).toBe(false);
+  });
+
+  // RK9-1440
+  it("pauses on three delivery errors in a row, without a minimum sample", () => {
+    const errors = (n: number) => evaluateAutoPause({ ...CLEAN, deliveryAttemptCount: 5, deliveryErrorCount: n, deliveryErrorsInARow: n });
+    expect(errors(2).shouldPause).toBe(false);
+    expect(errors(3)).toMatchObject({ shouldPause: true, reason: "delivery_error_rate", detail: { deliveryErrorsInARow: 3 } });
   });
 
   it("checks the hard-bounce rate before the delivery-error rate", () => {

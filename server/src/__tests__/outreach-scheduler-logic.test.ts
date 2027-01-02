@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_SEND_ATTEMPTS,
   classifySmtpCode,
+  mailServerCode,
   effectiveDailyCap,
   isWithinSendWindow,
   jitterMs,
@@ -101,6 +102,17 @@ describe("classifySmtpCode", () => {
     expect(classifySmtpCode(499)).toBe("retry");
     expect(classifySmtpCode(550)).toBe("bounce_hard");
     expect(classifySmtpCode(599)).toBe("bounce_hard");
+  });
+});
+
+describe("mailServerCode", () => {
+  it.each([
+    [451, "(SMTP code 554) 554 5.7.1 Relay access denied", 554],
+    [451, "451 4.3.0 try later", 451],
+    [550, "550 5.1.1 unknown (SMTP code 554)", 550],
+    [451, "(SMTP code NaN) ?", 451],
+  ])("%i with %j is %i", (smtpCode, response, expected) => {
+    expect(mailServerCode(smtpCode, response)).toBe(expected);
   });
 });
 

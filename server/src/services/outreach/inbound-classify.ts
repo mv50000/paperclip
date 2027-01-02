@@ -325,6 +325,30 @@ export function parseDeliveryStatusFields(text: string): DeliveryStatusFields {
   };
 }
 
+const MAX_BOUNCED_RECIPIENTS = 10;
+const MAX_ADDRESS_LINE_CHARS = 400;
+
+/**
+ * RK9-1440: the addresses that a DSN gives for the mail that bounced: `To:` of the
+ * returned mail, and `Original-Recipient` and `Final-Recipient` of the report
+ * ("rfc822; info@firma.fi"). The sender of the DSN writes them, so prove an address
+ * before you act on it (`dsnAddress`).
+ */
+export function bouncedRecipients(text: string, rfc822AttachmentText: string | null): string[] {
+  const header = (rfc822AttachmentText ?? "").split(/\r?\n\r?\n/, 1)[0].replace(/\r?\n[ \t]+/g, " ");
+  const lines = [
+    ...header.matchAll(/^To:(.*)$/gim),
+    // `^` matches after U+2028 too. Without the limit, a hostile text of these takes minutes (O(n^2)).
+    ...text.matchAll(/^(?:Original|Final)-Recipient:[^;\r\n\u2028\u2029]{0,40};(.*)$/gim),
+  ].slice(0, MAX_BOUNCED_RECIPIENTS);
+  const addresses = lines.flatMap(([, value]) => {
+    if (value.length > MAX_ADDRESS_LINE_CHARS) return [];
+    const address = (/<([^<>]*)>/.exec(value)?.[1] ?? value).trim();
+    return address.includes("@") ? [address] : [];
+  });
+  return [...new Set(addresses)];
+}
+
 /**
  * `failed` with a `5.x.x` status (or no status at all — Postfix's own
  * `failed` DSNs are always terminal) is a hard bounce; `delayed`, or a

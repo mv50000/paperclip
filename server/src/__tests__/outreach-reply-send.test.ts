@@ -36,6 +36,7 @@ import { recordEvent } from "../services/outreach/events.ts";
 import { buildOutreachDigest, collectOutreachPrometheusMetrics } from "../services/outreach/metrics.ts";
 import { markReplyBounced } from "../services/outreach/reply-send.ts";
 import { listSendQueue } from "../services/outreach/scheduler.ts";
+import { toSendReport } from "../services/outreach/sender-daemon.ts";
 import { addOutreachSuppression } from "../services/outreach/suppressions.ts";
 import { waitForBlockedQuery } from "./helpers/blocked-query.ts";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.ts";
@@ -365,6 +366,14 @@ describe("answer to an outreach reply", () => {
       expect((await report(id, busy)).body.status).toBe("failed");
       expect(await queue()).toEqual([]);
       expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 421")]);
+    });
+
+    // RK9-1440: the daemon sends a 5xx that is not about the recipient as 451.
+    it("names the code that the mail server gave, on the issue", async () => {
+      const { id, parent } = await queued();
+      const denied = toSendReport({ ok: false, code: 554, response: "554 5.7.1 <a@example.com>: Relay access denied" });
+      for (const status of ["queued", "queued", "failed"]) expect((await report(id, denied)).body.status).toBe(status);
+      expect(await comments(parent.issueId!)).toEqual([expect.stringContaining("SMTP 554")]);
     });
 
     // RK9-1433: the answer took its quota when it was queued.

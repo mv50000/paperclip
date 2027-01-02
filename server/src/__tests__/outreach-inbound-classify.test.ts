@@ -8,6 +8,7 @@ import {
   isAuthenticatedSender,
   isDeliveryStatusNotification,
   isSelfLoop,
+  bouncedRecipients,
   parseDeliveryStatusFields,
 } from "../services/outreach/inbound-classify.js";
 
@@ -430,6 +431,35 @@ describe("parseDeliveryStatusFields / classifyDsnSeverity", () => {
 
   it("falls back to action=failed when no status code is present", () => {
     expect(classifyDsnSeverity({ action: "failed", status: null, diagnosticCode: null })).toBe("bounce_hard");
+  });
+});
+
+// RK9-1440
+describe("bouncedRecipients", () => {
+  it("reads the recipient of a real DSN", async () => {
+    const parsed = await parseInboundMime(dsnFixture("failed", "5.1.1"));
+    expect(bouncedRecipients(parsed.text ?? "", parsed.rfc822AttachmentText)).toContain("nosuch@example.com");
+  });
+
+  it("gives every address once, and the one of the returned mail first", () => {
+    const text = [
+      "Original-Recipient: rfc822;info@firma.fi",
+      "Final-Recipient: RFC822; <matti@firma.fi>",
+      "Final-Recipient: x-unix; /var/mail/matti",
+      "To: quoted@else.fi",
+    ].join("\r\n");
+    const returned = "Subject: x\r\nTo: Firma Oy\r\n <Info@firma.fi>\r\n\r\nTo: body@else.fi";
+    expect(bouncedRecipients(text, returned)).toEqual(["Info@firma.fi", "info@firma.fi", "matti@firma.fi"]);
+    expect(bouncedRecipients("Delivery failed.", null)).toEqual([]);
+  });
+
+  it("stays fast and short on a hostile DSN", () => {
+    const text = `Final-Recipient: rfc822;${" ".repeat(200_000)}\r\n`.repeat(3) + "Final-Recipient: rfc822; a@b.fi\r\n".repeat(20_000);
+    const start = performance.now();
+    expect(bouncedRecipients(text, `To: ${"<".repeat(200_000)}`)).toEqual(["a@b.fi"]);
+    // Each of these starts a line for `^`, but not for a class that stops only at CR and LF.
+    expect(bouncedRecipients("Final-Recipient:\u2028".repeat(200_000), null)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });
 

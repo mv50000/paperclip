@@ -477,6 +477,8 @@ describe("runOutreachSender", () => {
     const file = () => path.join(dir, "send-journal.jsonl");
     /** As after a crash: nothing but the file is left. */
     const restart = () => openSendJournal(dir);
+    /** As `restart`, but the pause after an unknown outcome (RK9-1440) is over. */
+    const afterThePause = (): SendJournal => ({ ...restart(), unconfirmedAt: undefined });
 
     beforeEach(() => {
       dir = mkdtempSync(path.join(tmpdir(), "outreach-journal-"));
@@ -499,9 +501,29 @@ describe("runOutreachSender", () => {
 
     it("treats a crash during the handover as a mail that may have left", async () => {
       restart().handover("m1");
-      const { posted, sends } = await run([["m1"], []], [], [], { journal: restart() });
+      const { posted, sends } = await run([["m1"], []], [], [], { journal: afterThePause() });
       expect(sends).toBe(0);
       expect(posted).toEqual([unconfirmed("m1"), unconfirmed("m1")]);
+    });
+
+    // RK9-1440: a Postfix that hangs does the same to the next mail.
+    it("keeps the pause after an unknown outcome when a new process starts, but not for longer", async () => {
+      const start = Date.now();
+      await run([["m1"], []], [], [LOST_REPLY], { journal: restart() });
+      let now = start + UNCONFIRMED_PAUSE_MS / 2;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const pollTimes: number[] = [];
+        const onSleep = () => void (now += UNCONFIRMED_PAUSE_MS / 10);
+        const next = await run([["m2"], []], [], [], { journal: restart(), onPoll: () => pollTimes.push(now), onSleep });
+        expect(next.posted).toEqual([sent("m2")]);
+        expect(pollTimes[0]).toBeGreaterThanOrEqual(start + UNCONFIRMED_PAUSE_MS);
+        expect(pollTimes[0]).toBeLessThan(start + UNCONFIRMED_PAUSE_MS * 1.2);
+        // The mail stays in the journal, and it stops nothing later.
+        expect((await run([["m3"], []], [], [], { journal: restart() })).sleeps).toEqual([7]);
+      } finally {
+        clock.mockRestore();
+      }
     });
 
     it("sends a mail again after a reported failure, and repeats an unreported one first", async () => {
@@ -579,7 +601,7 @@ describe("runOutreachSender", () => {
       const journal = restart();
       await expect(run([["m1", "m2"], []], Array(100).fill(400), [], { journal, clearance })).rejects.toThrow(JournalReplacedError);
       expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("the next process reports these: m1 (sent)");
-      const { posted, steps } = await run([["m1", "m2"], []], [], [], { journal: restart(), clearance: () => Response.json({ send: true }) });
+      const { posted, steps } = await run([["m1", "m2"], []], [], [], { journal: afterThePause(), clearance: () => Response.json({ send: true }) });
       expect(steps.filter((step) => step.startsWith("send"))).toEqual(["send m2"]);
       expect(posted).toContainEqual(sent("m1"));
     });
@@ -686,6 +708,42 @@ describe("runOutreachSender", () => {
       if (!restarts) return;
       const next = await run([["m1"], []], [], [], { journal: restart() });
       expect(next).toMatchObject({ sends: 1, posted: [sent("m1")] });
+    });
+
+    // RK9-1440
+    const failFsync = (times: number) => {
+      const fsync = vi.spyOn(fs, "fsyncSync");
+      for (let i = 0; i < times; i += 1) {
+        fsync.mockImplementationOnce(() => {
+          throw new Error("EIO");
+        });
+      }
+      return fsync;
+    };
+
+    it("takes the handover back at once, so that a sudden death right after the disk failure loses nothing", () => {
+      const journal = restart();
+      const fsync = failFsync(1);
+      expect(() => journal.handover("m1")).toThrow("EIO");
+      fsync.mockRestore();
+      // No check in between, as after a SIGKILL.
+      expect(restart()).toMatchObject({ finished: new Map(), unreported: new Map(), unconfirmedAt: undefined });
+    });
+
+    it("writes the correction again at the next check when the disk did not take it", () => {
+      const journal = restart();
+      const fsync = failFsync(3);
+      expect(() => journal.handover("m1")).toThrow("EIO");
+      // The disk still fails, so the daemon must hold the sending.
+      expect(() => journal.verify()).toThrow("EIO");
+      const before = readFileSync(file(), "utf8");
+      journal.verify();
+      const after = readFileSync(file(), "utf8");
+      expect(after.length).toBeGreaterThan(before.length);
+      journal.verify();
+      expect(readFileSync(file(), "utf8")).toBe(after);
+      fsync.mockRestore();
+      expect(restart().unreported).toEqual(new Map());
     });
 
     it("does not lose an open report when the file is removed and the process then dies", async () => {

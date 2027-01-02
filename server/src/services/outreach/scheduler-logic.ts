@@ -80,6 +80,16 @@ export function classifySmtpCode(code: number): SmtpOutcome {
   return "bounce_hard";
 }
 
+/**
+ * RK9-1440: the code that the mail server gave, for a person to read. The daemon
+ * sends a 5xx that is not about the recipient as 451, with the real code first in
+ * the text (`toSendReport`).
+ */
+export function mailServerCode(smtpCode: number, response: string): number {
+  const original = /^\(SMTP code (\d{3})\)/.exec(response)?.[1];
+  return original ? Number(original) : smtpCode;
+}
+
 /** Backoff delay before the next retry, given attempts-so-far (1-indexed). */
 export function retryDelayMs(attempts: number): number {
   const index = Math.min(Math.max(attempts, 1), RETRY_DELAYS_MS.length) - 1;

@@ -86,9 +86,12 @@ Rules (`services/outreach/auto-pause-logic.ts`, pure, unit-tested):
    below.
 3. **SMTP 4xx delivery-error rate >20%** in the last 24h, once ≥10 attempts →
    pause (`delivery_error_rate`).
+4. **Three messages with an SMTP 4xx since the last delivered one and the last resume**, in
+   the last 24h and without a minimum sample → pause (`delivery_error_rate`, RK9-1440). Our own Postfix
+   gives these codes, so it is a fault of ours and not of the recipients.
 
 Checked in that order (a single complaint is a compliance signal
-regardless of volume; the two rate rules need a minimum sample so 1/1 or 1/3
+regardless of volume; rules 2 and 3 need a minimum sample so 1/1 or 1/3
 doesn't read as "100% bounced"). `OUTREACH_AUTO_PAUSE_MIN_SAMPLE = 10`, well
 below the AC's own test scenario (3 hard bounces / 100 sent = 3%).
 
@@ -190,6 +193,8 @@ identity again, and the operator had to wait for the bounce to age out (the
   `updatedAt`, which every retry bumps). Before this the queued rows that
   tripped the pause tripped it again on the next tick. A row that takes
   another 4xx after the resume counts again.
+- Rule 4 starts its count again at any resume, whatever the reason of the pause
+  (RK9-1440). The next point is about rules 1-3.
 - Resuming a `manual` pause (the deploy cutover) acknowledges nothing. The
   filter is the pause `reason`; a board user who pauses by hand with an
   automatic reason gets the automatic behaviour on resume.

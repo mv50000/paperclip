@@ -20,7 +20,7 @@ import {
 import { createOutreachEventSchema } from "@paperclipai/shared";
 import { runOutreachAutoPauseCheck } from "../services/outreach/auto-pause.js";
 import { computeApprovedContentHash } from "../services/outreach/approved-content.js";
-import { describeBounceReason, displayOrgName } from "../services/outreach/bounces.js";
+import { describeBounceReason, displayOrgName, tallyHardBounces } from "../services/outreach/bounces.js";
 import { verifiedDkimDomain } from "../services/outreach/inbound-classify.js";
 import { processOutreachInboundMail } from "../services/outreach/inbound.js";
 import {
@@ -37,7 +37,7 @@ const SUBJECT = "Puhelinnumero ei näy puhelimella";
 
 const mime = (lines: string[]) => Buffer.from(lines.join("\r\n"), "utf-8");
 
-function dsn(rfc822Id: string, diagnostic?: string): Buffer {
+function dsn(rfc822Id: string, diagnostic?: string, { to, finalRecipient }: { to?: string; finalRecipient?: string } = {}): Buffer {
   return mime([
     "From: MAILER-DAEMON@mail.example.com",
     `To: ${IDENTITY}`,
@@ -53,6 +53,7 @@ function dsn(rfc822Id: string, diagnostic?: string): Buffer {
     "--AAA",
     "Content-Type: message/delivery-status",
     "",
+    ...(finalRecipient ? [`Final-Recipient: rfc822; ${finalRecipient}`] : []),
     "Action: failed",
     "Status: 5.0.0",
     ...(diagnostic ? [`Diagnostic-Code: ${diagnostic}`] : []),
@@ -60,6 +61,7 @@ function dsn(rfc822Id: string, diagnostic?: string): Buffer {
     "--AAA",
     "Content-Type: message/rfc822",
     "",
+    ...(to ? [`To: ${to}`] : []),
     `Message-ID: ${rfc822Id}`,
     "",
     "Original body",
@@ -340,6 +342,57 @@ describe("a hard bounce the recipient answered (RK9-1368)", () => {
     await db.update(outreachProspects).set({ email: "x@evil.example" }).where(eq(outreachProspects.id, a.prospectId));
     expect((await receive(reply(a.rfc822Id, { from: "x@evil.example" }))).outcome).toBe("reply_recorded");
     expect((await check()).newlyPaused).toBe(true);
+  });
+
+  // RK9-1440: a DSN can come days after the mail, and the list is permanent.
+  describe("whose address a bounce puts on the list", () => {
+    const listed = async () => (await db.select().from(outreachSuppressions)).map((entry) => entry.email);
+    const statusOf = async (id: string) =>
+      (await db.select().from(outreachProspects).where(eq(outreachProspects.id, id)))[0].status;
+    const edit = (id: string, email: string) => db.update(outreachProspects).set({ email }).where(eq(outreachProspects.id, id));
+    const dropHash = (rfc822Id: string) =>
+      db.update(outreachMessages).set({ approvedContentHash: null }).where(eq(outreachMessages.messageId, rfc822Id));
+
+    it.each<[string, Parameters<typeof dsn>[2]]>([
+      ["Final-Recipient", { finalRecipient: "Vanha@putki.example" }],
+      ["To of the returned mail", { to: "vanha@putki.example", finalRecipient: "matti@muualla.example" }],
+    ])("the old one after an edit, when the DSN names it in %s", async (_name, names) => {
+      const { prospectId, rfc822Id } = await sendTo("Putki Oy", "vanha@putki.example");
+      await edit(prospectId, "uusi@putki.example");
+      expect((await receive(dsn(rfc822Id, undefined, names))).outcome).toBe("bounce_recorded");
+      expect(await listed()).toEqual(["vanha@putki.example"]);
+      expect(await statusOf(prospectId)).toBe("in_sequence");
+    });
+
+    it.each<[string, Parameters<typeof dsn>[2]]>([
+      ["names nobody", {}],
+      ["names somebody that we did not write to", { to: "uhri@toinen.example", finalRecipient: "uhri@toinen.example" }],
+      ["names the new one, which a stranger can do", { to: "uusi@putki.example", finalRecipient: "uusi@putki.example" }],
+    ])("nobody's after an edit, when the DSN %s, but the bounce still counts", async (_name, names) => {
+      const { prospectId, rfc822Id } = await sendTo("Putki Oy", "vanha@putki.example");
+      await edit(prospectId, "uusi@putki.example");
+      expect((await receive(dsn(rfc822Id, undefined, names))).outcome).toBe("bounce_recorded");
+      expect(await listed()).toEqual([]);
+      expect(await statusOf(prospectId)).toBe("in_sequence");
+      expect((await tallyHardBounces(db, IDENTITY, new Date(0), null)).countedIds).toHaveLength(1);
+    });
+
+    it("the present one without an edit, also when the DSN names where it was forwarded", async () => {
+      const { prospectId, rfc822Id } = await sendTo("Putki Oy", "info@putki.example");
+      await receive(dsn(rfc822Id, undefined, { finalRecipient: "matti@muualla.example" }));
+      expect(await listed()).toEqual(["info@putki.example"]);
+      expect(await statusOf(prospectId)).toBe("bounced");
+    });
+
+    it("the present one of a message without a hash only when the DSN names it", async () => {
+      const named = await sendTo("Nimetty Oy", "info@nimetty.example");
+      const other = await sendTo("Toinen Oy", "info@toinen.example");
+      await dropHash(named.rfc822Id);
+      await dropHash(other.rfc822Id);
+      await receive(dsn(named.rfc822Id, undefined, { finalRecipient: "INFO@nimetty.example" }));
+      await receive(dsn(other.rfc822Id, undefined, { finalRecipient: "vanha@toinen.example" }));
+      expect(await listed()).toEqual(["info@nimetty.example"]);
+    });
   });
 
   it("after a resume, an answered new bounce does not count and two unanswered ones do", async () => {
