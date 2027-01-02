@@ -5,14 +5,21 @@
 # Env:
 #   SLACK_WEBHOOK_URL  Optional webhook (jos ei, tulostaa vain stdoutiin)
 #   LOOKBACK_DAYS      Aikaikkuna kustannustietoihin (default 1)
+#   DATABASE_URL       Pakollinen: postgres://user:password@host[:port]/db (RK9-1055, ei oletussalasanaa)
 
 set -euo pipefail
 
+# Yhteys DATABASE_URL:sta repon scripts/lib-pg-url.sh:n kautta: salasana kulkee psql:lle ympäristössä,
+# ei argv:ssä (RK9-307). Ilman kelvollista DATABASE_URLia lopetetaan koodilla 2.
+# shellcheck source=../../../scripts/lib-pg-url.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../scripts/lib-pg-url.sh"
+[ -n "${DATABASE_URL:-}" ] || { echo "cost-summary: DATABASE_URL puuttuu (RK9-1055: ei oletussalasanaa)" >&2; exit 2; }
+pg_url_env "$DATABASE_URL" >/dev/null || exit 2
+
 LOOKBACK="${LOOKBACK_DAYS:-1}"
-PGPASSWORD=paperclip
 
 # Per-yritys yhteenveto
-SUMMARY=$(PGPASSWORD=paperclip psql -h 127.0.0.1 -U paperclip -d paperclip -t -A -F'|' -c "
+SUMMARY=$(pg_with "$DATABASE_URL" psql -w -X -t -A -F'|' -c "
 SELECT c.name,
        COALESCE(SUM(a.spent_monthly_cents) FILTER (WHERE a.status NOT IN ('paused','terminated')), 0) AS company_spent_cents,
        COALESCE(SUM(a.budget_monthly_cents) FILTER (WHERE a.status NOT IN ('paused','terminated')), 0) AS company_budget_cents,
@@ -25,7 +32,7 @@ ORDER BY c.name;
 " 2>/dev/null)
 
 # Recent run summary
-RUNS=$(PGPASSWORD=paperclip psql -h 127.0.0.1 -U paperclip -d paperclip -t -A -c "
+RUNS=$(pg_with "$DATABASE_URL" psql -w -X -t -A -c "
 SELECT
   COUNT(*) FILTER (WHERE status='succeeded') AS ok,
   COUNT(*) FILTER (WHERE status='failed') AS fail,
