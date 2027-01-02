@@ -205,7 +205,7 @@ The rule now:
 
 | Mail | Result |
 |---|---|
-| Has a threading header that matches a sent message | `unsubscribe` event for that prospect. The address that the message went to goes on the list (RK9-1444). When nothing proves that address, the prospect's present one does, and a review issue opens |
+| Has a threading header that matches a sent message | `unsubscribe` event for that prospect. The address that the message went to and the prospect's present address go on the list (RK9-1444). A review issue opens when nothing proves the first address, and when the sender is not on the list after this |
 | DKIM pass, and the signing domain aligns with the `From:` domain | The address goes to the suppression list |
 | As above, but no prospect has that address | The same, and a review issue: we probably wrote to another address of the same company |
 | Anything else (no signature, another domain, a second `From:`, no sender) | No suppression. A review issue |
@@ -233,6 +233,11 @@ The rule now:
   kind, with the message id as `originId`. It opens when an opt-out names one of our
   messages and nothing proves where that message went. One message gets one issue, also
   after a human has closed it. The rules below are about the other review issues.
+- **Review issue about a sender in a thread** (RK9-1444, `reviewThreadSender`): the mail
+  has our message id, but its sender is not on the list after the opt-out. We did not write
+  to that address, and it is not the prospect's present one. The code does not list it,
+  because anybody can write a `From:`. One prospect has one open issue of this kind, and
+  another sender becomes a comment.
 - **No issue** (RK9-1391) opens in two cases only: the sender is a prospect and
   is on the suppression list, or the sender was on it before this mail and every
   prospect that the lookup finds is on it. An entry with the reason

@@ -9,6 +9,7 @@ import {
   activityLog,
   companies,
   createDb,
+  issueComments,
   issues,
   outreachEvents,
   outreachMessages,
@@ -24,6 +25,7 @@ import { buildOutreachDigest } from "../services/outreach/metrics.js";
 import { recordOptOut } from "../services/outreach/opt-out.js";
 import { OPT_OUT_REVIEW_ORIGIN_KIND } from "../services/outreach/opt-out-review.js";
 import * as prospects from "../services/outreach/prospects.js";
+import * as replySend from "../services/outreach/reply-send.js";
 import { listSendQueue, markMessageSent } from "../services/outreach/scheduler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -47,7 +49,7 @@ describe("the address of an opt-out", () => {
   }, 120_000);
 
   beforeEach(async () => {
-    for (const table of [activityLog, issues, outreachEvents, outreachMessages, outreachSequences, outreachProspects, outreachSuppressions]) {
+    for (const table of [activityLog, issueComments, issues, outreachEvents, outreachMessages, outreachSequences, outreachProspects, outreachSuppressions]) {
       await db.delete(table);
     }
   });
@@ -96,7 +98,10 @@ describe("the address of an opt-out", () => {
       ),
       { ownDomains: [DOMAIN] },
     );
-  const listed = async () => (await db.select().from(outreachSuppressions)).map((row) => [row.email, row.reason]);
+  const listed = async () =>
+    (await db.select().from(outreachSuppressions).orderBy(outreachSuppressions.email)).map((row) => [row.email, row.reason]);
+  /** NEW sorts before OLD. */
+  const both = (reason: string) => [[NEW, reason], [OLD, reason]];
   const statusOf = async (id: string) =>
     (await db.select().from(outreachProspects).where(eq(outreachProspects.id, id)))[0].status;
   const reviews = () => db.select().from(issues).where(eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND));
@@ -133,27 +138,74 @@ describe("the address of an opt-out", () => {
     const [stored] = await db.select().from(outreachMessages);
     await click(stored.unsubscribeToken);
 
-    expect(await listed()).toEqual([[OLD, "unsubscribe"]]);
+    expect(await listed()).toEqual(both("unsubscribe"));
     // The refusal holds for the prospect with the new address too.
     expect(await statusOf(prospectId)).toBe("unsubscribed");
     expect(await statusOf(other.id)).toBe("suppressed");
     expect(await reviews()).toEqual([]);
     expect(await db.select().from(outreachEvents)).toMatchObject([{ type: "unsubscribe", messageId: message.id }]);
+
+    // Nobody can go round the refusal with a new import of the present address.
+    await db.delete(outreachProspects).where(eq(outreachProspects.id, prospectId));
+    const again = await prospects.importProspects(db, companyId, [
+      { orgName: "P", email: NEW, source: "manual", legalBasis: "b2b_legitimate_interest" } as never,
+    ]);
+    expect(again).toMatchObject({ imported: 0, rejected: [{ email: NEW, reason: "suppressed" }] });
   });
 
-  it("is the same for a mail to unsub@ in the thread, and for an event of the board", async () => {
-    const byMail = await seed({ recipientEmail: OLD });
-    await edit(byMail.prospectId);
-    expect((await mailTo("somebody@else.example", byMail.message.messageId)).outcome).toBe("unsubscribed_by_thread");
-    expect(await listed()).toEqual([[OLD, "unsubscribe"]]);
+  describe("in a mail to unsub@ in the thread, after an edit", () => {
+    it.each([["the address of the mail", OLD], ["the present address", NEW]])("needs no human when %s refuses", async (_name, from) => {
+      const { prospectId, message } = await seed({ recipientEmail: OLD });
+      await edit(prospectId);
+      expect((await mailTo(from, message.messageId)).outcome).toBe("unsubscribed_by_thread");
+      expect(await listed()).toEqual(both("unsubscribe"));
+      expect(await statusOf(prospectId)).toBe("unsubscribed");
+      expect(await reviews()).toEqual([]);
+    });
 
-    await db.delete(outreachSuppressions);
-    await db.delete(outreachProspects);
+    it("asks a human about a sender that we never mailed, in one issue for the prospect", async () => {
+      const { message } = await seed({ recipientEmail: OLD });
+      await mailTo("boss@else.example", message.messageId);
+      await mailTo("boss@else.example", message.messageId);
+      await mailTo("other@third.example", message.messageId);
+      // The sender can be forged, so the address is not on the permanent list.
+      expect(await listed()).toEqual([[OLD, "unsubscribe"]]);
+      const [issue, ...others] = await reviews();
+      expect(others).toEqual([]);
+      expect(issue).toMatchObject({ companyId, status: "todo", title: "🛑 Opt-out käsin: boss@else.example" });
+      expect(issue.description).toContain("Lisää lähettäjän osoite estolistalle");
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id));
+      expect(comments).toHaveLength(1);
+      expect(comments[0].body).toContain("`other@third.example`");
+    });
+
+    it("asks no human about a sender that is on the list already", async () => {
+      const { message } = await seed({ recipientEmail: OLD });
+      await db.insert(outreachSuppressions).values({ email: "boss@else.example", reason: "manual" });
+      await mailTo("Boss@else.example", message.messageId);
+      expect(await reviews()).toEqual([]);
+    });
+  });
+
+  it("keeps the address of the mail when a later write fails", async () => {
+    const { prospectId, message } = await seed({ recipientEmail: OLD });
+    await edit(prospectId);
+    const spy = vi.spyOn(replySend, "listAnsweredAddresses").mockRejectedValueOnce(new Error("connection lost"));
+    try {
+      await click(message.unsubscribeToken);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await listed()).toEqual(both("unsubscribe"));
+  });
+
+  it("is the same for an event of the board", async () => {
     const byBoard = await seed({ recipientEmail: OLD });
     await edit(byBoard.prospectId);
     const event = { prospectId: byBoard.prospectId, messageId: byBoard.message.id, type: "complaint" as const, payload: {} };
     expect(await recordOptOut(db, companyId, event)).toMatchObject({ ok: true, prospectStatus: "unsubscribed" });
-    expect(await listed()).toEqual([[OLD, "complaint"]]);
+    expect(await listed()).toEqual(both("complaint"));
     expect(await reviews()).toEqual([]);
   });
 
@@ -170,7 +222,7 @@ describe("the address of an opt-out", () => {
       const { prospectId, message } = await seed();
       await edit(prospectId);
       await mailTo(`Matti <${OLD}>`, message.messageId);
-      expect(await listed()).toEqual([[OLD, "unsubscribe"]]);
+      expect(await listed()).toEqual(both("unsubscribe"));
       expect(await statusOf(prospectId)).toBe("unsubscribed");
       expect(await reviews()).toEqual([]);
     });
@@ -201,7 +253,10 @@ describe("the address of an opt-out", () => {
       await edit(prospectId);
       await mailTo("victim@elsewhere.example", message.messageId);
       expect(await listed()).toEqual([[NEW, "unsubscribe"]]);
-      const [issue] = await reviews();
+      // Two questions: where did the mail go, and is the sender real?
+      const open = await reviews();
+      expect(open).toHaveLength(2);
+      const issue = open.find((row) => row.originId === message.id)!;
       expect(issue.description).toContain("epäluotettava): `victim@elsewhere.example`");
     });
 

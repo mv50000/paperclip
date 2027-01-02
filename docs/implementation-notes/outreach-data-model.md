@@ -87,7 +87,8 @@ new ──(manual review)──▶ approved ──(sender, RK9-196)──▶ in_
 - An event of a message is about the address that the message went to
   (RK9-1439, RK9-1440, RK9-1444). When somebody has edited the prospect's address
   since, a `bounce_hard` leaves the status as it is. An `unsubscribe` or a
-  `complaint` changes it, because the refusal is about our mail to this prospect.
+  `complaint` changes it, because the refusal is about our mail to this prospect. Such a
+  refusal also lists the prospect's present address, so a new import cannot go round it.
 - `bounce_soft` and `dsn` are recorded but change nothing; repeated soft
   bounces are a policy question for the sender ticket.
 - `recordEvent` is three autocommit statements; the suppression row is

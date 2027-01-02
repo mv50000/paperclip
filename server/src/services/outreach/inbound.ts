@@ -25,7 +25,7 @@ import { verifyApprovedContent } from "./approved-content.js";
 import { dsnAddress } from "./bounced-address.js";
 import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
 import { recordOptOut } from "./opt-out.js";
-import { openOptOutReview } from "./opt-out-review.js";
+import { openOptOutReview, reviewThreadSender } from "./opt-out-review.js";
 import { getProspect, isProspectEmail } from "./prospects.js";
 import { findOutreachThreadByAnswer, markReplyBounced } from "./reply-send.js";
 import { recordEvent } from "./events.js";
@@ -285,18 +285,22 @@ export async function processOutreachInboundMail(
     case "unsubscribe": {
       const thread = await resolveByThreading(db, parsed);
       if (thread) {
-        const result = await recordOptOut(
-          db,
-          thread.companyId,
-          {
-            prospectId: thread.prospectId,
-            messageId: thread.messageId,
-            type: "unsubscribe",
-            payload: { via: "inbound_unsub_mailto" },
-          },
-          { sender: parsed.from },
-        );
-        logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "unsubscribe" });
+        try {
+          const result = await recordOptOut(
+            db,
+            thread.companyId,
+            {
+              prospectId: thread.prospectId,
+              messageId: thread.messageId,
+              type: "unsubscribe",
+              payload: { via: "inbound_unsub_mailto" },
+            },
+            { sender: parsed.from },
+          );
+          logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "unsubscribe" });
+        } finally {
+          await reviewThreadSender(db, parsed, thread);
+        }
         return { outcome: "unsubscribed_by_thread" };
       }
       // No threading header (typical for a bare `mailto:unsub@` send) — the

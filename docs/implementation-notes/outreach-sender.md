@@ -96,8 +96,8 @@ failure is logged, never surfaced to the prospect. `List-Unsubscribe` /
 (`message-format.ts#buildUnsubscribeHeaders`) so a compliant mail client can
 unsubscribe without ever visiting the link.
 
-The opt-out is about the address that the mail went to, not about the prospect's
-present one (RK9-1444 addendum).
+The opt-out is about the address that the mail went to. The prospect's present address
+goes on the list too (RK9-1444 addendum).
 
 The HTTPS link is the only target in `List-Unsubscribe` since RK9-272. Before
 that, the header also had `mailto:unsub@<domain>`, which depends on the sender's
@@ -602,8 +602,14 @@ on the permanent list, and the person who refused was not on it.
 - When nothing proves the address, the present one goes on the list, and a human gets a
   review issue with the steps to find the old one. One message gets one issue, also when
   the link is opened again after the issue was closed.
-- The prospect becomes `unsubscribed` in every case, also when the address on the list is
-  an old one. A new address does not make a person who refused contactable again.
+- **The prospect's present address goes on the list too.** Otherwise somebody could delete
+  the prospect, import it again with that address and mail it. The cost: when the edit
+  was a change to another person, that person cannot be mailed either.
+- The prospect becomes `unsubscribed` in every case. A new address does not make a person
+  who refused contactable again.
+- **The order of the writes:** the address of the mail, the present address, the addresses
+  of our answers, the event. So a failure of a later write does not lose the most certain
+  address.
 - **Our answers have the same link.** We wrote to info@, a colleague answered, and we
   answered the colleague. Nobody can tell which of the mails was clicked, so the address
   of each answer in the thread goes on the list too (`listAnsweredAddresses`).
@@ -611,6 +617,8 @@ on the permanent list, and the person who refused was not on it.
   click has the id of the message.
 - The same holds for a threaded mail to `unsub@` and for an `unsubscribe` or `complaint`
   event that the board records for a message.
+- When the sender of that mail to `unsub@` is not on the list after this, a human gets a
+  review issue (`reviewThreadSender`), see [outreach-inbound.md](outreach-inbound.md).
 
 **The cap and the window of a held queue.** Before this, only the promotion to `queued`
 checked them. Messages that a pause or a retry held over midnight then left on top of the

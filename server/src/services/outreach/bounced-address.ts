@@ -10,7 +10,7 @@ import { normalizeEmail } from "./logic.js";
 
 type OutreachMessage = typeof outreachMessages.$inferSelect;
 
-async function presentAddress(db: Db, message: OutreachMessage): Promise<string | null> {
+export async function presentAddress(db: Db, message: OutreachMessage): Promise<string | null> {
   const [prospect] = await db
     .select({ email: outreachProspects.email })
     .from(outreachProspects)

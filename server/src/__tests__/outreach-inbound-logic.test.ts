@@ -5,7 +5,7 @@ const mockEvents = vi.hoisted(() => ({ recordEvent: vi.fn() }));
 const mockSuppressions = vi.hoisted(() => ({ addOutreachSuppression: vi.fn() }));
 // RK9-1444: the choice of the address has DB tests (outreach-opt-out-address-db.test.ts).
 const mockOptOut = vi.hoisted(() => ({ recordOptOut: vi.fn() }));
-const mockOptOutReview = vi.hoisted(() => ({ openOptOutReview: vi.fn() }));
+const mockOptOutReview = vi.hoisted(() => ({ openOptOutReview: vi.fn(), reviewThreadSender: vi.fn() }));
 const mockInboundRouter = vi.hoisted(() => ({
   createInboundRouter: vi.fn(),
   extractReferencedMessageIds: vi.fn(),
@@ -268,7 +268,24 @@ describe("processOutreachInboundMail", () => {
       expect.objectContaining({ type: "unsubscribe", messageId: "msg-1" }),
       { sender: "prospect@example.com" },
     );
+    expect(mockOptOutReview.reviewThreadSender).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ from: "prospect@example.com" }),
+      expect.objectContaining({ companyId: "company-1", prospectId: "prospect-1" }),
+    );
     expect(mockSuppressions.addOutreachSuppression).not.toHaveBeenCalled();
+  });
+
+  it("looks at the sender of a threaded opt-out also when its record fails (RK9-1444)", async () => {
+    mockInboundRouter.extractReferencedMessageIds.mockReturnValue(["<orig-1@outreach.rk9.fi>"]);
+    mockMessages.getMessagesByRfc822Ids.mockResolvedValue([
+      { id: "msg-1", companyId: "company-1", prospectId: "prospect-1", messageId: "<orig-1@outreach.rk9.fi>" },
+    ]);
+    mockOptOut.recordOptOut.mockRejectedValueOnce(new Error("connection lost"));
+    mockOptOutReview.reviewThreadSender.mockClear();
+
+    await expect(processOutreachInboundMail(fakeDb(), UNSUB_RAW, OWN_DOMAINS)).rejects.toThrow("connection lost");
+    expect(mockOptOutReview.reviewThreadSender).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to a global suppression-by-email when unsub@ has no threading header and an aligned DKIM pass (RK9-272)", async () => {
