@@ -21,6 +21,7 @@ import {
   updateOutreachMessageSchema,
   updateOutreachProspectSchema,
   updateOutreachSequenceSchema,
+  type CreateOutreachEvent,
   type OutreachEventType,
   type OutreachMessageStatus,
   type OutreachProspectStatus,
@@ -54,6 +55,7 @@ import {
   listPauseHistory,
   pauseSender,
   recordEvent,
+  recordOptOut,
   rejectMessage,
   resumeSender,
   saveProspectAudit,
@@ -537,7 +539,12 @@ export function outreachRoutes(db: Db) {
       if (req.actor.type === "agent" && SUPPRESSING_EVENT_TYPES.has(req.body.type)) {
         throw forbidden("Suppressing outreach events are restricted to board actors");
       }
-      const result = await recordEvent(db, companyId, req.body);
+      const { type } = req.body as CreateOutreachEvent;
+      // RK9-1444: an opt-out of a message is about the address that the message went to.
+      const result =
+        type === "unsubscribe" || type === "complaint"
+          ? await recordOptOut(db, companyId, { ...req.body, type })
+          : await recordEvent(db, companyId, req.body);
       if (!result.ok) {
         res.status(404).json({ error: result.reason });
         return;

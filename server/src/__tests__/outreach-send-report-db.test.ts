@@ -59,7 +59,7 @@ describe("reports of the sender daemon", () => {
         name: "s",
         senderIdentity: "rk9@outreach.example",
         active: true,
-        dailyCap: 1,
+        dailyCap: 20,
         sendWindow: { tz: "UTC", days: [1, 2, 3, 4, 5, 6, 7], startHour: 0, endHour: 24 },
       })
       .returning();
@@ -516,6 +516,7 @@ describe("reports of the sender daemon", () => {
     });
 
     it("uses the daily cap", async () => {
+      await db.update(outreachSequences).set({ dailyCap: 1 });
       const { id } = await seed("queued");
       await db.update(outreachMessages).set({ queuedAt: new Date() });
       await markMessageUnconfirmed(db, id);

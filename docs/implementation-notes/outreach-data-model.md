@@ -84,6 +84,10 @@ new ──(manual review)──▶ approved ──(sender, RK9-196)──▶ in_
 - `bounced`, `unsubscribed`, `suppressed` are **terminal and sticky**: a later
   reply does not resurrect the prospect. An opt-out on an already-terminal
   prospect still writes the suppression row.
+- An event of a message is about the address that the message went to
+  (RK9-1439, RK9-1440, RK9-1444). When somebody has edited the prospect's address
+  since, a `bounce_hard` leaves the status as it is. An `unsubscribe` or a
+  `complaint` changes it, because the refusal is about our mail to this prospect.
 - `bounce_soft` and `dsn` are recorded but change nothing; repeated soft
   bounces are a policy question for the sender ticket.
 - `recordEvent` is three autocommit statements; the suppression row is
@@ -119,6 +123,10 @@ have left. It is never sent again, and a later `sent` report can settle it (see 
   page the address was taken from.
 - Only B2B contact data is modelled (organisation, role, generic/work e-mail).
   No personal profile fields beyond `contact_name`/`role`.
+- `outreach_messages.recipient_email` (RK9-1444, migration `9019`) is the address of the
+  last handout to the sender daemon. It is personal data, and it can be an address that
+  the prospect row no longer has. It goes with the prospect: the messages are deleted
+  by cascade.
 - **Retention rule:** prospects in status `new` with `last_contacted_at IS
   NULL` and `created_at` older than `OUTREACH_PROSPECT_RETENTION_DAYS` (180)
   must be deleted. The cron that enforces it is a follow-up ticket; the

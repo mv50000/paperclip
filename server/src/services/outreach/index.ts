@@ -3,6 +3,7 @@ export * from "./prospects.js";
 export * from "./sequences.js";
 export * from "./messages.js";
 export * from "./events.js";
+export * from "./opt-out.js";
 export * from "./suppressions.js";
 export * from "./quality-gate.js";
 export * from "./enrich.js";

@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companies, emailRoutes, issueComments, issues, outreachProspects } from "@paperclipai/db";
+import { companies, emailRoutes, issueComments, issues, outreachProspects, type outreachMessages } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { allocateIssueIdentifier } from "../issue-number.js";
@@ -282,26 +282,126 @@ async function openInCompany(
     return { issueId: issue.id, created: true };
   });
 
-  if (result.created) {
-    try {
-      await logActivity(db, {
-        companyId,
-        actorType: "system",
-        actorId: "outreach-inbound",
-        action: "issue.created",
-        entityType: "issue",
-        entityId: result.issueId,
-        details: { source: "outreach.opt_out_review", reason },
-      });
-    } catch (err) {
-      // The issue is committed: the caller must not report the request as lost.
-      logger.error(
-        { err, companyId, issueId: result.issueId, reason },
-        "outreach inbound: the opt-out review issue is open, but its activity log entry failed",
-      );
-    }
-  }
+  if (result.created) await logReviewCreated(db, companyId, result.issueId, reason);
   return result.issueId;
+}
+
+async function logReviewCreated(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  reason: OptOutReviewReason | "address_not_proven",
+): Promise<void> {
+  try {
+    await logActivity(db, {
+      companyId,
+      actorType: "system",
+      actorId: "outreach-inbound",
+      action: "issue.created",
+      entityType: "issue",
+      entityId: issueId,
+      details: { source: "outreach.opt_out_review", reason },
+    });
+  } catch (err) {
+    // The issue is committed: the caller must not report the request as lost.
+    logger.error(
+      { err, companyId, issueId, reason },
+      "outreach inbound: the opt-out review issue is open, but its activity log entry failed",
+    );
+  }
+}
+
+function describeAddressReview(
+  message: typeof outreachMessages.$inferSelect,
+  orgName: string,
+  listed: string | null,
+  sender: string | undefined,
+): string {
+  const rfc822Id = message.messageId ?? "(puuttuu)";
+  return [
+    "# Opt-out-pyyntö, jonka osoite pitää tarkistaa",
+    "",
+    "Vastaanottaja kielsi viestit, mutta mikään ei todista, mihin osoitteeseen viesti lähti. Joku on ehkä muokannut prospektin osoitetta lähetyksen jälkeen. Prospekti ei saa enää viestejä, mutta vanha osoite voi puuttua estolistalta.",
+    "",
+    `- Prospekti: ${cell(orgName)}`,
+    listed
+      ? `- Estolistalla on nyt prospektin nykyinen osoite: ${cell(listed)}`
+      : "- Prospektilla ei ole nyt osoitetta, joten estolistalle EI lisätty mitään.",
+    ...(sender ? [`- Kieltoviestin lähettäjä (lähettäjän kirjoittama, epäluotettava): ${cell(sender)}`] : []),
+    `- Viesti: ${cell(message.id)}`,
+    `- Message-ID: ${cell(rfc822Id)}`,
+    `- Lähetetty: ${message.sentAt?.toISOString() ?? "(ei tiedossa)"}`,
+    "",
+    "## Mitä tehdä",
+    "",
+    "1. Hae Message-ID rk9-prodin postilokista: `sudo journalctl -u 'postfix*' | grep -F '<Message-ID>'`. Rivillä on jonotunnus.",
+    "2. Hae jonotunnuksella rivi, jossa on `to=<osoite>`. Viesti lähti siihen osoitteeseen.",
+    '3. Jos osoite on eri kuin yllä, lisää se estolistalle: `POST /api/companies/{companyId}/outreach/suppressions`, runko `{"email": "...", "reason": "unsubscribe"}`. Estolista on pysyvä.',
+    "4. Jos loki ei ulotu lähetyspäivään, hae prospektin vanha osoite tietokannan varmuuskopiosta.",
+    "5. Sulje tiketti.",
+  ].join("\n");
+}
+
+/**
+ * RK9-1444: an opt-out whose message we know, but not the address that it went to.
+ * `listed`: what went on the suppression list instead. One issue per message, also after
+ * a human has closed it: a link can be opened many times. Never throws, because the
+ * opt-out is stored already. Returns null when the issue could not be opened.
+ */
+export async function openOptOutAddressReview(
+  db: Db,
+  input: { message: typeof outreachMessages.$inferSelect; listed: string | null; sender?: string },
+): Promise<string | null> {
+  const { message, listed, sender } = input;
+  const { companyId } = message;
+  try {
+    const result = await db.transaction(async (tx) => {
+      // As in `openInCompany`: two clicks at the same time cannot open two issues.
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+      const [existing] = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND),
+            eq(issues.originId, message.id),
+            visibleIssueCondition(),
+          ),
+        )
+        .limit(1);
+      if (existing) return { issueId: existing.id, created: false };
+      const [prospect] = await tx
+        .select({ orgName: outreachProspects.orgName })
+        .from(outreachProspects)
+        .where(eq(outreachProspects.id, message.prospectId));
+      const { issueNumber, identifier } = await allocateIssueIdentifier(tx, companyId);
+      const [issue] = await tx
+        .insert(issues)
+        .values({
+          companyId,
+          issueNumber,
+          identifier,
+          title: "🛑 Opt-out käsin: tarkista, mihin osoitteeseen viesti lähti",
+          description: describeAddressReview(message, prospect?.orgName ?? "", listed, sender),
+          status: "todo",
+          priority: "high",
+          originKind: OPT_OUT_REVIEW_ORIGIN_KIND,
+          originId: message.id,
+          originFingerprint: `message:${message.id}`,
+        })
+        .returning({ id: issues.id });
+      return { issueId: issue.id, created: true };
+    });
+    if (result.created) await logReviewCreated(db, companyId, result.issueId, "address_not_proven");
+    return result.issueId;
+  } catch (err) {
+    logger.error(
+      { err, companyId, messageId: message.id },
+      "outreach opt-out: nothing proves the address of the mail, and the review issue could not be opened",
+    );
+    return null;
+  }
 }
 
 /**

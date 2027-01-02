@@ -33,7 +33,7 @@ Gauges/counters exposed:
 | `outreach_reply_total` | counter | — | Reply events recorded. |
 | `outreach_unsubscribe_total` | counter | — | Unsubscribe events recorded. |
 | `outreach_queue_depth` | gauge | — | Outreach messages with `status='queued'`, plus queued answers to prospects (RK9-1396). |
-| `outreach_queue_oldest_age_seconds` | gauge | — | RK9-1437: how long the oldest queued mail of a sender that is not paused has waited. 0 when the queue is empty. The daemon stops all sending while the server does not take one report, and it has no other way to tell. The digest warns from 3 hours on ("Lähetysjono seisoo"). |
+| `outreach_queue_oldest_age_seconds` | gauge | — | RK9-1437: how long the oldest queued mail of a sender that is not paused has waited. 0 when the queue is empty. Since RK9-1444 a cold message counts only the time in the latest opening of its send window, after the last resume, and only when the identity had cap left that day. So it does not grow while messages wait on purpose, and it keeps its value from the end of an opening to the start of the next. The daemon stops all sending while the server does not take one report, and it has no other way to tell. The digest warns from 3 hours on ("Lähetysjono seisoo"). |
 | `outreach_sender_paused` | gauge | `sender` | 1 if that identity is currently auto/manually paused. |
 | `outreach_sender_pause_bounce` | gauge | `sender`, `org`, `reason`, `answered` (`yes`/`no`) | RK9-1368: the hard bounces behind an active `hard_bounce_rate` pause, for the alert text. Value = bounces with equal labels. No series when no bounce pause is active. |
 | `outreach_approved_without_sequence` | gauge | `company` | RK9-224: `approved` messages with `sequence_id IS NULL`, or (RK9-230) whose sequence was activated and then deactivated (`active = false AND activated_at IS NOT NULL`) — the scheduler (`outreach-sender.md`) can never promote these. RK9-370: a sequence that was never activated (`activated_at IS NULL`) does not count, because creating, drafting and approving before the first activation is the normal setup order. Outside setup it should read 0; a nonzero value means a direct `POST .../messages` call bypassed sequence resolution, a sequence was deleted, or a campaign was paused on purpose — a deliberate pause raises the gauge and the digest warning until the sequence is reactivated or the messages are rejected. |
@@ -65,7 +65,7 @@ outreach_dnsbl_list_ok == 0
 # Queue backing up (nothing is draining it — sender daemon down, or everything paused)
 outreach_queue_depth > 50
 
-# The queue stands still (RK9-1437). Use `for: 1h`: right after a resume the old queue time still shows.
+# The queue stands still (RK9-1437). Use `for: 1h`: right after a resume an old answer to a prospect still shows.
 outreach_queue_oldest_age_seconds > 3 * 3600
 
 # An approved draft the scheduler can never send (RK9-224 — should never fire)
@@ -193,9 +193,14 @@ identity again, and the operator had to wait for the bounce to age out (the
   `updatedAt`, which every retry bumps). Before this the queued rows that
   tripped the pause tripped it again on the next tick. A row that takes
   another 4xx after the resume counts again.
+- A 4xx row whose last attempt was DURING a pause that has ended does not count,
+  whatever the reason of that pause (RK9-1444). The daemon goes on with the batch
+  that it holds when a pause starts, and those errors paused the identity again
+  right after the resume. While the pause runs, the rows still count.
 - Rule 4 starts its count again at any resume, whatever the reason of the pause
-  (RK9-1440). The next point is about rules 1-3.
-- Resuming a `manual` pause (the deploy cutover) acknowledges nothing. The
+  (RK9-1440).
+- Resuming a `manual` pause (the deploy cutover) acknowledges no bounce, no
+  complaint and, for rule 3, no 4xx row from before the pause. The
   filter is the pause `reason`; a board user who pauses by hand with an
   automatic reason gets the automatic behaviour on resume.
 - Residue: an event committed in the few milliseconds between a tick's

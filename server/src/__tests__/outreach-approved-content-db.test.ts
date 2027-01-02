@@ -31,7 +31,8 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 const NOW = new Date(Date.UTC(2026, 0, 13, 8, 0, 0)); // Tuesday 10:00 Europe/Helsinki
-const SEND_WINDOW = { tz: "Europe/Helsinki", days: [1, 2, 3, 4, 5], startHour: 8, endHour: 16 };
+// Always open: `listSendQueue` reads the real clock here.
+const SEND_WINDOW = { tz: "Europe/Helsinki", days: [1, 2, 3, 4, 5, 6, 7], startHour: 0, endHour: 24 };
 const UNSUB = { unsubscribeBaseUrl: "https://acme-oy.fi" };
 
 describeEmbeddedPostgres("outreach approved-content gate (real DB, RK9-475)", () => {

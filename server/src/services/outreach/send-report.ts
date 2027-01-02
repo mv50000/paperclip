@@ -16,7 +16,7 @@ export const UNDELIVERED_REPLY_ORIGIN_KIND = "outreach_reply_undelivered";
 /** RK9-1437: may the daemon send this mail right now? */
 export type SendClearance =
   | { send: true }
-  | { send: false; reason: "not_queued" | "sender_paused" | "recipient_changed" | "not_contactable" };
+  | { send: false; reason: "not_queued" | "sender_paused" | "recipient_changed" | "not_contactable" | "outside_window" };
 
 /** The frames of a stack. It starts with the message, which can have many lines and look like a frame. */
 function stackFrames({ stack, message }: Partial<Error>): string[] | undefined {
