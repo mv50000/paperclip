@@ -22,6 +22,7 @@ const mockOutreach = vi.hoisted(() => ({
   rejectMessage: vi.fn(),
   listEvents: vi.fn(),
   recordEvent: vi.fn(),
+  recordOptOut: vi.fn(),
   listOutreachSuppressions: vi.fn(),
   addOutreachSuppression: vi.fn(),
   findOutreachSuppressed: vi.fn(),
@@ -214,6 +215,7 @@ describe("outreach routes", { sequential: true }, () => {
       expect(res.status).toBe(403);
     }
     expect(mockOutreach.recordEvent).not.toHaveBeenCalled();
+    expect(mockOutreach.recordOptOut).not.toHaveBeenCalled();
 
     // Informational events are fine for agents.
     mockOutreach.recordEvent.mockResolvedValue({
@@ -244,7 +246,7 @@ describe("outreach routes", { sequential: true }, () => {
   });
 
   it("board actors can record opt-out events", async () => {
-    mockOutreach.recordEvent.mockResolvedValue({
+    mockOutreach.recordOptOut.mockResolvedValue({
       ok: true,
       event: { id: "e2", type: "unsubscribe", prospectId: "11111111-1111-1111-1111-111111111111" },
       prospectStatus: "unsubscribed",

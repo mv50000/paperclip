@@ -6,6 +6,7 @@ import {
   effectiveDailyCap,
   isWithinSendWindow,
   jitterMs,
+  latestSendPeriod,
   remainingDailyCapacity,
   retryDelayMs,
   zonedDayRange,
@@ -132,6 +133,39 @@ describe("jitterMs", () => {
     expect(jitterMs(30_000, 180_000, () => 0)).toBe(30_000);
     expect(jitterMs(30_000, 180_000, () => 0.999999)).toBeLessThan(180_000);
     expect(jitterMs(30_000, 180_000, () => 0.5)).toBe(30_000 + 0.5 * 150_000);
+  });
+});
+
+describe("latestSendPeriod", () => {
+  const period = (window: OutreachSendWindow, now: string) => {
+    const found = latestSendPeriod(window, new Date(now));
+    return found && [found.start.toISOString(), found.end.toISOString()];
+  };
+  const monday = ["2026-01-12T06:00:00.000Z", "2026-01-12T14:00:00.000Z"];
+  const tuesday = ["2026-01-13T06:00:00.000Z", "2026-01-13T14:00:00.000Z"];
+
+  it("is the opening that runs now, or the last one that ended", () => {
+    expect(period(HELSINKI_WINDOW, "2026-01-13T08:00:00Z")).toEqual(tuesday);
+    expect(period(HELSINKI_WINDOW, "2026-01-13T21:00:00Z")).toEqual(tuesday);
+    expect(period(HELSINKI_WINDOW, "2026-01-14T05:59:00Z")).toEqual(tuesday);
+    expect(period(HELSINKI_WINDOW, "2026-01-13T05:59:00Z")).toEqual(monday);
+  });
+
+  it("goes back over the weekend, and a week for a window of one day", () => {
+    const friday = ["2026-01-16T06:00:00.000Z", "2026-01-16T14:00:00.000Z"];
+    expect(period(HELSINKI_WINDOW, "2026-01-18T12:00:00Z")).toEqual(friday);
+    expect(period({ ...HELSINKI_WINDOW, days: [5] }, "2026-01-23T05:00:00Z")).toEqual(friday);
+  });
+
+  it("joins days without a break", () => {
+    const always = { tz: "UTC", days: [1, 2, 3, 4, 5, 6, 7], startHour: 0, endHour: 24 };
+    expect(period(always, "2026-01-13T01:00:00Z")).toEqual(["2026-01-06T00:00:00.000Z", "2026-01-14T00:00:00.000Z"]);
+  });
+
+  it("has the right hours on the day when the clocks change", () => {
+    const sundays = { ...HELSINKI_WINDOW, days: [7] };
+    expect(period(sundays, "2026-03-29T12:00:00Z")).toEqual(["2026-03-29T05:00:00.000Z", "2026-03-29T13:00:00.000Z"]);
+    expect(period(sundays, "2026-10-25T12:00:00Z")).toEqual(["2026-10-25T06:00:00.000Z", "2026-10-25T14:00:00.000Z"]);
   });
 });
 

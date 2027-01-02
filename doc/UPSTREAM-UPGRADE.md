@@ -32,9 +32,11 @@ Custom-migraatiot käyttävät **9000-sarjaa** (`9NNN_rk9_<feature>.sql`):
 | 9015   | Coord bus: kaikki `rk9_coord_*`-taulut (epic RK9-620) |
 | 9016   | Coord-tokenien `recall`-scope ja `recall_all`-lippu (RK9-653) |
 | 9017   | `budget_policies.unpriced_usage_policy`-oletus `allow` (RK9-701, RK9-693) |
+| 9018   | Outreach: postilaatikon SMTP-tarkistusten tulokset `outreach_mailbox_probes` (RK9-1288) |
+| 9019   | Outreach: osoite, johon viesti annettiin lähetettäväksi, `recipient_email` (RK9-1444) |
 
-Seuraava vapaa numero: **9018** (tarkistettu 2026-12-31: `packages/db/src/migrations/`
-ei sisällä 9018+-tiedostoja). Uusi fork-migraatio noudattaa lukko-odotuksen kattoa, ks. "Lukko-odotuksen katto" alla.
+Seuraava vapaa numero: **9020** (tarkistettu 2027-01-02: `packages/db/src/migrations/`
+ei sisällä 9020+-tiedostoja). Uusi fork-migraatio noudattaa lukko-odotuksen kattoa, ks. "Lukko-odotuksen katto" alla.
 
 ### `email_messages`-törmäys (RK9-317, porras 916.1)
 

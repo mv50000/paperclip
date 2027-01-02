@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companies, emailRoutes, issueComments, issues, outreachProspects } from "@paperclipai/db";
+import { companies, emailRoutes, issueComments, issues, outreachProspects, type outreachMessages } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { allocateIssueIdentifier } from "../issue-number.js";
@@ -31,7 +31,7 @@ const MAX_PROSPECTS_SHOWN = 5;
 const MAX_CELL_CHARS = 200;
 const PLAIN_ADDRESS_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+$/;
 
-export type OptOutReviewReason = "unauthenticated" | "no_sender" | "sender_not_a_prospect";
+export type OptOutReviewReason = "unauthenticated" | "no_sender" | "sender_not_a_prospect" | "sender_not_in_thread";
 
 const REASON_TEXT: Record<OptOutReviewReason, string> = {
   unauthenticated:
@@ -39,6 +39,8 @@ const REASON_TEXT: Record<OptOutReviewReason, string> = {
   no_sender: "Viestissä ei ole luettavaa lähettäjää. Mitään EI lisätty estolistalle.",
   sender_not_a_prospect:
     "Lähettäjä todennettiin ja lisättiin estolistalle, mutta osoite ei ole kenenkään prospektin osoite. Olemme luultavasti kirjoittaneet toiseen osoitteeseen, joka EI ole estolistalla.",
+  sender_not_in_thread:
+    "Pyyntö kuuluu viestiketjuumme, mutta lähettäjän osoite EI ole estolistalla. Se ei ole osoite, johon kirjoitimme, eikä prospektin nykyinen osoite. Lähettäjä voi olla väärennetty, joten osoitetta ei lisätty automaattisesti. (Sama tiketti syntyy, jos opt-outin kirjaus epäonnistui. Tarkista siksi, että prospektin tila on `unsubscribed`.)",
 };
 
 type ProspectMatch = {
@@ -154,10 +156,13 @@ function describeRequest(
   ].join("\n");
 }
 
-function buildDescription(details: string, hasOpenProspects: boolean): string {
-  const step = hasOpenProspects
-    ? "Lisää estolistalle ne tässä ja kommenteissa luetellut prospektien osoitteet, joita pyyntö koskee"
-    : "Etsi prospekteista osoite, jota pyyntö voi koskea (nimi, aihe, yritys). Jos se löytyy, lisää se estolistalle";
+function buildDescription(reason: OptOutReviewReason, details: string, hasOpenProspects: boolean): string {
+  const fromThread = reason === "sender_not_in_thread";
+  const step = fromThread
+    ? "Lisää lähettäjän osoite estolistalle, jos pyyntö voi olla aito (esimerkiksi sama yritys tai tuttu nimi)"
+    : hasOpenProspects
+      ? "Lisää estolistalle ne tässä ja kommenteissa luetellut prospektien osoitteet, joita pyyntö koskee"
+      : "Etsi prospekteista osoite, jota pyyntö voi koskea (nimi, aihe, yritys). Jos se löytyy, lisää se estolistalle";
   return [
     "# Opt-out-pyyntö, joka vaatii käsittelyn käsin",
     "",
@@ -167,7 +172,9 @@ function buildDescription(details: string, hasOpenProspects: boolean): string {
     "",
     "1. Lue myös kommentit. Tiketti kokoaa useita pyyntöjä, ja aito pyyntö voi olla kommentissa, vaikka ensimmäinen pyyntö olisi väärennetty.",
     `2. ${step}: \`POST /api/companies/{companyId}/outreach/suppressions\`, runko \`{"email": "...", "reason": "unsubscribe"}\`. Estolista on pysyvä.`,
-    "3. Älä lisää osoitetta, joka ei ole prospektin. Jos mikään ei täsmää, viesti on luultavasti roskapostia.",
+    fromThread
+      ? "3. Jos osaat sanoa, että lähettäjä on väärennetty, älä lisää osoitetta."
+      : "3. Älä lisää osoitetta, joka ei ole prospektin. Jos mikään ei täsmää, viesti on luultavasti roskapostia.",
     "4. Sulje tiketti.",
     "",
     "Viestin runkoa ei tallenneta.",
@@ -196,11 +203,17 @@ function prospectFingerprint(email: string, reason: OptOutReviewReason, prospect
 async function openInCompany(
   db: Db,
   companyId: string,
-  input: { email: string; parsed: ParsedInboundMail; reason: OptOutReviewReason; prospects: ProspectMatch[] },
+  input: {
+    email: string;
+    parsed: ParsedInboundMail;
+    reason: OptOutReviewReason;
+    prospects: ProspectMatch[];
+    fingerprint?: string;
+  },
 ): Promise<string> {
   const { email, parsed, reason, prospects } = input;
   const known = prospects.length > 0;
-  const fingerprint = prospectFingerprint(email, reason, prospects) ?? email;
+  const fingerprint = input.fingerprint ?? prospectFingerprint(email, reason, prospects) ?? email;
 
   const stillOpen = and(
     eq(issues.companyId, companyId),
@@ -271,7 +284,7 @@ async function openInCompany(
         title: shared
           ? "🛑 Opt-out käsin: tuntemattomia lähettäjiä, katso myös kommentit"
           : `🛑 Opt-out käsin: ${sender}`,
-        description: buildDescription(describeRequest(reason, parsed, prospects), prospects.some((p) => !p.listed)),
+        description: buildDescription(reason, describeRequest(reason, parsed, prospects), prospects.some((p) => !p.listed)),
         status: "todo",
         priority: "high",
         originKind: OPT_OUT_REVIEW_ORIGIN_KIND,
@@ -282,26 +295,161 @@ async function openInCompany(
     return { issueId: issue.id, created: true };
   });
 
-  if (result.created) {
-    try {
-      await logActivity(db, {
-        companyId,
-        actorType: "system",
-        actorId: "outreach-inbound",
-        action: "issue.created",
-        entityType: "issue",
-        entityId: result.issueId,
-        details: { source: "outreach.opt_out_review", reason },
-      });
-    } catch (err) {
-      // The issue is committed: the caller must not report the request as lost.
-      logger.error(
-        { err, companyId, issueId: result.issueId, reason },
-        "outreach inbound: the opt-out review issue is open, but its activity log entry failed",
-      );
-    }
-  }
+  if (result.created) await logReviewCreated(db, companyId, result.issueId, reason);
   return result.issueId;
+}
+
+async function logReviewCreated(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  reason: OptOutReviewReason | "address_not_proven",
+): Promise<void> {
+  try {
+    await logActivity(db, {
+      companyId,
+      actorType: "system",
+      actorId: "outreach-inbound",
+      action: "issue.created",
+      entityType: "issue",
+      entityId: issueId,
+      details: { source: "outreach.opt_out_review", reason },
+    });
+  } catch (err) {
+    // The issue is committed: the caller must not report the request as lost.
+    logger.error(
+      { err, companyId, issueId, reason },
+      "outreach inbound: the opt-out review issue is open, but its activity log entry failed",
+    );
+  }
+}
+
+function describeAddressReview(
+  message: typeof outreachMessages.$inferSelect,
+  orgName: string,
+  listed: string | null,
+  sender: string | undefined,
+): string {
+  const rfc822Id = message.messageId ?? "(puuttuu)";
+  return [
+    "# Opt-out-pyyntö, jonka osoite pitää tarkistaa",
+    "",
+    "Vastaanottaja kielsi viestit, mutta mikään ei todista, mihin osoitteeseen viesti lähti. Joku on ehkä muokannut prospektin osoitetta lähetyksen jälkeen. Prospekti ei saa enää viestejä, mutta vanha osoite voi puuttua estolistalta.",
+    "",
+    `- Prospekti: ${cell(orgName)}`,
+    listed
+      ? `- Estolistalla on nyt prospektin nykyinen osoite: ${cell(listed)}`
+      : "- Prospektilla ei ole nyt osoitetta, joten estolistalle EI lisätty mitään.",
+    ...(sender ? [`- Kieltoviestin lähettäjä (lähettäjän kirjoittama, epäluotettava): ${cell(sender)}`] : []),
+    `- Viesti: ${cell(message.id)}`,
+    `- Message-ID: ${cell(rfc822Id)}`,
+    `- Lähetetty: ${message.sentAt?.toISOString() ?? "(ei tiedossa)"}`,
+    "",
+    "## Mitä tehdä",
+    "",
+    "1. Hae Message-ID rk9-prodin postilokista: `sudo journalctl -u 'postfix*' | grep -F '<Message-ID>'`. Rivillä on jonotunnus.",
+    "2. Hae jonotunnuksella rivi, jossa on `to=<osoite>`. Viesti lähti siihen osoitteeseen.",
+    '3. Jos osoite on eri kuin yllä, lisää se estolistalle: `POST /api/companies/{companyId}/outreach/suppressions`, runko `{"email": "...", "reason": "unsubscribe"}`. Estolista on pysyvä.',
+    "4. Jos loki ei ulotu lähetyspäivään, hae prospektin vanha osoite tietokannan varmuuskopiosta.",
+    "5. Sulje tiketti.",
+  ].join("\n");
+}
+
+/**
+ * RK9-1444: an opt-out whose message we know, but not the address that it went to.
+ * `listed`: what went on the suppression list instead. One issue per message, also after
+ * a human has closed it: a link can be opened many times. Never throws, because the
+ * opt-out is stored already. Returns null when the issue could not be opened.
+ */
+export async function openOptOutAddressReview(
+  db: Db,
+  input: { message: typeof outreachMessages.$inferSelect; listed: string | null; sender?: string },
+): Promise<string | null> {
+  const { message, listed, sender } = input;
+  const { companyId } = message;
+  try {
+    const result = await db.transaction(async (tx) => {
+      // As in `openInCompany`: two clicks at the same time cannot open two issues.
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+      const [existing] = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            eq(issues.originKind, OPT_OUT_REVIEW_ORIGIN_KIND),
+            eq(issues.originId, message.id),
+            visibleIssueCondition(),
+          ),
+        )
+        .limit(1);
+      if (existing) return { issueId: existing.id, created: false };
+      const [prospect] = await tx
+        .select({ orgName: outreachProspects.orgName })
+        .from(outreachProspects)
+        .where(eq(outreachProspects.id, message.prospectId));
+      const { issueNumber, identifier } = await allocateIssueIdentifier(tx, companyId);
+      const [issue] = await tx
+        .insert(issues)
+        .values({
+          companyId,
+          issueNumber,
+          identifier,
+          title: "🛑 Opt-out käsin: tarkista, mihin osoitteeseen viesti lähti",
+          description: describeAddressReview(message, prospect?.orgName ?? "", listed, sender),
+          status: "todo",
+          priority: "high",
+          originKind: OPT_OUT_REVIEW_ORIGIN_KIND,
+          originId: message.id,
+          originFingerprint: `message:${message.id}`,
+        })
+        .returning({ id: issues.id });
+      return { issueId: issue.id, created: true };
+    });
+    if (result.created) await logReviewCreated(db, companyId, result.issueId, "address_not_proven");
+    return result.issueId;
+  } catch (err) {
+    logger.error(
+      { err, companyId, messageId: message.id },
+      "outreach opt-out: nothing proves the address of the mail, and the review issue could not be opened",
+    );
+    return null;
+  }
+}
+
+/**
+ * RK9-1444: an opt-out mail in one of our threads, after `recordOptOut`. When its sender is
+ * none of the addresses that are now on the list, the person who refused can still get
+ * mail, for example from another company. Anybody can write the sender, so a human decides.
+ * One open issue per prospect; another sender becomes a comment. Never throws.
+ */
+export async function reviewThreadSender(
+  db: Db,
+  parsed: ParsedInboundMail,
+  thread: { companyId: string; prospectId: string },
+): Promise<void> {
+  const { companyId, prospectId } = thread;
+  const email = normalizeEmail(parsed.from);
+  if (!email) return;
+  const reason = "sender_not_in_thread";
+  try {
+    const [prospect] = await db
+      .select({ orgName: outreachProspects.orgName, email: outreachProspects.email })
+      .from(outreachProspects)
+      .where(eq(outreachProspects.id, prospectId));
+    const present = prospect?.email ? normalizeEmail(prospect.email) : null;
+    const refused = await findOutreachRefused(db, present ? [email, present] : [email]);
+    if (refused.has(email)) return;
+    const prospects = prospect
+      ? [{ id: prospectId, companyId, ...prospect, listed: present !== null && refused.has(present) }]
+      : [];
+    await openInCompany(db, companyId, { email, parsed, reason, prospects, fingerprint: `${reason}:${prospectId}` });
+  } catch (err) {
+    logger.error(
+      { err, companyId, prospectId, from: parsed.from, reason },
+      "outreach inbound: could not open the opt-out review issue",
+    );
+  }
 }
 
 /**

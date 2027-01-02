@@ -18,5 +18,6 @@
   "9015_rk9_coord.sql": "7037f36ef53d8b1b5b64529cb4478e2ae12e02a37fd383be2ebe75ab0f1ee300",
   "9016_rk9_coord_recall_scope.sql": "ccaba245bec87e4697fe9531a3b25c7447df05e1b6cf7ca2c54f97e38d141fc6",
   "9017_rk9_budget_unpriced_allow.sql": "2aecdf97939a389c344fa770c7618d4eeb60c7e31305e9a7bb4e2174a3869e08",
-  "9018_rk9_outreach_mailbox_probes.sql": "00e2151b97da9350c0c0bddef2666799dc4dc69cf16774e2ad4ee9cc175e124b"
+  "9018_rk9_outreach_mailbox_probes.sql": "00e2151b97da9350c0c0bddef2666799dc4dc69cf16774e2ad4ee9cc175e124b",
+  "9019_rk9_outreach_message_recipient.sql": "99d621d03ceb73ce4bbeef14dddfecbbe5902e7e043c49e9902aa9472343a9b4"
 }

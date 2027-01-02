@@ -2,7 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachEvents } from "@paperclipai/db";
 import type { CreateOutreachEvent, OutreachEventType, OutreachProspectStatus } from "@paperclipai/shared";
-import { applyEventToProspect, normalizeEmail } from "./logic.js";
+import { applyEventToProspect, normalizeEmail, PROSPECT_TERMINAL_STATUSES } from "./logic.js";
 import { getMessage } from "./messages.js";
 import { getProspect, setProspectStatus } from "./prospects.js";
 import { addOutreachSuppression } from "./suppressions.js";
@@ -40,6 +40,9 @@ export type RecordEventResult =
  * prospect's present address. The prospect keeps its status when somebody has
  * given it another address since. RK9-1440: null when nobody can tell. Then the
  * event is stored and counts in the metrics, but changes no address and no status.
+ *
+ * RK9-1444: a refusal changes the status in both cases. It is about our mail to this
+ * prospect, so a new address does not make the prospect contactable again.
  */
 export async function recordEvent(
   db: Db,
@@ -55,6 +58,7 @@ export async function recordEvent(
   }
 
   const effect = applyEventToProspect(prospect.status as OutreachProspectStatus, input.type);
+  const isRefusal = input.type === "unsubscribe" || input.type === "complaint";
   const email = address === undefined ? prospect.email : address;
   const isPresentAddress =
     address === undefined || (!!address && !!prospect.email && normalizeEmail(address) === normalizeEmail(prospect.email));
@@ -76,17 +80,16 @@ export async function recordEvent(
     });
   }
   let prospectStatus = prospect.status as OutreachProspectStatus;
-  if (effect.prospectStatus && isPresentAddress) {
-    // Guarded on the status we read: a concurrent event wins or loses cleanly.
-    const updated = await setProspectStatus(
-      db,
-      companyId,
-      prospect.id,
-      effect.prospectStatus,
-      prospect.status as OutreachProspectStatus,
-    );
-    const fresh = updated ?? (await getProspect(db, companyId, prospect.id));
-    prospectStatus = (fresh?.status ?? prospectStatus) as OutreachProspectStatus;
+  if (effect.prospectStatus && (isPresentAddress || isRefusal)) {
+    // A refusal must not lose to a concurrent event: with another address on the list,
+    // only the status stops the next mail. A terminal status needs no second try.
+    for (let triesLeft = isRefusal ? 5 : 1; triesLeft > 0; triesLeft -= 1) {
+      // Guarded on the status we read: a concurrent event wins or loses cleanly.
+      const updated = await setProspectStatus(db, companyId, prospect.id, effect.prospectStatus, prospectStatus);
+      const fresh = updated ?? (await getProspect(db, companyId, prospect.id));
+      prospectStatus = (fresh?.status ?? prospectStatus) as OutreachProspectStatus;
+      if (updated || !fresh || PROSPECT_TERMINAL_STATUSES.has(prospectStatus)) break;
+    }
   }
 
   const [event] = await db

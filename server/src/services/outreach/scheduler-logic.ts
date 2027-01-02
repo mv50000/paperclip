@@ -148,3 +148,28 @@ export function zonedDayRange(tz: string, instant: Date): { start: Date; end: Da
   const start = new Date(dayStartWallClockAsUtc - offsetMs);
   return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
 }
+
+/**
+ * RK9-1444: the latest opening of the send window, at most a week back. The window
+ * is open now when `end` is after `now`. Openings that touch (0–24 h on each day)
+ * are one. Null: no day of the last week was open.
+ */
+export function latestSendPeriod(window: OutreachSendWindow, now: Date): { start: Date; end: Date } | null {
+  const hourMs = 60 * 60 * 1000;
+  const today = zonedDayRange(window.tz, now).start.getTime();
+  let period: { start: Date; end: Date } | null = null;
+  for (let daysAgo = 0; daysAgo <= 7; daysAgo += 1) {
+    // Noon is on the right day, and has the right UTC offset, also when the clocks change that night.
+    const noon = new Date(today + (12 - 24 * daysAgo) * hourMs);
+    const day = zonedDayRange(window.tz, noon).start.getTime();
+    const start = new Date(day + window.startHour * hourMs);
+    const end = new Date(day + window.endHour * hourMs);
+    const isOpenDay = isWithinSendWindow({ ...window, startHour: 0, endHour: 24 }, noon);
+    if (start > now) continue;
+    if (!period) {
+      if (isOpenDay) period = { start, end };
+    } else if (isOpenDay && end >= period.start) period.start = start;
+    else break;
+  }
+  return period;
+}

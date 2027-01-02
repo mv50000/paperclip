@@ -29,6 +29,7 @@ import {
 } from "@paperclipai/db";
 import { outreachSenderRoutes } from "../routes/outreach-sender.ts";
 import { rk9EmailRoutes } from "../routes/rk9-email.ts";
+import { unsubscribeRoutes } from "../routes/unsubscribe.ts";
 import { createEmailService } from "../services/email/index.ts";
 import { COMPANY_AGENT_SENTINEL } from "../services/email/rate-limiter.ts";
 import { processOutreachInboundMail } from "../services/outreach/inbound.ts";
@@ -205,6 +206,23 @@ describe("answer to an outreach reply", () => {
     expect(await openReplies()).toBe(0);
     expect(await queue()).toEqual([]);
     expect((await report(result.messageId, { outcome: "sent" })).status).toBe(404);
+  });
+
+  it("lists the colleague too when somebody uses the link, which the answer and the first mail share (RK9-1444)", async () => {
+    const p = await prospect("info@example.com");
+    const other = await prospect("info@other.example");
+    const parent = await reply(p, { from: "Matti@example.com" });
+    expect(await answer(parent.id)).toMatchObject({ ok: true });
+    const [item] = await queue();
+    expect(item.envelopeTo.toLowerCase()).toBe("matti@example.com");
+    expect((await report(item.id, { outcome: "sent" })).status).toBe(200);
+
+    await request(express().use(unsubscribeRoutes(db))).post(`/u/token-${p.prospectId}`).expect(200);
+    const listed = (await db.select().from(outreachSuppressions)).map((row) => [row.email, row.reason]);
+    expect(listed.sort()).toEqual([["info@example.com", "unsubscribe"], ["matti@example.com", "unsubscribe"]]);
+    const statuses = await db.select({ id: outreachProspects.id, status: outreachProspects.status }).from(outreachProspects);
+    expect(statuses.find((row) => row.id === p.prospectId)?.status).toBe("unsubscribed");
+    expect(statuses.find((row) => row.id === other.prospectId)?.status).toBe("new");
   });
 
   it("does not use the company's own mail provider when it has one", async () => {

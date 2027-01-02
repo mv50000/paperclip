@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockOutreach = vi.hoisted(() => ({
   getMessageByUnsubscribeToken: vi.fn(),
-  recordEvent: vi.fn(),
+  recordOptOut: vi.fn(),
 }));
 
 vi.mock("../services/outreach/index.js", () => mockOutreach);
@@ -21,7 +21,7 @@ async function createApp() {
 describe("unsubscribe route (public, no auth)", () => {
   beforeEach(() => {
     mockOutreach.getMessageByUnsubscribeToken.mockReset();
-    mockOutreach.recordEvent.mockReset();
+    mockOutreach.recordOptOut.mockReset();
   });
 
   it("GET suppresses the prospect and shows the confirmation page", async () => {
@@ -30,14 +30,14 @@ describe("unsubscribe route (public, no auth)", () => {
       companyId: "company-1",
       prospectId: "prospect-1",
     });
-    mockOutreach.recordEvent.mockResolvedValue({ ok: true });
+    mockOutreach.recordOptOut.mockResolvedValue({ ok: true });
 
     const app = await createApp();
     const res = await request(app).get("/u/tok-abc");
 
     expect(res.status).toBe(200);
     expect(res.text).toContain("Olet peruuttanut tilauksen");
-    expect(mockOutreach.recordEvent).toHaveBeenCalledWith(
+    expect(mockOutreach.recordOptOut).toHaveBeenCalledWith(
       {},
       "company-1",
       expect.objectContaining({ prospectId: "prospect-1", messageId: "msg-1", type: "unsubscribe" }),
@@ -50,13 +50,13 @@ describe("unsubscribe route (public, no auth)", () => {
       companyId: "company-1",
       prospectId: "prospect-2",
     });
-    mockOutreach.recordEvent.mockResolvedValue({ ok: true });
+    mockOutreach.recordOptOut.mockResolvedValue({ ok: true });
 
     const app = await createApp();
     const res = await request(app).post("/u/tok-def").send("List-Unsubscribe=One-Click");
 
     expect(res.status).toBe(200);
-    expect(mockOutreach.recordEvent).toHaveBeenCalledTimes(1);
+    expect(mockOutreach.recordOptOut).toHaveBeenCalledTimes(1);
   });
 
   it("an unknown token still returns 200 with the same confirmation page (no token-guessing oracle)", async () => {
@@ -67,16 +67,16 @@ describe("unsubscribe route (public, no auth)", () => {
 
     expect(res.status).toBe(200);
     expect(res.text).toContain("Olet peruuttanut tilauksen");
-    expect(mockOutreach.recordEvent).not.toHaveBeenCalled();
+    expect(mockOutreach.recordOptOut).not.toHaveBeenCalled();
   });
 
-  it("never surfaces a 500 to the prospect even if recordEvent throws", async () => {
+  it("never surfaces a 500 to the prospect even if recordOptOut throws", async () => {
     mockOutreach.getMessageByUnsubscribeToken.mockResolvedValue({
       id: "msg-3",
       companyId: "company-1",
       prospectId: "prospect-3",
     });
-    mockOutreach.recordEvent.mockRejectedValue(new Error("db exploded"));
+    mockOutreach.recordOptOut.mockRejectedValue(new Error("db exploded"));
 
     const app = await createApp();
     const res = await request(app).get("/u/tok-ghi");

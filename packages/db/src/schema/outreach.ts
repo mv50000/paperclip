@@ -146,6 +146,13 @@ export const outreachMessages = pgTable(
     /** A `queued` message is not handed out before this: the backoff after a 4xx, or the lease of a handout (RK9-1399). */
     nextRetryAt: timestamp("next_retry_at", { withTimezone: true }),
     /**
+     * RK9-1444: the address of the last handout to the sender daemon (migration
+     * 9019). An opt-out link names the message only, and somebody can edit the
+     * prospect's address after the mail has left. NULL = not handed out, or
+     * handed out before 9019.
+     */
+    recipientEmail: text("recipient_email"),
+    /**
      * One-click unsubscribe token (RFC 8058). Assigned lazily by the
      * scheduler when a message is first queued, not at draft time — so
      * messages drafted before this ticket shipped still get one.

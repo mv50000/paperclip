@@ -1,6 +1,7 @@
-// RK9-1439, RK9-1440: whom a hard bounce is about. The entries of the suppression
-// list are permanent, and somebody can edit a prospect's address after the mail has
-// left. So a wrong guess blocks a working address for good.
+// RK9-1439, RK9-1440: whom a hard bounce is about. RK9-1444: and whom an opt-out is
+// about. The entries of the suppression list are permanent, and somebody can edit a
+// prospect's address after the mail has left. So a wrong guess blocks a working address
+// for good.
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachProspects, type outreachMessages } from "@paperclipai/db";
@@ -9,7 +10,7 @@ import { normalizeEmail } from "./logic.js";
 
 type OutreachMessage = typeof outreachMessages.$inferSelect;
 
-async function presentAddress(db: Db, message: OutreachMessage): Promise<string | null> {
+export async function presentAddress(db: Db, message: OutreachMessage): Promise<string | null> {
   const [prospect] = await db
     .select({ email: outreachProspects.email })
     .from(outreachProspects)
@@ -68,4 +69,21 @@ export async function dsnAddress(db: Db, message: OutreachMessage, named: string
   if (!present || message.approvedContentHash) return null;
   const isNamed = named.some((address) => normalizeEmail(address) === normalizeEmail(present));
   return isNamed ? present : null;
+}
+
+/**
+ * RK9-1444: whom an opt-out is about, that is, where the mail went. `named`: the sender
+ * of an opt-out mail. A link names nobody.
+ *
+ * The queue stores the address of the handout (`recipientEmail`). For a mail from before
+ * that, the rules of `dsnAddress` hold. When they find nobody, a wrong guess is better
+ * than none, unlike with a bounce: the present address counts, and `proven` is false.
+ */
+export async function optOutAddress(
+  db: Db,
+  message: OutreachMessage,
+  named: string[],
+): Promise<{ address: string | null; proven: boolean }> {
+  const proven = message.recipientEmail ?? (await dsnAddress(db, message, named));
+  return proven ? { address: proven, proven: true } : { address: await presentAddress(db, message), proven: false };
 }

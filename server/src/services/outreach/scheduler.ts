@@ -2,10 +2,10 @@
 // decisions (window, cap, ramp, retry, SMTP classification) live in
 // `scheduler-logic.ts` and are unit-tested there without a database.
 
-import { and, asc, eq, gte, inArray, isNull, lt, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachMessages, outreachProspects, outreachSequences } from "@paperclipai/db";
-import type { OutreachProspectStatus } from "@paperclipai/shared";
+import { isValidTimeZone, type OutreachProspectStatus } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { isProspectContactable, normalizeEmail } from "./logic.js";
 import { getProspect } from "./prospects.js";
@@ -62,11 +62,36 @@ function sendWindowOf(seq: SequenceRow): OutreachSendWindow {
 function rampScheduleOf(seq: SequenceRow): OutreachRampStep[] {
   return seq.rampSchedule as unknown as OutreachRampStep[];
 }
+/**
+ * RK9-1444: the send window, or null when its stored time zone is invalid. `Intl` throws
+ * on such a zone, and one sequence would then stop the queue of every company.
+ */
+function validSendWindowOf(seq: SequenceRow): OutreachSendWindow | null {
+  const window = sendWindowOf(seq);
+  if (isValidTimeZone(window.tz)) return window;
+  logger.error(
+    { sequenceId: seq.id, companyId: seq.companyId },
+    "outreach queue: the time zone of the send window is invalid, so this sequence sends nothing",
+  );
+  return null;
+}
+function remainingCapacityOf(seq: SequenceRow, now: Date, used: number): number {
+  return remainingDailyCapacity(
+    { dailyCap: seq.dailyCap, rampSchedule: rampScheduleOf(seq), activatedAt: seq.activatedAt },
+    now,
+    used,
+  );
+}
 
-async function countSentOrQueuedToday(
+/**
+ * How much of the daily cap the sender identity has used: the mails that left in
+ * `range`, and the queued ones that `reserved` selects (none without it).
+ */
+export async function countUsedCapacity(
   db: Db,
   senderIdentity: string,
   range: { start: Date; end: Date },
+  reserved?: SQL,
 ): Promise<number> {
   const rows = await db
     .select({ count: sql<number>`count(*)` })
@@ -82,15 +107,45 @@ async function countSentOrQueuedToday(
             gte(outreachMessages.sentAt, range.start),
             lt(outreachMessages.sentAt, range.end),
           ),
-          and(
-            eq(outreachMessages.status, "queued"),
-            gte(outreachMessages.queuedAt, range.start),
-            lt(outreachMessages.queuedAt, range.end),
-          ),
+          reserved && and(eq(outreachMessages.status, "queued"), reserved),
         ),
       ),
     );
   return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * RK9-1444: how much of the cap that is left after `sent` the queue still needs today. A
+ * message can wait there since an earlier day (a pause, a retry), so a new one must not
+ * take its place.
+ *
+ * A sequence needs only what can still leave today under its own window and cap. Otherwise
+ * a sequence that is stopped (cap 0) or closed today would keep the other sequences of the
+ * identity from sending, for good.
+ */
+async function countReservedCapacity(db: Db, senderIdentity: string, now: Date, sent: number): Promise<number> {
+  const isHeld = gt(outreachMessages.nextRetryAt, now);
+  const rows = await db
+    .select({
+      sequence: outreachSequences,
+      // With the daemon, or between two tries: a place in any case, as in `findSendableMessages`.
+      held: sql<number>`count(*) filter (where ${isHeld})`,
+      queued: sql<number>`count(*)`,
+    })
+    .from(outreachMessages)
+    .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
+    .where(and(eq(outreachSequences.senderIdentity, senderIdentity), eq(outreachMessages.status, "queued")))
+    .groupBy(outreachSequences.id);
+  const held = rows.reduce((sum, row) => sum + Number(row.held), 0);
+  let reserved = held;
+  for (const row of rows) {
+    const window = validSendWindowOf(row.sequence);
+    const opensToday = !!window && isWithinSendWindow({ ...window, startHour: 0 }, now);
+    if (!opensToday) continue;
+    const due = Number(row.queued) - Number(row.held);
+    reserved += Math.min(due, remainingCapacityOf(row.sequence, now, sent + held));
+  }
+  return reserved;
 }
 
 /** `rejected_by` of a message that left the queue without a human decision. */
@@ -197,9 +252,6 @@ async function runQueueDueMessages(
   const sequences = await db.select().from(outreachSequences).where(eq(outreachSequences.active, true));
   let queued = 0;
   let rejected = 0;
-  // Multiple active sequences can share one sender identity; track what this
-  // tick has already reserved for it so they don't jointly overshoot the cap.
-  const reservedThisTick = new Map<string, number>();
   // RK9-197: auto-pause gate. Fetched once per tick rather than per sequence
   // — a handful of active sequences, one extra query either way, but this
   // keeps the common (nothing paused) case to a single round trip.
@@ -210,17 +262,12 @@ async function runQueueDueMessages(
 
   for (const seq of sequences) {
     if (pausedIdentities.has(seq.senderIdentity)) continue;
-    const window = sendWindowOf(seq);
-    if (!isWithinSendWindow(window, now)) continue;
+    const window = validSendWindowOf(seq);
+    if (!window || !isWithinSendWindow(window, now)) continue;
 
-    const range = zonedDayRange(window.tz, now);
-    const alreadyCounted = await countSentOrQueuedToday(db, seq.senderIdentity, range);
-    const reserved = reservedThisTick.get(seq.senderIdentity) ?? 0;
-    const remaining = remainingDailyCapacity(
-      { dailyCap: seq.dailyCap, rampSchedule: rampScheduleOf(seq), activatedAt: seq.activatedAt },
-      now,
-      alreadyCounted + reserved,
-    );
+    const sent = await countUsedCapacity(db, seq.senderIdentity, zonedDayRange(window.tz, now));
+    const reserved = await countReservedCapacity(db, seq.senderIdentity, now, sent);
+    const remaining = remainingCapacityOf(seq, now, sent + reserved);
     if (remaining <= 0) continue;
 
     const candidates = await db
@@ -277,10 +324,7 @@ async function runQueueDueMessages(
         })
         .where(and(eq(outreachMessages.id, message.id), eq(outreachMessages.status, "approved")))
         .returning();
-      if (updated) {
-        queued += 1;
-        reservedThisTick.set(seq.senderIdentity, (reservedThisTick.get(seq.senderIdentity) ?? 0) + 1);
-      }
+      if (updated) queued += 1;
     }
   }
   return { queued, rejected };
@@ -295,6 +339,83 @@ export interface SendQueueItem {
   raw: string;
 }
 
+async function selectDueMessages(db: Db, sequenceId: string, isDue: SQL | undefined, limit: number) {
+  return db
+    .select({
+      message: outreachMessages,
+      prospectEmail: outreachProspects.email,
+      prospectStatus: outreachProspects.status,
+    })
+    .from(outreachMessages)
+    .innerJoin(outreachProspects, eq(outreachMessages.prospectId, outreachProspects.id))
+    .where(and(isDue, eq(outreachMessages.sequenceId, sequenceId)))
+    // One tick gives all its messages the same time.
+    .orderBy(asc(outreachMessages.queuedAt), asc(outreachMessages.id))
+    .limit(limit);
+}
+type DueMessage = Awaited<ReturnType<typeof selectDueMessages>>[number];
+
+/**
+ * RK9-1444: the due messages that may leave now, oldest first. A message can wait in the
+ * queue past its day or its send window, because of a pause or a retry. So the window and
+ * the cap hold here too, with the same rules as in `runQueueDueMessages`.
+ *
+ * A message that the daemon holds, or that waits for a retry, has a `nextRetryAt` in the
+ * future. It keeps its place in the cap. One snapshot for all reads: two polls at the same
+ * time then want the same messages, and the reservation gives each to one of them. Without
+ * that, the second poll would take the next ones, over the cap.
+ */
+async function findSendableMessages(
+  db: Db,
+  opts: { now: Date; isDue: SQL | undefined; pausedIdentities: string[]; limit: number },
+) {
+  const { now, isDue, pausedIdentities, limit } = opts;
+  return db.transaction(
+    async (tx) => {
+      const sequences = await tx
+        .select()
+        .from(outreachSequences)
+        .where(
+          and(
+            inArray(
+              outreachSequences.id,
+              tx.select({ id: outreachMessages.sequenceId }).from(outreachMessages).where(isDue),
+            ),
+            pausedIdentities.length > 0 ? notInArray(outreachSequences.senderIdentity, pausedIdentities) : undefined,
+          ),
+        );
+      const candidates: Array<DueMessage & { senderIdentity: string; remaining: number }> = [];
+      for (const seq of sequences) {
+        const window = validSendWindowOf(seq);
+        if (!window || !isWithinSendWindow(window, now)) continue;
+        const used = await countUsedCapacity(
+          tx as unknown as Db,
+          seq.senderIdentity,
+          zonedDayRange(window.tz, now),
+          gt(outreachMessages.nextRetryAt, now),
+        );
+        const remaining = remainingCapacityOf(seq, now, used);
+        if (remaining <= 0) continue;
+        const rows = await selectDueMessages(tx as unknown as Db, seq.id, isDue, Math.min(remaining, limit));
+        candidates.push(...rows.map((row) => ({ ...row, senderIdentity: seq.senderIdentity, remaining })));
+      }
+      const queuedAt = ({ message }: DueMessage) => message.queuedAt?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      candidates.sort((a, b) => queuedAt(a) - queuedAt(b) || (a.message.id < b.message.id ? -1 : 1));
+      // Sequences can share a sender identity, and then they share the cap.
+      const taken = new Map<string, number>();
+      return candidates
+        .filter(({ senderIdentity, remaining }) => {
+          const count = taken.get(senderIdentity) ?? 0;
+          if (count >= remaining) return false;
+          taken.set(senderIdentity, count + 1);
+          return true;
+        })
+        .slice(0, limit);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
 /**
  * What the rk9-prod sender daemon fetches to actually dial Postfix. Composes
  * the full raw RFC 5322 message here (the daemon has no DB access), and does
@@ -307,9 +428,9 @@ export interface SendQueueItem {
  */
 export async function listSendQueue(
   db: Db,
-  opts: { limit?: number; unsubscribeBaseUrl: string; privacyUrl?: string },
+  opts: { limit?: number; unsubscribeBaseUrl: string; privacyUrl?: string; /** For tests. */ now?: Date },
 ): Promise<SendQueueItem[]> {
-  const now = new Date();
+  const now = opts.now ?? new Date();
   // RK9-197: a message can already be `queued` (from before a pause tripped)
   // when its sender identity gets auto-paused — `runQueueDueMessages`'s gate
   // only stops *new* approved→queued promotions, so this is the last chance
@@ -333,24 +454,7 @@ export async function listSendQueue(
     eq(outreachMessages.status, "queued"),
     or(isNull(outreachMessages.nextRetryAt), lte(outreachMessages.nextRetryAt, now)),
   );
-  const rows = await db
-    .select({
-      message: outreachMessages,
-      prospectEmail: outreachProspects.email,
-      prospectStatus: outreachProspects.status,
-      senderIdentity: outreachSequences.senderIdentity,
-    })
-    .from(outreachMessages)
-    .innerJoin(outreachProspects, eq(outreachMessages.prospectId, outreachProspects.id))
-    .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
-    .where(
-      and(
-        isDue,
-        pausedIdentities.length > 0 ? notInArray(outreachSequences.senderIdentity, pausedIdentities) : undefined,
-      ),
-    )
-    .orderBy(asc(outreachMessages.queuedAt))
-    .limit(limit - items.length);
+  const rows = await findSendableMessages(db, { now, isDue, pausedIdentities, limit: limit - items.length });
 
   for (const row of rows) {
     // --- RK9 Custom (RK9-475) --- the content must still be what was approved.
@@ -421,7 +525,8 @@ export async function listSendQueue(
     // here, so that two polls at the same time cannot both take it.
     const [reserved] = await db
       .update(outreachMessages)
-      .set({ ...patch, nextRetryAt: leaseUntil })
+      // RK9-1444: the address is for an opt-out that comes after somebody has edited the prospect.
+      .set({ ...patch, recipientEmail: row.prospectEmail, nextRetryAt: leaseUntil })
       .where(and(eq(outreachMessages.id, row.message.id), isDue))
       .returning({ id: outreachMessages.id });
     if (!reserved) continue;
@@ -459,22 +564,30 @@ export async function listSendQueue(
  *
  * `envelopeTo` is the recipient of the copy that the daemon holds. When somebody
  * has edited the address since, the copy is old, and the next handout decides again.
+ *
+ * RK9-1444: the end of a batch can come after the end of the send window. Those mails
+ * wait for the next opening.
  */
-export async function clearMessage(db: Db, id: string, envelopeTo: string): Promise<SendClearance | null> {
+export async function clearMessage(
+  db: Db,
+  id: string,
+  envelopeTo: string,
+  now: Date = new Date(),
+): Promise<SendClearance | null> {
   const [row] = await db
     .select({
       status: outreachMessages.status,
       prospectEmail: outreachProspects.email,
       prospectStatus: outreachProspects.status,
-      senderIdentity: outreachSequences.senderIdentity,
+      sequence: outreachSequences,
     })
     .from(outreachMessages)
     .innerJoin(outreachProspects, eq(outreachMessages.prospectId, outreachProspects.id))
     .leftJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
     .where(eq(outreachMessages.id, id));
   if (!row) return null;
-  if (row.status !== "queued" || !row.senderIdentity) return { send: false, reason: "not_queued" };
-  if (await isSenderPaused(db, row.senderIdentity)) return { send: false, reason: "sender_paused" };
+  if (row.status !== "queued" || !row.sequence) return { send: false, reason: "not_queued" };
+  if (await isSenderPaused(db, row.sequence.senderIdentity)) return { send: false, reason: "sender_paused" };
   if (!row.prospectEmail || normalizeEmail(row.prospectEmail) !== normalizeEmail(envelopeTo)) {
     return { send: false, reason: "recipient_changed" };
   }
@@ -483,6 +596,8 @@ export async function clearMessage(db: Db, id: string, envelopeTo: string): Prom
     await rejectQueuedMessage(db, id, "queued");
     return { send: false, reason: "not_contactable" };
   }
+  const window = validSendWindowOf(row.sequence);
+  if (!window || !isWithinSendWindow(window, now)) return { send: false, reason: "outside_window" };
   return { send: true };
 }
 

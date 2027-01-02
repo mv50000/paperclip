@@ -9,6 +9,7 @@ import {
   saveOutreachProspectAuditSchema,
   updateOutreachMessageSchema,
   updateOutreachProspectSchema,
+  updateOutreachSequenceSchema,
 } from "./outreach.js";
 
 describe("outreach validators", () => {
@@ -79,6 +80,11 @@ describe("outreach validators", () => {
         sendWindow: { startHour: 16, endHour: 8 },
       }),
     ).toThrow();
+  });
+
+  it("refuses a send window in a time zone that does not exist (RK9-1444)", () => {
+    expect(updateOutreachSequenceSchema.safeParse({ sendWindow: { tz: "Europe/Helsinky" } }).success).toBe(false);
+    expect(updateOutreachSequenceSchema.parse({ sendWindow: { tz: "UTC" } }).sendWindow?.tz).toBe("UTC");
   });
 
   it("normalizes suppression e-mails and defaults the reason to manual", () => {

@@ -47,13 +47,14 @@ directly over `node:net`.
 
 `outreach_sequences.sender_identity` is free text (e.g. `outreach@saatavilla.fi`);
 nothing stops two sequences — same or different company — from sharing one.
-The scheduler counts today's `sent`/`queued` messages **joined across all
-sequences with that identity** (`countSentOrQueuedToday` in `scheduler.ts`),
+The scheduler counts the messages sent today and the `queued` ones **joined across
+all sequences with that identity** (`countUsedCapacity` and `countReservedCapacity`
+in `scheduler.ts`; the queue checks the cap again, see the RK9-1444 addendum),
 so the cap is enforced against the identity, matching the AC ("päiväkatto per
 lähettäjäidentiteetti"), not against whichever sequence happens to ask first.
-A single scheduler tick also tracks what it has already reserved for an
-identity in `reservedThisTick`, so two active sequences sharing an identity
-can't jointly blow past the cap within one tick.
+A tick sees the messages that it has just queued for another sequence, because it
+is one transaction. So two active sequences sharing an identity can't jointly blow
+past the cap within one tick.
 
 "Today" is computed in the **sequence's own send-window timezone**
 (`zonedDayRange` in `scheduler-logic.ts`), not the server's local day —
@@ -94,6 +95,9 @@ failure is logged, never surfaced to the prospect. `List-Unsubscribe` /
 `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058) are always set
 (`message-format.ts#buildUnsubscribeHeaders`) so a compliant mail client can
 unsubscribe without ever visiting the link.
+
+The opt-out is about the address that the mail went to. The prospect's present address
+goes on the list too (RK9-1444 addendum).
 
 The HTTPS link is the only target in `List-Unsubscribe` since RK9-272. Before
 that, the header also had `mailto:unsub@<domain>`, which depends on the sender's
@@ -420,7 +424,7 @@ left up to about 8 minutes after that check. A refusal in between did not stop i
 | Reason | What happens to the message |
 |---|---|
 | `not_contactable` | The queue rejects it at once (an answer becomes `failed`, with a comment and its quota back) |
-| `sender_paused`, `recipient_changed` | It stays `queued`. The next handout after the lease decides again |
+| `sender_paused`, `recipient_changed`, `outside_window` (RK9-1444) | It stays `queued`. The next handout after the lease decides again |
 | `not_queued` | Nothing: something else has already ended it |
 
 - **No clear yes means no.** After an error, a timeout (10 s) or another answer the
@@ -549,9 +553,8 @@ when three of one identity fail within that time, as they do in a full queue. Th
 raises the normal alert.
 
 - **Repair Postfix before the resume.** Each resume without a repair costs the waiting
-  messages a try. The count of failures in a row starts again at the resume. The 20 %
-  rule still counts messages that failed during the pause, so an identity with ten
-  attempts in 24 h can need a second resume.
+  messages a try. The count of failures in a row starts again at the resume, and since
+  RK9-1444 the 20 % rule skips the messages that failed during the pause.
 - A short outage needs a person too: three failures take some minutes, and the identity
   then stays paused until somebody resumes it.
 - The daemon does not pause by itself. An earlier version of this change did, and it tried
@@ -585,6 +588,70 @@ old address goes on the list, the prospect keeps its status, as with a 5xx.
 
 **The comment about an answer that failed** names the code of the mail server, for example
 554, and not the 451 that the daemon reports for it (`mailServerCode`).
+
+## RK9-1444 addendum: whom an opt-out is about, and the cap and the window of a held queue
+
+**Whom an opt-out is about.** A link names the message, not the address. Somebody can edit
+the prospect's address after the mail has left. Before this, the click put the new address
+on the permanent list, and the person who refused was not on it.
+
+- The queue stores the address of each handout in `outreach_messages.recipient_email`
+  (migration `9019`). An opt-out of that message goes to this address (`recordOptOut`).
+- For a mail from before `9019`, the hash of the approval can prove the present address
+  (`dsnAddress`, RK9-1440).
+- When nothing proves the address, the present one goes on the list, and a human gets a
+  review issue with the steps to find the old one. One message gets one issue, also when
+  the link is opened again after the issue was closed.
+- **The prospect's present address goes on the list too.** Otherwise somebody could delete
+  the prospect, import it again with that address and mail it. The cost: when the edit
+  was a change to another person, that person cannot be mailed either.
+- The prospect becomes `unsubscribed` in every case. A new address does not make a person
+  who refused contactable again.
+- **The order of the writes:** the address of the mail, the present address, the addresses
+  of our answers, the event. So a failure of a later write does not lose the most certain
+  address.
+- **Our answers have the same link.** We wrote to info@, a colleague answered, and we
+  answered the colleague. Nobody can tell which of the mails was clicked, so the address
+  of each answer in the thread goes on the list too (`listAnsweredAddresses`).
+- The issue opens also when the event could not be stored in full. The log of a failed
+  click has the id of the message.
+- The same holds for a threaded mail to `unsub@` and for an `unsubscribe` or `complaint`
+  event that the board records for a message.
+- When the sender of that mail to `unsub@` is not on the list after this, a human gets a
+  review issue (`reviewThreadSender`), see [outreach-inbound.md](outreach-inbound.md).
+
+**The cap and the window of a held queue.** Before this, only the promotion to `queued`
+checked them. Messages that a pause or a retry held over midnight then left on top of the
+next day's cap, and at any hour.
+
+- `listSendQueue` gives out a message only inside the send window of its sequence, and only
+  while the identity has cap left today. A message that the daemon holds or that waits
+  for a retry keeps its place in the cap.
+- The promotion counts the `queued` messages from earlier days too, but only those that can
+  still leave today under the window and the cap of their own sequence
+  (`countReservedCapacity`). So a sequence that is stopped with cap 0, or closed today,
+  does not keep the other sequences of the identity from sending.
+- A sequence with an invalid time zone sends nothing and gives a line on the error level.
+  The other sequences go on. The API refuses such a zone since this change, but an old row
+  can have one.
+- The clearance right before each mail has a new reason, `outside_window`. The message
+  stays `queued` and leaves in the next opening.
+- Our answers to prospects have no cap and no window, as before.
+- `outreach_queue_oldest_age_seconds` counts only the time when a message could leave, see
+  [outreach-metrics.md](outreach-metrics.md).
+
+**Versions.** An old daemon works with the new server and the reverse: the daemon takes any
+answer without `send: true` as no, and only logs the reason. Install the server first. The
+daemon bundle has no change of its own in this ticket.
+
+**Roll back.** Install the previous server. It ignores `recipient_email`, so leave the
+column in place. Mails that leave meanwhile have no stored address. After the new server is
+back, an opt-out of them follows the rule for mails from before `9019`.
+
+Coverage: `outreach-opt-out-address-db.test.ts`, `outreach-queue-cap-db.test.ts` and
+`outreach-scheduler-pause-gate.test.ts`.
+
+## Install and roll back the daemon
 
 **Install the daemon** on rk9-prod after the server. The unit needs
 `StateDirectory=outreach-sender`, because `ProtectSystem=strict` blocks every

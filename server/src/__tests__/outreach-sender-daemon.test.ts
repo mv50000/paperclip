@@ -969,7 +969,13 @@ describe("the daemon against the real routes", () => {
     await db.insert(companies).values({ id: companyId, name: "RK9", issuePrefix: companyId.slice(0, 6).toUpperCase() });
     const [sequence] = await db
       .insert(outreachSequences)
-      .values({ companyId, name: "s", senderIdentity: "rk9@outreach.example", active: true })
+      .values({
+        companyId,
+        name: "s",
+        senderIdentity: "rk9@outreach.example",
+        active: true,
+        sendWindow: { tz: "UTC", days: [1, 2, 3, 4, 5, 6, 7], startHour: 0, endHour: 24 },
+      })
       .returning();
     const [prospect] = await db
       .insert(outreachProspects)

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { getMessageByUnsubscribeToken, recordEvent } from "../services/outreach/index.js";
+import { getMessageByUnsubscribeToken, recordOptOut } from "../services/outreach/index.js";
 
 // RK9-194: public one-click unsubscribe (RFC 8058). No auth, no company
 // scoping — a prospect who never signed in must be able to opt out with one
@@ -23,12 +23,20 @@ async function handleUnsubscribe(db: Db, token: string): Promise<void> {
   // is not an error.
   if (!message) return;
 
-  await recordEvent(db, message.companyId, {
-    prospectId: message.prospectId,
-    messageId: message.id,
-    type: "unsubscribe",
-    payload: { via: "one_click_link" },
-  });
+  try {
+    await recordOptOut(db, message.companyId, {
+      prospectId: message.prospectId,
+      messageId: message.id,
+      type: "unsubscribe",
+      payload: { via: "one_click_link" },
+    });
+  } catch (err) {
+    // RK9-1444: with the id, a human can record the opt-out by hand.
+    logger.error(
+      { err, companyId: message.companyId, messageId: message.id },
+      "unsubscribe: an opt-out was not recorded in full",
+    );
+  }
 }
 
 export function unsubscribeRoutes(db: Db) {

@@ -36,9 +36,9 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
-// Tuesday 10:00 Europe/Helsinki, matches outreach-scheduler-logic.test.ts's fixture — inside the default send window.
 const NOW = new Date(Date.UTC(2026, 0, 13, 8, 0, 0));
-const SEND_WINDOW = { tz: "Europe/Helsinki", days: [1, 2, 3, 4, 5], startHour: 8, endHour: 16 };
+// Always open: `listSendQueue` reads the real clock here. The window has its own test (outreach-queue-cap-db.test.ts).
+const SEND_WINDOW = { tz: "Europe/Helsinki", days: [1, 2, 3, 4, 5, 6, 7], startHour: 0, endHour: 24 };
 
 describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
   let db!: ReturnType<typeof createDb>;
@@ -404,6 +404,46 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision).toMatchObject({
       shouldPause: true,
       detail: { deliveryErrorsInARow: 3 },
+    });
+  });
+
+  // RK9-1444: the rate rule, with its minimum sample.
+  it.each(["delivery_error_rate", "manual"] as const)("the 20 % rule skips messages that failed during a %s pause, and counts new failures", async (reason) => {
+    companyId = await seedCompany();
+    const identity = "rate-during@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    const minutesAgo = (n: number) => new Date(Date.now() - n * 60 * 1000);
+    await seedTook4xx(seq.id, "d-ok", 7, "sent", minutesAgo(60));
+    // An older pause of the same identity does not matter.
+    await db.insert(outreachSenderPauses).values({ senderIdentity: identity, reason: "manual", pausedAt: minutesAgo(600), resumedAt: minutesAgo(590) });
+    await db.insert(outreachSenderPauses).values({ senderIdentity: identity, reason, pausedAt: minutesAgo(50) });
+    const failed = await seedTook4xx(seq.id, "d-wait", 4, "queued", minutesAgo(40));
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    // Two fail again and two others fail, with a delivery after each: 4 of 15 by rate, never three in a row.
+    const later = (n: number) => new Date(Date.now() + n * 1000);
+    await db.update(outreachMessages).set({ attempts: 2, updatedAt: later(1) }).where(eq(outreachMessages.id, failed[0]));
+    await db.update(outreachMessages).set({ attempts: 2, updatedAt: later(2) }).where(eq(outreachMessages.id, failed[1]));
+    await seedTook4xx(seq.id, "d-ok2", 4, "sent", later(3));
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db, later(10)), identity)?.decision.shouldPause).toBe(false);
+    await seedTook4xx(seq.id, "d-new", 2, "queued", later(4));
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db, later(10)), identity)).toMatchObject({
+      newlyPaused: true,
+      decision: { reason: "delivery_error_rate", detail: { deliveryErrorCount: 4, deliveryAttemptCount: 15 } },
+    });
+  });
+
+  it("a manual pause does not hide messages that failed before it from the 20 % rule (RK9-1444)", async () => {
+    companyId = await seedCompany();
+    const identity = "rate-before@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    await seedTook4xx(seq.id, "b-ok", 7, "sent", new Date(Date.now() - 60 * 60 * 1000));
+    await seedTook4xx(seq.id, "b-wait", 4, "queued", new Date(Date.now() - 50 * 60 * 1000));
+    await pauseSender(db, { senderIdentity: identity, reason: "manual" });
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.detail).toMatchObject({
+      deliveryErrorRate: 4 / 11,
     });
   });
 

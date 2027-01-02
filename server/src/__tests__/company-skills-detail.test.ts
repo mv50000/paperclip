@@ -12,6 +12,10 @@ import { companySkillService } from "../services/company-skills.js";
 
 const mockListSkills = vi.hoisted(() => vi.fn(() => new Promise(() => {})));
 
+// `mockListSkills` never answers, so any limit finds a detail that waits for it. One
+// second was too short for a busy CI runner, where the detail itself takes about that long.
+const DETAIL_TIMEOUT_MS = 5_000;
+
 vi.mock("../adapters/index.js", async () => {
   const actual = await vi.importActual<typeof import("../adapters/index.js")>("../adapters/index.js");
   return {
@@ -142,7 +146,7 @@ describeEmbeddedPostgres("companySkillService.detail", () => {
 
     const detail = await Promise.race([
       svc.detail(companyId, skillId),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("skill detail timed out")), 1_000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("skill detail timed out")), DETAIL_TIMEOUT_MS)),
     ]);
 
     expect(mockListSkills).not.toHaveBeenCalled();
@@ -218,7 +222,7 @@ describeEmbeddedPostgres("companySkillService.detail", () => {
     const trackedSvc = companySkillService(tracked.db);
     const detail = await Promise.race([
       trackedSvc.detail(companyId, skillId),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("skill detail timed out")), 1_000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("skill detail timed out")), DETAIL_TIMEOUT_MS)),
     ]);
 
     expect(detail?.usedByAgents).toEqual([
