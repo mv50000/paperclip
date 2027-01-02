@@ -193,6 +193,8 @@ identity again, and the operator had to wait for the bounce to age out (the
   `updatedAt`, which every retry bumps). Before this the queued rows that
   tripped the pause tripped it again on the next tick. A row that takes
   another 4xx after the resume counts again.
+- Rule 4 starts its count again at any resume, whatever the reason of the pause
+  (RK9-1440). The next point is about rules 1-3.
 - Resuming a `manual` pause (the deploy cutover) acknowledges nothing. The
   filter is the pause `reason`; a board user who pauses by hand with an
   automatic reason gets the automatic behaviour on resume.

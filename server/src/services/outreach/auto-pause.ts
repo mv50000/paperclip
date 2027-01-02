@@ -108,7 +108,8 @@ async function countSent(db: Db, senderIdentity: string, since: Date): Promise<n
  * RK9-1440: where the count of delivery errors in a row starts: the last message that
  * the relay took, or the last resume of a pause of any reason. The daemon goes on with
  * the batch it holds when a pause starts, so messages fail during the pause too.
- * Without the resume they would pause the identity again right after the repair.
+ * Without the resume they would pause the identity again right after the repair. The
+ * rate rule still counts them, when the identity has its minimum sample.
  */
 async function deliveryErrorRowStart(db: Db, senderIdentity: string, since: Date): Promise<Date> {
   const [sent] = await db
@@ -191,7 +192,8 @@ async function countDeliveryErrors(
  *    The other count was not in that pause's `detail`, so the operator has
  *    not seen it. A resumed `delivery_error_rate` pause acknowledges the
  *    4xx rows last tried before it started (RK9-1124). `manual` (the deploy
- *    cutover) acknowledges nothing;
+ *    cutover) acknowledges nothing here; the count of errors in a row starts
+ *    again at any resume (`deliveryErrorRowStart`);
  *  - the bound is `pausedAt`, not `resumedAt`: an event recorded WHILE the
  *    identity was paused counts again after the resume (a bounce pauses
  *    only with a second one, RK9-1226 `OUTREACH_HARD_BOUNCE_MIN_COUNT`);

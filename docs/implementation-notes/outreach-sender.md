@@ -549,7 +549,9 @@ when three of one identity fail within that time, as they do in a full queue. Th
 raises the normal alert.
 
 - **Repair Postfix before the resume.** Each resume without a repair costs the waiting
-  messages a try. The count of failures starts again at the resume.
+  messages a try. The count of failures in a row starts again at the resume. The 20 %
+  rule still counts messages that failed during the pause, so an identity with ten
+  attempts in 24 h can need a second resume.
 - A short outage needs a person too: three failures take some minutes, and the identity
   then stays paused until somebody resumes it.
 - The daemon does not pause by itself. An earlier version of this change did, and it tried
