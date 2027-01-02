@@ -1,7 +1,8 @@
 # Run and task row locks: hidden foreign-key order (RK9-1445)
 
 Task mutations and Stop lock the task (`issues`) first and the run (`heartbeat_runs`) second.
-Two writers lock in the other order, although their code does not name the task:
+Some writers lock in the other order, although their code does not name the task. These two are known
+examples, and a test reproduces each one. Other tables with foreign keys to both rows can do the same:
 
 - **Process identity at adapter start** (`persistHeartbeatRunProcessMetadata`). One transaction updates
   the run row twice: first the PID, then the event sequence. PostgreSQL checks all foreign keys of a row
@@ -14,6 +15,7 @@ If Stop holds the task and waits for the run at that moment, PostgreSQL aborts o
 
 - Stop is the victim: `cancelRun` runs its first transaction again, at most three attempts. Each attempt
   reads the run and its authority again. Before RK9-1445 the route answered 500.
+- Stop is the victim later, when it saves the terminal status: nothing retries that transaction here.
 - The writer is the victim: nothing retries it here. Upstream writes the identity and the event sequence
   in one `UPDATE`, which removes the second check.
 
