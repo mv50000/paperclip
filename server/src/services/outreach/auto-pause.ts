@@ -104,14 +104,23 @@ async function countSent(db: Db, senderIdentity: string, since: Date): Promise<n
   return Number(rows[0]?.count ?? 0);
 }
 
-/** RK9-1440: when the relay last took a message of this identity. */
-async function lastSentAt(db: Db, senderIdentity: string): Promise<Date | null> {
-  const [row] = await db
+/**
+ * RK9-1440: where the count of delivery errors in a row starts: the last message that
+ * the relay took, or the last resume of a pause of any reason. The daemon goes on with
+ * the batch it holds when a pause starts, so messages fail during the pause too.
+ * Without the resume they would pause the identity again right after the repair.
+ */
+async function deliveryErrorRowStart(db: Db, senderIdentity: string, since: Date): Promise<Date> {
+  const [sent] = await db
     .select({ at: max(outreachMessages.sentAt) })
     .from(outreachMessages)
     .innerJoin(outreachSequences, eq(outreachMessages.sequenceId, outreachSequences.id))
     .where(and(eq(outreachSequences.senderIdentity, senderIdentity), eq(outreachMessages.status, "sent")));
-  return row?.at ?? null;
+  const [pause] = await db
+    .select({ at: max(outreachSenderPauses.resumedAt) })
+    .from(outreachSenderPauses)
+    .where(eq(outreachSenderPauses.senderIdentity, senderIdentity));
+  return new Date(Math.max(since.getTime(), sent?.at?.getTime() ?? 0, pause?.at?.getTime() ?? 0));
 }
 
 /**
@@ -230,15 +239,14 @@ async function windowCounts(
     lastResumedAutoPauseStartedAt(db, senderIdentity, "delivery_error_rate"),
   ]);
 
-  const lastSent = await lastSentAt(db, senderIdentity);
-  const inARowSince = lastSent && lastSent > deliverySince ? lastSent : deliverySince;
+  const rowStart = await deliveryErrorRowStart(db, senderIdentity, deliverySince);
   const [sentCount, hardBounces, complaintCount, deliverySentCount, deliveryErrorCount, deliveryErrorsInARow] = await Promise.all([
     countSent(db, senderIdentity, rollingSince),
     tallyHardBounces(db, senderIdentity, rollingSince, bouncesAcknowledgedAt),
     countComplaints(db, senderIdentity, rollingSince, complaintsAcknowledgedAt),
     countSent(db, senderIdentity, deliverySince),
     countDeliveryErrors(db, senderIdentity, deliverySince, deliveryErrorsAcknowledgedAt),
-    countDeliveryErrors(db, senderIdentity, inARowSince, deliveryErrorsAcknowledgedAt),
+    countDeliveryErrors(db, senderIdentity, rowStart),
   ]);
 
   return {

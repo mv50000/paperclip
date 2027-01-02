@@ -544,14 +544,19 @@ without the message. Before this an error that was not from the database had onl
 tries, because the auto-pause needs ten messages. Now three different cold messages in a
 row that our Postfix did not take pause the sender identity (`OUTREACH_DELIVERY_ERRORS_IN_A_ROW`,
 see [outreach-metrics.md](outreach-metrics.md)). The check runs once a minute, and the third
-try of a message comes at the earliest 35 minutes after its first, so no message is lost.
-The pause raises the normal alert, and a person ends it after the repair.
+try of a message comes at the earliest 35 minutes after its first. So no message is lost
+when three of one identity fail within that time, as they do in a full queue. The pause
+raises the normal alert.
 
+- **Repair Postfix before the resume.** Each resume without a repair costs the waiting
+  messages a try. The count of failures starts again at the resume.
+- A short outage needs a person too: three failures take some minutes, and the identity
+  then stays paused until somebody resumes it.
 - The daemon does not pause by itself. An earlier version of this change did, and it tried
   so few messages that the auto-pause came hours later and messages were lost meanwhile.
-- Not covered: a fault that hits only one or two waiting messages, and our answers to
-  prospects, which the auto-pause does not count. These end `failed` after three tries. A
-  failed answer gets a comment on its issue.
+- Not covered: a fault that hits only one or two waiting messages of an identity or that
+  lets some messages through, and our answers to prospects, which the auto-pause does not
+  count. These end `failed` after three tries. A failed answer gets a comment on its issue.
 
 **Journal**
 

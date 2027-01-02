@@ -86,12 +86,12 @@ Rules (`services/outreach/auto-pause-logic.ts`, pure, unit-tested):
    below.
 3. **SMTP 4xx delivery-error rate >20%** in the last 24h, once ≥10 attempts →
    pause (`delivery_error_rate`).
-4. **Three messages with an SMTP 4xx since the last delivered one**, in the last 24h and
-   without a minimum sample → pause (`delivery_error_rate`, RK9-1440). Our own Postfix
+4. **Three messages with an SMTP 4xx since the last delivered one and the last resume**, in
+   the last 24h and without a minimum sample → pause (`delivery_error_rate`, RK9-1440). Our own Postfix
    gives these codes, so it is a fault of ours and not of the recipients.
 
 Checked in that order (a single complaint is a compliance signal
-regardless of volume; the two rate rules need a minimum sample so 1/1 or 1/3
+regardless of volume; rules 2 and 3 need a minimum sample so 1/1 or 1/3
 doesn't read as "100% bounced"). `OUTREACH_AUTO_PAUSE_MIN_SAMPLE = 10`, well
 below the AC's own test scenario (3 hard bounces / 100 sent = 3%).
 

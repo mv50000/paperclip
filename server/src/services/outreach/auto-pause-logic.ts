@@ -36,7 +36,8 @@ export const OUTREACH_DELIVERY_ERROR_RATE_THRESHOLD = 0.2;
  * RK9-1440: so many different messages in a row that the relay did not take pause the
  * identity without a minimum sample. The relay is our own Postfix, so this is a fault
  * of it or of its settings, and each message has only `MAX_SEND_ATTEMPTS` tries. The
- * third try comes at the earliest 35 minutes after the first, so none is used up yet.
+ * third try comes at the earliest 35 minutes after the first. So no message is used up
+ * when three of the identity fail within that time.
  */
 export const OUTREACH_DELIVERY_ERRORS_IN_A_ROW = 3;
 /** Rolling window for the hard-bounce and spam-complaint rules. */
@@ -62,7 +63,7 @@ export interface OutreachAutoPauseWindowCounts {
   deliveryErrorCount: number;
   /** sentCount + deliveryErrorCount within the delivery-error window — the denominator for the 4xx rate (see auto-pause.ts for why this is an approximation). */
   deliveryAttemptCount: number;
-  /** The part of `deliveryErrorCount` whose last attempt came after the last delivered message. */
+  /** The part of `deliveryErrorCount` whose last attempt came after the last delivered message and the last resume. */
   deliveryErrorsInARow: number;
 }
 

@@ -389,6 +389,24 @@ describeEmbeddedPostgres("outreach auto-pause gate (real DB)", () => {
     expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
   });
 
+  // The daemon goes on with the batch it holds when a pause starts, whatever the reason of the pause.
+  it.each(["delivery_error_rate", "manual"] as const)("messages that failed during a %s pause do not pause again after the resume", async (reason) => {
+    companyId = await seedCompany();
+    const identity = "inbatch@acme-oy.fi";
+    const seq = await seedSequence(identity);
+    await pauseSender(db, { senderIdentity: identity, reason });
+    await seedTook4xx(seq.id, "during", 4, "queued", new Date());
+    await resumeSender(db, identity, "user-1");
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision.shouldPause).toBe(false);
+
+    // Not repaired: three new failures pause it again.
+    await seedTook4xx(seq.id, "after", 3, "queued", new Date(Date.now() + 1000));
+    expect(outcomeFor(await runOutreachAutoPauseCheck(db), identity)?.decision).toMatchObject({
+      shouldPause: true,
+      detail: { deliveryErrorsInARow: 3 },
+    });
+  });
+
   it("a waiting row rejected after the resume is not a fresh 4xx (RK9-1124)", async () => {
     companyId = await seedCompany();
     const identity = "rejected4xx@acme-oy.fi";
