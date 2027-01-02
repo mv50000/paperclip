@@ -23,7 +23,7 @@ import { parseInboundMime, type ParsedInboundMail } from "./inbound-mime.js";
 import { normalizeEmail } from "./logic.js";
 import { verifyApprovedContent } from "./approved-content.js";
 import { dsnAddress } from "./bounced-address.js";
-import { getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
+import { getMessage, getMessageByRfc822Id, getMessagesByRfc822Ids } from "./messages.js";
 import { recordOptOut, recordOptOutOfDeleted } from "./opt-out.js";
 import { findOptOutKeyByThread } from "./opt-out-keys.js";
 import { openOptOutReview, reviewThreadSender } from "./opt-out-review.js";
@@ -264,6 +264,8 @@ function logIfEventNotRecorded(result: { ok: boolean; reason?: string }, context
   }
 }
 
+const NOT_RECORDED_IN_FULL = "outreach inbound: an opt-out was not recorded in full";
+
 /**
  * A mail to `unsub@` that refers to one of our mails. False when we know none of them.
  *
@@ -292,7 +294,7 @@ async function optOutByThread(db: Db, parsed: ParsedInboundMail): Promise<boolea
     } catch (err) {
       failure = { err };
       // With the id, a human can record the opt-out by hand.
-      logger.error({ ...errorFields(err), companyId, messageId }, "outreach inbound: an opt-out was not recorded in full");
+      logger.error({ ...errorFields(err), companyId, messageId }, NOT_RECORDED_IN_FULL);
     }
   }
 
@@ -303,9 +305,15 @@ async function optOutByThread(db: Db, parsed: ParsedInboundMail): Promise<boolea
 
   const writes = separateWrites();
   for (const key of keys) {
+    const ids = { companyId: key.companyId, messageId: key.id };
     await writes.attempt(async () => {
-      await recordOptOutOfDeleted(db, key, { sender: parsed.from });
-      logger.info({ companyId: key.companyId, messageId: key.id }, "outreach inbound: recorded the opt-out of a deleted prospect");
+      try {
+        await recordOptOutOfDeleted(db, key, { sender: parsed.from });
+      } catch (err) {
+        logger.error({ ...errorFields(err), ...ids }, NOT_RECORDED_IN_FULL);
+        throw err;
+      }
+      logger.info(ids, "outreach inbound: recorded the opt-out of a deleted prospect");
     });
   }
   // As below for a mail without a thread: the signature proves the sender.
@@ -322,11 +330,16 @@ async function optOutByThread(db: Db, parsed: ParsedInboundMail): Promise<boolea
   }
   for (const key of keys) await reviewThreadSender(db, parsed, { companyId: key.companyId, prospectId: key.id });
 
-  // With a key of its own, the prospect was deleted during the writes, and the key has done them.
-  if (thread && failure && !own) {
+  // When the message is gone, the prospect was deleted during the writes, and the delete left a
+  // key for what was not on the list. A key alone proves nothing: somebody can have restored
+  // the prospect.
+  if (thread && failure) {
     const { err } = failure;
-    await reviewThreadSender(db, parsed, thread);
-    await writes.attempt(() => Promise.reject(err));
+    const message = await writes.attempt(() => getMessage(db, thread.companyId, thread.messageId));
+    if (message !== null) {
+      await reviewThreadSender(db, parsed, thread);
+      await writes.attempt(() => Promise.reject(err));
+    }
   }
   writes.throwIfAnyFailed();
   return keys.length > 0;

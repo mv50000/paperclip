@@ -268,6 +268,25 @@ describe("an opt-out of a deleted prospect", () => {
         expect(await listed()).toEqual([INFO, MATTI]);
       });
 
+      // The delete leaves no key then, because the list has every address already.
+      it("reports no failure when the delete came after the addresses were listed", async () => {
+        const prospectId = await seedProspect();
+        const live = await seedMessage(prospectId);
+        const real = prospects.setProspectStatus as (...args: unknown[]) => Promise<never>;
+        const spy = vi.spyOn(prospects, "setProspectStatus").mockImplementationOnce(async (...args: unknown[]) => {
+          await deleteProspect(db, companyId, prospectId);
+          return real(...args);
+        });
+        try {
+          await mailTo(MATTI, live.messageId);
+          expect(spy).toHaveBeenCalled();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(await keys()).toEqual([]);
+        expect(await listed()).toEqual([MATTI]);
+      });
+
       it("records both when the live one is deleted during the writes", async () => {
         const { gone, live, prospectId } = await seedBoth();
         const real = prospects.setProspectStatus as (...args: unknown[]) => Promise<never>;
@@ -461,6 +480,18 @@ describe("an opt-out of a deleted prospect", () => {
       await restore(message, MATTI, { id });
       expect(await deleteProspect(db, companyId, message.prospectId)).toBe(true);
       expect(await keys()).toMatchObject([{ id, unsubscribeToken: message.unsubscribeToken, addresses: [MATTI] }]);
+    });
+
+    it("does not take the old key for a record of a failed opt-out", async () => {
+      const message = await seedDeleted();
+      await restore(message, INFO, { recipientEmail: INFO });
+      const spy = vi.spyOn(prospects, "setProspectStatus").mockRejectedValueOnce(new Error("connection lost"));
+      try {
+        await expect(mailTo(INFO, message.messageId)).rejects.toThrow("connection lost");
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await listed()).toEqual([INFO, MATTI]);
     });
 
     it("takes no address from a row that has expired", async () => {

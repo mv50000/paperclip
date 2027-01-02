@@ -173,7 +173,8 @@ than 6 months. A prospect whose last mail is older leaves no row. The server del
 its deadline (`registerOptOutKeyExpiry`), and the lookups ignore an expired row.
 
 **When somebody restores the prospect by hand** with its messages (from a backup, for example), the
-rows stay. The next delete replaces them. The later deadline and the addresses of both deletes hold.
+rows stay. The next delete replaces them. The later deadline holds, and the addresses of
+both deletes, except those of rows that have expired.
 
 **When the person asks for the delete,** first put the addresses on the suppression list (`POST
 …/suppressions`), then delete the prospect. The opt-out holds for ever, and no address stays in
@@ -192,6 +193,8 @@ Known limits:
 
 - A prospect that was deleted before this change left nothing, so its links record nothing.
 - After 180 days a link of a deleted prospect records nothing. Only the log line shows it.
+- The time counts from the last mail to the prospect, and each row has all its addresses. So an old
+  address can stay longer than 180 days after the last mail to that address itself.
 - A mail from before migration `9019` whose prospect was edited: for a live prospect, the sender of
   an `unsub@` mail can prove the old address. After a delete it cannot, because the approval is gone.
   Then a human gets an issue.
