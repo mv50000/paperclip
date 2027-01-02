@@ -48,10 +48,10 @@ export async function deleteProspect(db: Db, companyId: string, id: string, now:
 }
 
 /**
- * The addresses are the same as in `recordOptOut`: where the mails went, the present one,
- * and those that we answered. Each row has all of them, so that any link of the prospect
- * stops all. An address that has refused already is on the permanent list, so it is not
- * stored here again.
+ * The addresses are of the same kinds as in `recordOptOut`: where the mails went, the present
+ * one, and those that we answered in any of the threads. Each row has all of them, so that
+ * any link of the prospect stops all. An address that has refused already is on the
+ * permanent list, so it is not stored here again.
  */
 async function keepOptOutKeys(tx: Db, prospect: { id: string; email: string | null }, now: Date): Promise<void> {
   // The lock waits for a handout that is going on, and a later one finds no message.

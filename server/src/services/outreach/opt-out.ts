@@ -24,7 +24,7 @@ import { separateWrites } from "./write-attempts.js";
  *    we answered the colleague. All these mails have the same link, so nobody can tell who
  *    refused.
  *
- * `keepOptOutKeys` stores the same addresses when somebody deletes the prospect.
+ * `keepOptOutKeys` stores the same kinds of addresses when somebody deletes the prospect.
  *
  * `sender`: the `From` of an opt-out mail. Anybody can write it, so it only helps to find
  * the address (`optOutAddress`).

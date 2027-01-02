@@ -428,7 +428,8 @@ describe("an opt-out of a deleted prospect", () => {
       try {
         await seedDeleted();
         await db.update(outreachOptOutKeys).set({ expiresAt: daysAgo(1) });
-        await registerOptOutKeyExpiry(coordinator, db).ready;
+        const worker = registerOptOutKeyExpiry(coordinator, db);
+        await worker.ready;
         expect(await keys()).toEqual([]);
         // No key, no timer.
         expect(coordinator.nextWakeAt()).toBeNull();
@@ -438,9 +439,8 @@ describe("an opt-out of a deleted prospect", () => {
         await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBe(expiresAt.getTime()));
 
         // The timer itself deletes the row, and then there is no timer.
-        await db.delete(outreachOptOutKeys);
-        await seedDeleted({ sentAt: new Date(Date.now() - OPT_OUT_KEY_RETENTION_DAYS * DAY_MS + 1_500) });
-        expect(await keys()).toHaveLength(1);
+        await db.update(outreachOptOutKeys).set({ expiresAt: new Date(Date.now() + 1_000) });
+        worker.wake();
         await vi.waitFor(async () => expect(await keys()).toEqual([]), { timeout: 10_000 });
         await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull());
       } finally {
