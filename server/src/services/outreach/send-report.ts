@@ -31,15 +31,31 @@ function stackFrames({ stack, message }: Partial<Error>): string[] | undefined {
     .map((line) => line.trim());
 }
 
+interface ErrorFields {
+  errorName?: string;
+  code?: unknown;
+  table?: unknown;
+  constraint?: unknown;
+  frames?: string[];
+  errors?: ErrorFields[];
+}
+
 /**
  * RK9-1437: what the log may keep of a failed query. Its message repeats the
  * values, and here they name the recipient. RK9-1439: the frames tell where an
  * error that is not from the database happened.
  */
-export function errorFields(err: unknown) {
+export function errorFields(err: unknown): ErrorFields {
   const error = (err ?? {}) as Partial<Error> & { cause?: Record<string, unknown> };
   const { code, table_name: table, constraint_name: constraint } = error.cause ?? {};
-  return { errorName: error.name, code, table, constraint, frames: stackFrames(error) };
+  return {
+    errorName: error.name,
+    code,
+    table,
+    constraint,
+    frames: stackFrames(error),
+    ...(err instanceof AggregateError ? { errors: err.errors.map(errorFields) } : {}),
+  };
 }
 
 /** A transaction that the services written for a `Db` take too. */

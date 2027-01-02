@@ -303,10 +303,4 @@ export async function setProspectStatus(
   return row ?? null;
 }
 
-export async function deleteProspect(db: Db, companyId: string, id: string) {
-  const deleted = await db
-    .delete(outreachProspects)
-    .where(and(eq(outreachProspects.companyId, companyId), eq(outreachProspects.id, id)))
-    .returning({ id: outreachProspects.id });
-  return deleted.length > 0;
-}
+// `deleteProspect` is in opt-out-keys.ts: a delete must keep what an opt-out needs (RK9-1450).

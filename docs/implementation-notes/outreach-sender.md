@@ -607,9 +607,15 @@ on the permanent list, and the person who refused was not on it.
   was a change to another person, that person cannot be mailed either.
 - The prospect becomes `unsubscribed` in every case. A new address does not make a person
   who refused contactable again.
+- **The other mails to the prospect count too** (RK9-1449). Somebody can have edited the
+  address more than once, so the address of each handout goes on the list
+  (`listMailedAddresses`).
 - **The order of the writes:** the address of the mail, the present address, the addresses
-  of our answers, the event. So a failure of a later write does not lose the most certain
-  address.
+  of the other mails, those of our answers, the event. Each write runs also when an earlier
+  one failed (RK9-1449), so one database error does not leave the prospect in its sequence.
+  The caller gets the error at the end.
+- **After a delete of the prospect** the link still works for a limited time (RK9-1450), see
+  "Delete of a prospect" in [outreach-data-model.md](outreach-data-model.md).
 - **Our answers have the same link.** We wrote to info@, a colleague answered, and we
   answered the colleague. Nobody can tell which of the mails was clicked, so the address
   of each answer in the thread goes on the list too (`listAnsweredAddresses`).

@@ -291,3 +291,36 @@ export const outreachMailboxProbes = pgTable(
     probedAtIdx: index("outreach_mailbox_probes_probed_at_idx").on(table.probedAt),
   }),
 );
+
+/**
+ * RK9-1450: what an opt-out needs after its prospect is deleted, migration 9020. One row per
+ * mail that had left. The prospect's own rows are gone, so this is the only way from an old
+ * opt-out link, or from a mail to `unsub@` in the thread, to the addresses. Used for
+ * opt-outs only, and deleted at `expiresAt`. See docs/implementation-notes/outreach-data-model.md.
+ */
+export const outreachOptOutKeys = pgTable(
+  "outreach_opt_out_keys",
+  {
+    /** The id of the deleted `outreach_messages` row. */
+    id: uuid("id").primaryKey(),
+    /** Who sent the mail. Not a scope: the opt-out is global, and it outlives the company. */
+    companyId: uuid("company_id").references(() => companies.id, { onDelete: "set null" }),
+    unsubscribeToken: text("unsubscribe_token"),
+    /** RFC 5322 Message-ID. */
+    messageId: text("message_id"),
+    /** Lower-cased addresses that an opt-out puts on the suppression list. Without those that were on it already. */
+    addresses: text("addresses").array().notNull(),
+    /** False: nothing proved where this mail went, so an opt-out needs a human too. */
+    recipientProven: boolean("recipient_proven").notNull(),
+    /** Helps the human to find the mail in the log of the mail server. */
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => ({
+    unsubscribeTokenUq: uniqueIndex("outreach_opt_out_keys_unsubscribe_token_unique_idx")
+      .on(table.unsubscribeToken)
+      .where(sql`${table.unsubscribeToken} IS NOT NULL`),
+    messageIdIdx: index("outreach_opt_out_keys_message_id_idx").on(table.messageId),
+    expiresAtIdx: index("outreach_opt_out_keys_expires_at_idx").on(table.expiresAt),
+  }),
+);

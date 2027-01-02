@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import { unsubscribeRoutes } from "../routes/unsubscribe.js";
 import { computeApprovedContentHash } from "../services/outreach/approved-content.js";
+import * as bouncedAddress from "../services/outreach/bounced-address.js";
 import { recordEvent } from "../services/outreach/events.js";
 import { processOutreachInboundMail } from "../services/outreach/inbound.js";
 import { buildOutreachDigest } from "../services/outreach/metrics.js";
@@ -26,6 +27,7 @@ import { recordOptOut } from "../services/outreach/opt-out.js";
 import { OPT_OUT_REVIEW_ORIGIN_KIND } from "../services/outreach/opt-out-review.js";
 import * as prospects from "../services/outreach/prospects.js";
 import * as replySend from "../services/outreach/reply-send.js";
+import * as suppressions from "../services/outreach/suppressions.js";
 import { listSendQueue, markMessageSent } from "../services/outreach/scheduler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -198,6 +200,78 @@ describe("the address of an opt-out", () => {
       spy.mockRestore();
     }
     expect(await listed()).toEqual(both("unsubscribe"));
+  });
+
+  describe("when one write fails (RK9-1449)", () => {
+    const fail = new Error("connection lost");
+    it.each([
+      ["the address of the mail", () => vi.spyOn(suppressions, "addOutreachSuppression").mockRejectedValueOnce(fail)],
+      ["the present address", () => {
+        const real = suppressions.addOutreachSuppression;
+        return vi.spyOn(suppressions, "addOutreachSuppression").mockImplementationOnce(real).mockRejectedValueOnce(fail);
+      }],
+      ["the lookup of the present address", () => vi.spyOn(bouncedAddress, "presentAddress").mockRejectedValueOnce(fail)],
+      ["the lookup of the answers", () => vi.spyOn(replySend, "listAnsweredAddresses").mockRejectedValueOnce(fail)],
+    ])("still stops the prospect and lists the others: %s", async (_name, arrange) => {
+      const { prospectId, message } = await seed({ recipientEmail: OLD });
+      await edit(prospectId);
+      const spy = arrange();
+      const event = { prospectId, messageId: message.id, type: "unsubscribe" as const, payload: {} };
+      try {
+        await expect(recordOptOut(db, companyId, event)).rejects.toThrow("connection lost");
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await statusOf(prospectId)).toBe("unsubscribed");
+      expect(await db.select().from(outreachEvents)).toHaveLength(1);
+      expect((await listed()).length).toBeGreaterThanOrEqual(1);
+      // The next click completes it.
+      await click(message.unsubscribeToken);
+      expect(await listed()).toEqual(both("unsubscribe"));
+    });
+
+    it("tells the human what is missing, when nothing proves the address either", async () => {
+      const { prospectId, message } = await seed();
+      await edit(prospectId);
+      const spy = vi.spyOn(suppressions, "addOutreachSuppression").mockRejectedValue(fail);
+      try {
+        await click(message.unsubscribeToken);
+      } finally {
+        spy.mockRestore();
+      }
+      const [issue] = await reviews();
+      expect(issue.description).not.toContain("Estolistalla on nyt");
+      expect(issue.description).toContain(`Lisää nämä osoitteet estolistalle käsin: \`${NEW}\``);
+    });
+
+    it("stores the event also when the status does not change", async () => {
+      const { prospectId, message } = await seed({ recipientEmail: OLD });
+      const spy = vi.spyOn(prospects, "setProspectStatus").mockRejectedValueOnce(fail);
+      try {
+        await click(message.unsubscribeToken);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await listed()).toEqual([[OLD, "unsubscribe"]]);
+      expect(await db.select().from(outreachEvents)).toMatchObject([{ type: "unsubscribe", prospectId }]);
+    });
+  });
+
+  it("lists an address that the prospect had between two edits (RK9-1449)", async () => {
+    const { prospectId, message } = await seed({ recipientEmail: OLD });
+    await db.insert(outreachMessages).values({
+      companyId,
+      prospectId,
+      subject: "s2",
+      bodyText: "b",
+      status: "sent",
+      sentAt: new Date("2026-12-27T08:00:00Z"),
+      messageId: `<${randomUUID()}@${DOMAIN}>`,
+      recipientEmail: NEW,
+    });
+    await edit(prospectId, "sales@putki.example");
+    await click(message.unsubscribeToken);
+    expect((await listed()).map(([email]) => email)).toEqual([NEW, OLD, "sales@putki.example"]);
   });
 
   it("is the same for an event of the board", async () => {

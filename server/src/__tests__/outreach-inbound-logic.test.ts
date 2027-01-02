@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mockMessages = vi.hoisted(() => ({ getMessageByRfc822Id: vi.fn(), getMessagesByRfc822Ids: vi.fn() }));
+const mockMessages = vi.hoisted(() => ({ getMessage: vi.fn(), getMessageByRfc822Id: vi.fn(), getMessagesByRfc822Ids: vi.fn() }));
 const mockEvents = vi.hoisted(() => ({ recordEvent: vi.fn() }));
 const mockSuppressions = vi.hoisted(() => ({ addOutreachSuppression: vi.fn() }));
 // RK9-1444: the choice of the address has DB tests (outreach-opt-out-address-db.test.ts).
-const mockOptOut = vi.hoisted(() => ({ recordOptOut: vi.fn() }));
+const mockOptOut = vi.hoisted(() => ({ recordOptOut: vi.fn(), recordOptOutOfDeleted: vi.fn() }));
+// RK9-1450: the lookup after a delete has DB tests (outreach-opt-out-deleted-db.test.ts).
+const mockOptOutKeys = vi.hoisted(() => ({ findOptOutKeyByThread: vi.fn(async () => null) }));
 const mockOptOutReview = vi.hoisted(() => ({ openOptOutReview: vi.fn(), reviewThreadSender: vi.fn() }));
 const mockInboundRouter = vi.hoisted(() => ({
   createInboundRouter: vi.fn(),
@@ -22,6 +24,7 @@ vi.mock("../services/outreach/messages.js", () => mockMessages);
 vi.mock("../services/outreach/events.js", () => mockEvents);
 vi.mock("../services/outreach/suppressions.js", () => mockSuppressions);
 vi.mock("../services/outreach/opt-out.js", () => mockOptOut);
+vi.mock("../services/outreach/opt-out-keys.js", () => mockOptOutKeys);
 vi.mock("../services/outreach/opt-out-review.js", () => mockOptOutReview);
 vi.mock("../services/email/inbound-router.js", () => mockInboundRouter);
 vi.mock("../middleware/logger.js", () => mockLogger);
@@ -282,6 +285,7 @@ describe("processOutreachInboundMail", () => {
       { id: "msg-1", companyId: "company-1", prospectId: "prospect-1", messageId: "<orig-1@outreach.rk9.fi>" },
     ]);
     mockOptOut.recordOptOut.mockRejectedValueOnce(new Error("connection lost"));
+    mockMessages.getMessage.mockResolvedValueOnce({ id: "msg-1" });
     mockOptOutReview.reviewThreadSender.mockClear();
 
     await expect(processOutreachInboundMail(fakeDb(), UNSUB_RAW, OWN_DOMAINS)).rejects.toThrow("connection lost");

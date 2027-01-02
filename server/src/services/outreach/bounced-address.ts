@@ -2,9 +2,9 @@
 // about. The entries of the suppression list are permanent, and somebody can edit a
 // prospect's address after the mail has left. So a wrong guess blocks a working address
 // for good.
-import { eq } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { outreachProspects, type outreachMessages } from "@paperclipai/db";
+import { outreachMessages, outreachProspects } from "@paperclipai/db";
 import { verifyApprovedContent } from "./approved-content.js";
 import { normalizeEmail } from "./logic.js";
 
@@ -16,6 +16,18 @@ export async function presentAddress(db: Db, message: OutreachMessage): Promise<
     .from(outreachProspects)
     .where(eq(outreachProspects.id, message.prospectId));
   return prospect?.email ?? null;
+}
+
+/**
+ * RK9-1449: every address that a mail to this prospect was handed out for. Somebody can have
+ * edited the prospect more than once, so these can differ from the present address.
+ */
+export async function listMailedAddresses(db: Db, prospectId: string): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ email: outreachMessages.recipientEmail })
+    .from(outreachMessages)
+    .where(and(eq(outreachMessages.prospectId, prospectId), isNotNull(outreachMessages.recipientEmail)));
+  return rows.flatMap((row) => row.email ?? []);
 }
 
 /** The hash of the approval covers the recipient, so it proves whom the mail was for. */

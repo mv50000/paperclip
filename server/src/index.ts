@@ -134,6 +134,7 @@ import { startDeliverabilityMonitor } from "./services/email/deliverability-moni
 import { startOutreachSendCron } from "./services/outreach/scheduler.js";
 import { pauseAllSendersForDnsblListing, startOutreachAutoPauseCron } from "./services/outreach/auto-pause.js";
 import { startOutreachDnsblCron } from "./services/outreach/dnsbl.js";
+import { registerOptOutKeyExpiry } from "./services/outreach/opt-out-keys.js";
 import { createEmailService } from "./services/email/index.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { queueIssueAssignmentWakeup } from "./services/issue-assignment-wakeup.js";
@@ -1468,6 +1469,7 @@ async function startServerWithDatabaseTeardown(
     run: signal => caseHandoffDeliveries.sweepPending(signal),
     hasPending: () => caseHandoffDeliveries.hasPending(),
   });
+  registerOptOutKeyExpiry(deliveryWork, db as any); // RK9 Custom (RK9-1450)
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
   const fastResponses = app.locals.fastResponses as ReturnType<typeof import("./services/fast-responses.js").fastResponseService>;
   const fastResponseWorker = deliveryWork.register(DELIVERY_QUEUES.fastResponse, {
