@@ -207,3 +207,5 @@ eece07a7470453c1882a5c75e428eb7107f0af4e:packages/paperclip-runner/test/fixtures
 3e5a9f5afe4e23ba8bf21f712947cafc15b6953d:doc/plans/2026-10-19-sidebar-apps-startup-evidence.json:generic-api-key:973
 # GitHub chat setup test: PEM header around the text fixture-only.
 5245959023e48ceec20fab2e656b14c7b4e438a7:ui/src/pages/apps/chat/GitHubChatSetup.test.tsx:private-key:315
+# RK9-1450: sha256 digest of migration 9020, next to its file name, which contains "keys". Not a secret.
+f3d2ac70fe9c4ee85ff23b897f72c14ca7aff6b8:packages/db/src/fork-migration-hashes.json:generic-api-key:23
