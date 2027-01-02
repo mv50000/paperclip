@@ -1,7 +1,7 @@
 // RK9-1450: an opt-out link and a mail to unsub@ still work after somebody has deleted the
 // prospect, and the delete keeps no more than they need. Real Postgres.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -243,6 +243,50 @@ describe("an opt-out of a deleted prospect", () => {
       expect(await listed()).toEqual([MATTI]);
     });
 
+    describe("that also names a live prospect", () => {
+      const seedBoth = async () => {
+        const gone = await seedDeleted();
+        const prospectId = await seedProspect(INFO);
+        const live = await seedMessage(prospectId, { recipientEmail: INFO });
+        return { gone, live, prospectId };
+      };
+
+      it("does not hide that the writes for the live one failed", async () => {
+        const { gone, live } = await seedBoth();
+        const spy = vi.spyOn(prospects, "setProspectStatus").mockRejectedValueOnce(new Error(`params: ${INFO}`));
+        const error = vi.spyOn(logger, "error");
+        try {
+          await expect(mailTo(MATTI, live.messageId, [`References: ${gone.messageId}`])).rejects.toThrow("params");
+          expect(error).toHaveBeenCalledTimes(1);
+          expect(error.mock.calls[0][0]).toMatchObject({ companyId, messageId: live.id });
+          expect(JSON.stringify(error.mock.calls[0])).not.toContain(INFO);
+        } finally {
+          spy.mockRestore();
+          error.mockRestore();
+        }
+        // Both threads are on the list all the same.
+        expect(await listed()).toEqual([INFO, MATTI]);
+      });
+
+      it("records both when the live one is deleted during the writes", async () => {
+        const { gone, live, prospectId } = await seedBoth();
+        const real = prospects.setProspectStatus as (...args: unknown[]) => Promise<never>;
+        const spy = vi.spyOn(prospects, "setProspectStatus").mockImplementationOnce(async (...args: unknown[]) => {
+          await db.delete(outreachSuppressions);
+          await deleteProspect(db, companyId, prospectId);
+          return real(...args);
+        });
+        try {
+          const mail = await mailTo(MATTI, gone.messageId, [`References: ${live.messageId}`]);
+          expect(mail.outcome).toBe("unsubscribed_by_thread");
+          expect(spy).toHaveBeenCalled();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(await listed()).toEqual([INFO, MATTI]);
+      });
+    });
+
     it("asks a human once about a sender that we never mailed", async () => {
       const message = await seedDeleted();
       await mailTo("boss@else.example", message.messageId);
@@ -347,6 +391,85 @@ describe("an opt-out of a deleted prospect", () => {
       expect(await listed()).toEqual([INFO, MATTI]);
       await db.delete(outreachSuppressions);
     }
+  });
+
+  describe("when a transaction holds a row at the delete", () => {
+    /** Starts the delete while `change` is not committed yet, and commits when the delete waits. */
+    async function deleteDuring(prospectId: string, change: (tx: Pick<typeof db, "update">) => Promise<unknown>) {
+      let deleted: Promise<boolean> | undefined;
+      await db.transaction(async (tx) => {
+        await change(tx);
+        deleted = deleteProspect(db, companyId, prospectId);
+        await vi.waitFor(
+          async () => {
+            const waiting = await db.execute(
+              sql`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+            );
+            expect(waiting).toHaveLength(1);
+          },
+          { timeout: 10_000 },
+        );
+      });
+      expect(await deleted).toBe(true);
+    }
+
+    it("keeps the address of an edit that is going on", async () => {
+      const prospectId = await seedProspect(INFO);
+      await seedMessage(prospectId);
+      await deleteDuring(prospectId, (tx) =>
+        tx.update(outreachProspects).set({ email: SALES }).where(eq(outreachProspects.id, prospectId)),
+      );
+      expect((await keys())[0].addresses.sort()).toEqual([MATTI, SALES]);
+    });
+
+    it("keeps the key of a handout that is going on", async () => {
+      const prospectId = await seedProspect();
+      const message = await seedMessage(prospectId, { status: "queued", sentAt: null, messageId: null, recipientEmail: null });
+      const messageId = `<${randomUUID()}@${DOMAIN}>`;
+      await deleteDuring(prospectId, (tx) =>
+        tx.update(outreachMessages).set({ messageId, recipientEmail: MATTI }).where(eq(outreachMessages.id, message.id)),
+      );
+      expect(await keys()).toMatchObject([{ id: message.id, messageId, addresses: [MATTI], recipientProven: true }]);
+    });
+  });
+
+  describe("when somebody has restored the prospect by hand", () => {
+    async function restore(message: typeof outreachMessages.$inferSelect, email: string, values = {}) {
+      await db.insert(outreachProspects).values({ id: message.prospectId, companyId, orgName: "Putki Oy", email, source: "manual" });
+      await db.insert(outreachMessages).values({ ...message, ...values });
+    }
+
+    it("deletes it again, and keeps the later deadline and the addresses of both", async () => {
+      const message = await seedDeleted({ sentAt: daysAgo(10) });
+      const [{ expiresAt }] = await keys();
+      await restore(message, INFO, { sentAt: daysAgo(30), recipientEmail: INFO });
+      expect(await deleteProspect(db, companyId, message.prospectId)).toBe(true);
+      expect(await keys()).toMatchObject([{ id: message.id, expiresAt }]);
+
+      await restore(message, INFO, { sentAt: daysAgo(2), recipientEmail: INFO });
+      await deleteProspect(db, companyId, message.prospectId);
+      const [key, ...others] = await keys();
+      expect(others).toEqual([]);
+      expect(key.expiresAt.getTime()).toBeGreaterThan(expiresAt.getTime());
+      await click(message.unsubscribeToken);
+      expect(await listed()).toEqual([INFO, MATTI]);
+    });
+
+    it("deletes it again also when the message got a new id", async () => {
+      const message = await seedDeleted();
+      const id = randomUUID();
+      await restore(message, MATTI, { id });
+      expect(await deleteProspect(db, companyId, message.prospectId)).toBe(true);
+      expect(await keys()).toMatchObject([{ id, unsubscribeToken: message.unsubscribeToken, addresses: [MATTI] }]);
+    });
+
+    it("takes no address from a row that has expired", async () => {
+      const message = await seedDeleted();
+      await db.update(outreachOptOutKeys).set({ expiresAt: daysAgo(1) });
+      await restore(message, INFO, { recipientEmail: INFO });
+      await deleteProspect(db, companyId, message.prospectId);
+      expect(await keys()).toMatchObject([{ addresses: [INFO] }]);
+    });
   });
 
   it("outlives the company that sent the mail", async () => {

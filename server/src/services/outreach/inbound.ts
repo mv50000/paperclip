@@ -30,7 +30,9 @@ import { openOptOutReview, reviewThreadSender } from "./opt-out-review.js";
 import { getProspect, isProspectEmail } from "./prospects.js";
 import { findOutreachThreadByAnswer, markReplyBounced } from "./reply-send.js";
 import { recordEvent } from "./events.js";
+import { errorFields } from "./send-report.js";
 import { addOutreachSuppression } from "./suppressions.js";
+import { separateWrites } from "./write-attempts.js";
 
 // RK9-195 verifier H2: hard cap on how many `References`/`In-Reply-To`
 // candidates we'll ever look up per inbound message, independent of the
@@ -262,63 +264,72 @@ function logIfEventNotRecorded(result: { ok: boolean; reason?: string }, context
   }
 }
 
-/** A mail to `unsub@` that refers to one of our mails. False when we know none of them. */
+/**
+ * A mail to `unsub@` that refers to one of our mails. False when we know none of them.
+ *
+ * A mail can name two threads, one of them of a deleted prospect (RK9-1450). When the writes
+ * for the live prospect fail, the key of the other thread does not stand in for them: both
+ * are tried, and the failure is thrown at the end.
+ */
 async function optOutByThread(db: Db, parsed: ParsedInboundMail): Promise<boolean> {
   const candidates = threadingCandidates(parsed);
   const thread = await resolveByThreading(db, candidates);
   let failure: { err: unknown } | null = null;
   if (thread) {
+    const { companyId, prospectId, messageId } = thread;
     try {
       const result = await recordOptOut(
         db,
-        thread.companyId,
-        {
-          prospectId: thread.prospectId,
-          messageId: thread.messageId,
-          type: "unsubscribe",
-          payload: { via: "inbound_unsub_mailto" },
-        },
+        companyId,
+        { prospectId, messageId, type: "unsubscribe", payload: { via: "inbound_unsub_mailto" } },
         { sender: parsed.from },
       );
-      logIfEventNotRecorded(result, { companyId: thread.companyId, messageId: thread.messageId, type: "unsubscribe" });
+      logIfEventNotRecorded(result, { companyId, messageId, type: "unsubscribe" });
       if (result.ok) {
         await reviewThreadSender(db, parsed, thread);
         return true;
       }
     } catch (err) {
       failure = { err };
+      // With the id, a human can record the opt-out by hand.
+      logger.error({ ...errorFields(err), companyId, messageId }, "outreach inbound: an opt-out was not recorded in full");
     }
   }
 
-  // RK9-1450: somebody has deleted the prospect, before this mail or during the writes above.
-  const key = await findOptOutKeyByThread(db, candidates);
-  if (key) {
-    try {
+  // Somebody has deleted the prospect, before this mail or during the writes above.
+  const own = thread?.message.messageId ? await findOptOutKeyByThread(db, [thread.message.messageId]) : null;
+  const named = await findOptOutKeyByThread(db, candidates);
+  const keys = [own, named?.id === own?.id ? null : named].filter((key) => key !== null);
+
+  const writes = separateWrites();
+  for (const key of keys) {
+    await writes.attempt(async () => {
       await recordOptOutOfDeleted(db, key, { sender: parsed.from });
       logger.info({ companyId: key.companyId, messageId: key.id }, "outreach inbound: recorded the opt-out of a deleted prospect");
-    } finally {
-      try {
-        // As below for a mail without a thread: the signature proves the sender.
-        if (parsed.from && isAuthenticatedSender(parsed)) {
-          await addOutreachSuppression(db, {
-            email: normalizeEmail(parsed.from),
-            reason: "unsubscribe",
-            sourceCompanyId: key.companyId,
-            note: "inbound unsub@ mailto (deleted prospect)",
-          });
-        }
-      } finally {
-        await reviewThreadSender(db, parsed, { companyId: key.companyId, prospectId: key.id });
-      }
-    }
-    return true;
+    });
   }
+  // As below for a mail without a thread: the signature proves the sender.
+  const { from } = parsed;
+  if (keys.length > 0 && from && isAuthenticatedSender(parsed)) {
+    await writes.attempt(() =>
+      addOutreachSuppression(db, {
+        email: normalizeEmail(from),
+        reason: "unsubscribe",
+        sourceCompanyId: keys[0].companyId,
+        note: "inbound unsub@ mailto (deleted prospect)",
+      }),
+    );
+  }
+  for (const key of keys) await reviewThreadSender(db, parsed, { companyId: key.companyId, prospectId: key.id });
 
-  if (thread && failure) {
+  // With a key of its own, the prospect was deleted during the writes, and the key has done them.
+  if (thread && failure && !own) {
+    const { err } = failure;
     await reviewThreadSender(db, parsed, thread);
-    throw failure.err;
+    await writes.attempt(() => Promise.reject(err));
   }
-  return false;
+  writes.throwIfAnyFailed();
+  return keys.length > 0;
 }
 
 export async function processOutreachInboundMail(

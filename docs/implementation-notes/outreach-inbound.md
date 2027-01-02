@@ -207,6 +207,7 @@ The rule now:
 |---|---|
 | Has a threading header that matches a sent message | `unsubscribe` event for that prospect. The address that the message went to and the prospect's present address go on the list (RK9-1444). A review issue opens when nothing proves the first address, and when the sender is not on the list after this |
 | The same, but the prospect is deleted (RK9-1450) | All addresses that the delete kept go on the list, for 180 days after the last mail ([outreach-data-model.md](outreach-data-model.md), "Delete of a prospect"). The sender goes on the list too with an aligned DKIM pass. The same review issues. After 180 days, the rows below apply |
+| Names a live prospect and a deleted one | The most recent live thread. When its writes fail, the log has an error with the message id, the addresses of the deleted one go on the list, and the request fails (`ok: false`). The relay does not try again, so record the opt-out by hand |
 | DKIM pass, and the signing domain aligns with the `From:` domain | The address goes to the suppression list |
 | As above, but no prospect has that address | The same, and a review issue: we probably wrote to another address of the same company |
 | Anything else (no signature, another domain, a second `From:`, no sender) | No suppression. A review issue |

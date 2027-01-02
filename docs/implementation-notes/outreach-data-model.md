@@ -172,6 +172,9 @@ deleted within 6 months of the contact and that an opt-out is kept for ever. 180
 than 6 months. A prospect whose last mail is older leaves no row. The server deletes each row at
 its deadline (`registerOptOutKeyExpiry`), and the lookups ignore an expired row.
 
+**When somebody restores the prospect by hand** with its messages (from a backup, for example), the
+rows stay. The next delete replaces them. The later deadline and the addresses of both deletes hold.
+
 **When the person asks for the delete,** first put the addresses on the suppression list (`POST
 …/suppressions`), then delete the prospect. The opt-out holds for ever, and no address stays in
 `outreach_opt_out_keys`. To delete the exception above too:

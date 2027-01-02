@@ -1,7 +1,7 @@
 // RK9-1450: the delete of a prospect, and what an opt-out needs after it. The messages go
 // with the prospect, but the recipient still has the mail with its opt-out link.
 // Rules and retention: docs/implementation-notes/outreach-data-model.md.
-import { and, eq, gt, inArray, lte, min } from "drizzle-orm";
+import { and, eq, gt, inArray, lte, min, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { outreachMessages, outreachOptOutKeys, outreachProspects } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -60,8 +60,23 @@ async function keepOptOutKeys(tx: Db, prospect: { id: string; email: string | nu
   ).filter(mayHaveArrived);
   if (messages.length === 0) return;
 
+  // Somebody can have restored a deleted prospect with its messages. Then the rows of the
+  // earlier delete are here still, and the new ones take their place and their addresses.
+  const tokens = messages.flatMap((message) => message.unsubscribeToken ?? []);
+  const earlier = (
+    await tx
+      .delete(outreachOptOutKeys)
+      .where(
+        or(
+          inArray(outreachOptOutKeys.id, messages.map((message) => message.id)),
+          inArray(outreachOptOutKeys.unsubscribeToken, tokens),
+        ),
+      )
+      .returning()
+  ).filter((key) => key.expiresAt > now);
+
   let last = 0;
-  const all = new Set<string>();
+  const all = new Set<string>(earlier.flatMap((key) => key.addresses));
   const unproven = new Set<string>();
   if (prospect.email) all.add(normalizeEmail(prospect.email));
   for (const message of messages) {
@@ -74,7 +89,9 @@ async function keepOptOutKeys(tx: Db, prospect: { id: string; email: string | nu
       last = Math.max(last, contactAt(answer, answer.createdAt, now));
     }
   }
-  const expiresAt = new Date(last + OPT_OUT_KEY_RETENTION_DAYS * DAY_MS);
+  const expiresAt = new Date(
+    Math.max(last + OPT_OUT_KEY_RETENTION_DAYS * DAY_MS, ...earlier.map((key) => key.expiresAt.getTime())),
+  );
   if (expiresAt <= now) return;
   const refused = await findOutreachRefused(tx, [...all]);
   const addresses = [...all].filter((email) => !refused.has(email));
